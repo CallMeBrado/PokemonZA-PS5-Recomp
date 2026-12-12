@@ -8298,6 +8298,27 @@ static void fatal_signal(int signal, siginfo_t *info, void *context)
                         (void)!write(fd, detail, (size_t)n);
                     ++found;
                 }
+                /* Z-A bring-up: the guest context of this thread (lifted function, registers, frame chain). */
+                const GuestBoundary *scope = pokopia_host_thread();
+                const Ctx *g = scope ? scope->context : NULL;
+                if (g) {
+                    n = snprintf(detail, sizeof detail,
+                                 "  guest fn=%#" PRIx64 " lr=%#" PRIx64 " sp=%#" PRIx64 " fp=%#" PRIx64 " x0=%#" PRIx64
+                                 " x1=%#" PRIx64 " x2=%#" PRIx64 " x8=%#" PRIx64 " x19=%#" PRIx64 " x20=%#" PRIx64 "\n",
+                                 g->fn, g->x[30], g->x[31], g->x[29], g->x[0], g->x[1], g->x[2], g->x[8], g->x[19],
+                                 g->x[20]);
+                    if (n > 0)
+                        (void)!write(fd, detail, (size_t)n < sizeof detail ? (size_t)n : sizeof detail - 1);
+                    uint64_t fp = g->x[29];
+                    for (int depth = 0; depth < 12 && fp >= UINT64_C(0x7800000000) && fp < UINT64_C(0x7e20000000) &&
+                                        !(fp & 7); ++depth) {
+                        const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
+                        n = snprintf(detail, sizeof detail, "  guest frame %d: return %#" PRIx64 "\n", depth, frame[1]);
+                        if (n > 0)
+                            (void)!write(fd, detail, (size_t)n);
+                        fp = frame[0];
+                    }
+                }
             }
 #endif
             fsync(fd);
