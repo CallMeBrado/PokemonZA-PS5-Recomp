@@ -4085,6 +4085,42 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         NAME_IS("nvnCommandBufferPopDebugGroupGraphics") || NAME_IS("nvnCommandBufferPopDebugGroupCompute") ||
         NAME_IS("nvnCommandBufferSetTiledCacheTileSize") ||
         NAME_IS("nvnCommandBufferSetDepthClamp") ||   /* Z-A: depth clamp is not replayed */
+        /* Z-A: rendering state the replay does not model yet (SetBlendColor should be implemented). */
+        NAME_IS("nvnCommandBufferSetAlphaRef") ||
+        NAME_IS("nvnCommandBufferSetConservativeRasterEnable") ||
+        NAME_IS("nvnCommandBufferSetConservativeRasterDilate") ||
+        NAME_IS("nvnCommandBufferSetConservativeRasterMode") ||
+        NAME_IS("nvnCommandBufferSetColorReductionEnable") ||
+        NAME_IS("nvnCommandBufferSetColorReductionThresholds") ||
+        NAME_IS("nvnCommandBufferSetComputeOverlapMode") ||
+        NAME_IS("nvnCommandBufferSetComputeWorkloadPriority") ||
+        NAME_IS("nvnCommandBufferSetGraphicsWorkloadPriority") ||
+        NAME_IS("nvnCommandBufferSetDebugLabel") ||
+        NAME_IS("nvnCommandBufferSetExclusiveScissor") ||
+        NAME_IS("nvnCommandBufferSetExclusiveScissors") ||
+        NAME_IS("nvnCommandBufferEnableExclusiveScissor") ||
+        NAME_IS("nvnCommandBufferSetFloatBlendClamp") ||
+        NAME_IS("nvnCommandBufferSetLineWidth") ||
+        NAME_IS("nvnCommandBufferSetPointSize") ||
+        NAME_IS("nvnCommandBufferSetProvokingVertexMode") ||
+        NAME_IS("nvnCommandBufferSetRepresentativeFragmentTest") ||
+        NAME_IS("nvnCommandBufferSetResourceOccupancy") ||
+        NAME_IS("nvnCommandBufferSetSubpixelPrecisionBias") ||
+        NAME_IS("nvnCommandBufferSetViewportSwizzles") ||
+        NAME_IS("nvnCommandBufferSetZCullZF32CompressionEnable") ||
+        NAME_IS("nvnCommandBufferSetStencilCullCriteria") ||
+        NAME_IS("nvnCommandBufferSetShadingRatePaletteMode") ||
+        NAME_IS("nvnCommandBufferInsertCheckpointDynamic") ||
+        NAME_IS("nvnCommandBufferInsertCheckpointStatic") ||
+        NAME_IS("nvnCommandBufferInsertDebugMarkerCompute") ||
+        NAME_IS("nvnCommandBufferInsertDebugMarkerGraphics") ||
+        NAME_IS("nvnCommandBufferSaveZCullData") ||
+        NAME_IS("nvnCommandBufferRestoreZCullData") ||
+        NAME_IS("nvnCommandBufferSetSampleMask") ||
+        NAME_IS("nvnCommandBufferSetInnerTessellationLevels") ||
+        NAME_IS("nvnCommandBufferSetOuterTessellationLevels") ||
+        NAME_IS("nvnCommandBufferSetGeometryProcessingMode") ||
+        NAME_IS("nvnCommandBufferSetBlendColor") ||
         NAME_IS("nvnCommandBufferBeginTransformFeedback") || NAME_IS("nvnCommandBufferEndTransformFeedback") ||
         NAME_IS("nvnCommandBufferBindTransformFeedbackBuffer") ||
         NAME_IS("nvnCommandBufferDrawTransformFeedback")) {
