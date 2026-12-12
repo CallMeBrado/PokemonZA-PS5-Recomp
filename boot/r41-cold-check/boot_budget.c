@@ -10,7 +10,9 @@
 #endif
 
 #if defined(__PROSPERO__) && defined(POKOPIA_GFX)
+#include <setjmp.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #define POKOPIA_TARGET_LOOKUP_CACHE
 #endif
 
@@ -639,11 +641,53 @@ void stx_diag(Ctx *cpu, uint64_t address, uint64_t expected, uint64_t seen, uint
     ++cpu->ex_fail;
 }
 
+/* Z-A: guest setjmp/longjmp. The lifter (ps5/recomp-games/patch_upstream.py) makes the return address of every
+ * call to setjmp a landing pad of its function and enters that function through nx_catch_call, which runs its body
+ * under a host setjmp keyed by the guest SP at entry. A guest longjmp restores the registers and returns to that
+ * address, which no lifted function starts at: call_indirect then asks pokopia_guest_longjmp, which finds the
+ * innermost live catch frame (its entry SP above the restored SP), drops the host frames above it and resumes the
+ * function at the pad. */
+enum { GUEST_CATCH_DEPTH = 256 };
+typedef struct {
+    jmp_buf jump;
+    uint64_t cfa;
+    volatile uint64_t pad;
+} GuestCatch;
+static _Thread_local GuestCatch *guest_catches[GUEST_CATCH_DEPTH];
+static _Thread_local unsigned guest_catch_count;
+
 void nx_catch_call(Ctx *cpu, void (*body)(Ctx *, uint64_t))
 {
-    /* Begin the protected body at its normal entry. Guest exception
-     * unwinding is a separate runtime path. */
-    body(cpu, 0);
+    GuestCatch rec = {.cfa = cpu->x[31]};
+    const unsigned depth = guest_catch_count;
+    if (depth == GUEST_CATCH_DEPTH) {   /* too deep to track: run it without a resume point */
+        body(cpu, 0);
+        return;
+    }
+    guest_catches[guest_catch_count++] = &rec;
+    volatile uint64_t pad = 0;
+    for (;;) {
+        if (setjmp(rec.jump) == 0) {
+            body(cpu, pad);
+            break;
+        }
+        pad = rec.pad;
+        guest_catch_count = depth + 1;
+    }
+    guest_catch_count = depth;
+}
+
+bool pokopia_guest_longjmp(Ctx *cpu, uint64_t address)
+{
+    for (unsigned i = guest_catch_count; i-- > 0;) {
+        GuestCatch *rec = guest_catches[i];
+        if (rec->cfa > cpu->x[31]) {
+            rec->pad = address;
+            guest_catch_count = i + 1;
+            longjmp(rec->jump, 1);
+        }
+    }
+    return false;
 }
 
 #ifndef POKOPIA_GFX

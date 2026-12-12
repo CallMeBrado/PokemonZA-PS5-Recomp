@@ -8320,6 +8320,16 @@ void call_indirect(Ctx *context, uint64_t address)
             return;
         }
     }
+    {
+        extern bool pokopia_guest_longjmp(Ctx *cpu, uint64_t address);   /* boot_budget.c; returns only if not a pad */
+        static unsigned longjmps_logged;
+        if (longjmps_logged < 8) {
+            ++longjmps_logged;
+            fprintf(probe_log, "Guest call to %#" PRIx64 " with no function: trying a longjmp resume\n", address);
+            fflush(probe_log);
+        }
+        pokopia_guest_longjmp(context, address);
+    }
     stop("unimplemented guest call", address);
 }
 

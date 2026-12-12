@@ -432,7 +432,11 @@ class Builder:
         # (main only: its port sites change between versions; sdk's are regenerated the same each build)
         stamp = "ok " + hashlib.sha256(Path(sites).read_bytes()).hexdigest() + "\n" if name == "main" and sites else "ok\n"
         if lifter == "upstream":   # Z-A: the game profile's extra entries translate the module again when they change
-            stamp = stamp.rstrip("\n") + " " + hashlib.sha256(PROFILE.read_bytes()).hexdigest() + "\n"
+            # ... and so do changes to the lifter patch or the game's lifter config
+            extra = b"".join(p.read_bytes() for p in (PROFILE, HERE.parent / "recomp-games/patch_upstream.py",
+                                                        HERE.parent / "recomp-games" / GAME.id / "config.py")
+                             if p.exists())
+            stamp = stamp.rstrip("\n") + " " + hashlib.sha256(extra).hexdigest() + "\n"
         marker = out / ".lifted"
         if marker.exists() and (marker.read_text() == stamp or (stamp == "ok\n" and marker.read_text().startswith("ok"))):
             return
