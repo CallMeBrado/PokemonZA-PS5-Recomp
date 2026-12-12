@@ -294,6 +294,7 @@ struct NvnReplay {
     RecordedList **by_handle;
     size_t by_handle_size;
     RecordedList *no_list; /* always NULL: find_list's answer for an unknown handle */
+    RecordedList *tail;    /* Z-A: oldest end of the chain (lists are added at the head) */
     /* Z-A: render targets, viewport and scissor last bound on the device. The game records draws in secondary
      * command buffers that bind none of them and calls those from a buffer that has; a draw recorded without
      * them takes these. */
@@ -365,6 +366,9 @@ static RecordedList **handle_slot(NvnReplay *replay, uint64_t handle, bool grow)
 static void remove_list(NvnReplay *replay, RecordedList **link)
 {
     RecordedList *list = *link;
+    if (replay->tail == list)
+        replay->tail = link == &replay->lists ? NULL
+                     : (RecordedList *)((char *)link - offsetof(RecordedList, next));
     *link = list->next;
     if (list->next)
         list->next->pprev = link;
@@ -379,42 +383,62 @@ static void remove_list(NvnReplay *replay, RecordedList **link)
     free(list);
 }
 
+/* Z-A: evicts from the oldest end of the chain until at most keep_count lists and keep_bytes bytes remain.
+ * A list used recently (or pinned) goes back to the head instead, so the chain stays in rough LRU order and a
+ * trim only touches what it frees. Sorting all ~150k lists each time cost ~0.9 s per trim. */
+static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
+{
+    const uint64_t recent = replay->use_clock - (replay->list_count / 4 + 1);
+    size_t moved = 0;
+    while (replay->tail && replay->list_count > LIST_CACHE_KEEP &&
+           (replay->list_count > keep_count || replay->list_bytes > keep_bytes) && moved < replay->list_count) {
+        RecordedList *list = replay->tail;
+        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || list->last_use > recent) {
+            if (list == replay->lists)
+                break;
+            /* unlink from the tail, relink at the head */
+            RecordedList **link = list->pprev;
+            replay->tail = (RecordedList *)((char *)link - offsetof(RecordedList, next));
+            *link = NULL;
+            list->next = replay->lists;
+            list->pprev = &replay->lists;
+            replay->lists->pprev = &list->next;
+            replay->lists = list;
+            ++moved;
+            continue;
+        }
+        remove_list(replay, list->pprev);
+        ++nvn_replay_lists_evicted;
+    }
+}
+
 /* R65: out of host heap. Drop the least recently submitted half of the lists
  * (keeping the newest LIST_CACHE_KEEP) so the allocation can be retried. */
 static void evict_lists_for_heap(NvnReplay *replay)
 {
-    const size_t target = replay->list_count / 2;
-    while (replay->list_count > LIST_CACHE_KEEP && replay->list_count > target) {
-        RecordedList **oldest = NULL;
-        size_t index = 0;
-        for (RecordedList **link = &replay->lists; *link; link = &(*link)->next, ++index)
-            if (index >= LIST_CACHE_KEEP && !__atomic_load_n(&(*link)->pinned, __ATOMIC_ACQUIRE) &&
-                (!oldest || (*link)->last_use < (*oldest)->last_use))
-                oldest = link;
-        if (!oldest)
-            break;
-        remove_list(replay, oldest);
-        ++nvn_replay_lists_evicted;
-    }
+    evict_lists(replay, replay->list_count / 2, SIZE_MAX);
 }
+
+extern FILE *nvn_replay_error_log;
 
 /* Evict least recently submitted lists down to three quarters of the budget. */
 static void trim_lists(NvnReplay *replay)
 {
     if (replay->list_bytes <= LIST_CACHE_BYTES)
         return;
-    while (replay->list_bytes > LIST_CACHE_BYTES / 4 * 3 && replay->list_count > LIST_CACHE_KEEP) {
-        RecordedList **oldest = NULL;
-        /* Skip the newest lists: they were just recorded and are about to be submitted. */
-        size_t index = 0;
-        for (RecordedList **link = &replay->lists; *link; link = &(*link)->next, ++index)
-            if (index >= LIST_CACHE_KEEP && !__atomic_load_n(&(*link)->pinned, __ATOMIC_ACQUIRE) &&
-                (!oldest || (*link)->last_use < (*oldest)->last_use))
-                oldest = link;
-        if (!oldest)
-            break;
-        remove_list(replay, oldest);
-        ++nvn_replay_lists_evicted;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const size_t before = replay->list_count;
+    const uint64_t evicted_before = nvn_replay_lists_evicted;
+    evict_lists(replay, SIZE_MAX, LIST_CACHE_BYTES / 8 * 7);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    static unsigned logged;
+    if (ms > 20 && logged < 20 && nvn_replay_error_log) {   /* Z-A bring-up */
+        ++logged;
+        fprintf(nvn_replay_error_log, "List trim %.1f ms lists %zu -> %zu evicted %llu\n", ms, before,
+                replay->list_count, (unsigned long long)(nvn_replay_lists_evicted - evicted_before));
+        fflush(nvn_replay_error_log);
     }
 }
 
@@ -1914,6 +1938,8 @@ static NvnFrontReplyKind run_copy_to_buffer(NvnReplay *replay, uint64_t device, 
     return NVN_FRONT_HANDLED;
 }
 
+static uint64_t replay_now_ns(void);
+
 static NvnFrontReplyKind run_copy_texture(NvnReplay *replay, const TextureCopy *recorded, bool execute)
 {
     NvnReplayTextureCopy copy = recorded->copy;
@@ -1928,9 +1954,24 @@ static NvnFrontReplyKind run_copy_texture(NvnReplay *replay, const TextureCopy *
         trace_texture("dst", copy.destination.texture.native);
         fputc('\n', nvn_replay_trace_log);
     }
+    const uint64_t copy_start = execute ? replay_now_ns() : 0;
     if (execute && !replay->config.copy_texture(replay->config.opaque, &copy)) {
         ++skip_counts[SKIP_COPY];
         note_skip("copy texture: host copy failed");
+    }
+    if (execute) {   /* Z-A bring-up: copies that hold the graphics lock for long */
+        const uint64_t took = replay_now_ns() - copy_start;
+        static unsigned logged;
+        if (took > UINT64_C(20000000) && logged < 20 && nvn_replay_error_log) {
+            ++logged;
+            const NvnFrontTextureConfig *s = &copy.source.texture.create_info.config;
+            const NvnFrontTextureConfig *d = &copy.destination.texture.create_info.config;
+            fprintf(nvn_replay_error_log, "Slow texture copy %.1f ms %ux%ux%u fmt=%#x target=%u levels=%u -> "
+                    "%ux%ux%u fmt=%#x target=%u levels=%u region %dx%dx%d linear=%d\n", took / 1e6, s->width,
+                    s->height, s->depth, s->format, s->target, s->levels, d->width, d->height, d->depth, d->format,
+                    d->target, d->levels, copy.source.width, copy.source.height, copy.source.depth, copy.linear);
+            fflush(nvn_replay_error_log);
+        }
     }
     return NVN_FRONT_HANDLED;
 }
@@ -3910,6 +3951,8 @@ static NvnFrontReplyKind run_operation(NvnReplay *replay, uint64_t device, const
         NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
 }
 
+static uint64_t replay_now_ns(void);
+
 static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
 {
     Recording **link = find_recording(replay, x[0]);
@@ -3919,8 +3962,11 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     if (replay->next_handle >= UINT64_C(0x7f20000000))
         { nvn_replay_boundary_reason = "end recording: handle space exhausted"; return NVN_FRONT_BOUNDARY; }
 
-    const size_t bytes = sizeof(RecordedList) + recording->used;
+    const size_t bytes = sizeof(RecordedList) + (recording->used < recording->capacity / 4 || recording->capacity <= 4096
+                                                     ? recording->used : recording->capacity);
+    const uint64_t t_trim = replay_now_ns();
     trim_lists(replay);
+    const uint64_t t_trimmed = replay_now_ns();
     RecordedList *list = malloc(sizeof *list);
     if (!list) {
         evict_lists_for_heap(replay);
@@ -3936,9 +3982,20 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     }
 
     uint8_t *operations = recording->stream;
-    const size_t capacity = recording->capacity; /* R78: kept whole for reuse */
+    size_t capacity = recording->capacity; /* R78: kept whole for reuse */
     recording->stream = NULL;
     recording->capacity = 0;
+    /* Z-A: the game keeps ~150k small lists (most well under 1 KiB) in streams of at least 16 KiB: GBs of heap.
+     * A mostly empty stream is copied into an exact-size buffer and goes back to the pool. */
+    if (operations && capacity > 4096 && recording->used < capacity / 4) {
+        uint8_t *exact = malloc(recording->used ? recording->used : 1);
+        if (exact) {
+            memcpy(exact, operations, recording->used);
+            stream_release(operations, capacity);
+            operations = exact;
+            capacity = recording->used;
+        }
+    }
     *list = (RecordedList){ .next = replay->lists, .device = recording->device,
         .handle = replay->next_handle, .count = recording->count, .bytes = bytes,
         .last_use = ++replay->use_clock, .operations = operations, .capacity = capacity };
@@ -3950,6 +4007,8 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     list->pprev = &replay->lists;
     if (replay->lists)
         replay->lists->pprev = &list->next;
+    else
+        replay->tail = list;
     replay->lists = list;
     RecordedList **slot = handle_slot(replay, list->handle, true);
     if (slot)
@@ -3959,6 +4018,16 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     pokopia_trace_producer("rec-seal", 0, x[0], list->handle);
 #endif
     x[0] = list->handle;
+    {
+        const uint64_t t_end = replay_now_ns();
+        static unsigned logged;
+        if (t_end - t_trim > UINT64_C(50000000) && logged < 20 && nvn_replay_error_log) {
+            ++logged;
+            fprintf(nvn_replay_error_log, "Slow end_recording total %.1f ms trim %.1f ms lists=%zu\n",
+                    (t_end - t_trim) / 1e6, (t_trimmed - t_trim) / 1e6, replay->list_count);
+            fflush(nvn_replay_error_log);
+        }
+    }
     return NVN_FRONT_HANDLED;
 }
 
@@ -3973,6 +4042,9 @@ static uint64_t replay_now_ns(void)
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
+
+static uint64_t replay_now_ns(void);
+extern FILE *nvn_replay_error_log;
 
 /* Z-A: nvnCommandBufferCallCommands / CopyCommands (command buffer, count, handles): the listed recordings'
  * operations are appended to this recording, in order. */
@@ -4008,6 +4080,25 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32])
             offset = data_offset + payload;
             if (!append_operation(replay, recording, &operation))
                 return NVN_FRONT_BOUNDARY;
+        }
+    }
+    {   /* Z-A bring-up: how much CallCommands copies */
+        static uint64_t calls, copied_ops, window_start;
+        ++calls;
+        copied_ops += recording->count;
+        const uint64_t now = replay_now_ns();
+        if (!window_start)
+            window_start = now;
+        if (now - window_start > UINT64_C(5000000000) && nvn_replay_error_log) {
+            size_t recordings = 0;
+            for (Recording *r = replay->recordings; r; r = r->next)
+                ++recordings;
+            fprintf(nvn_replay_error_log, "CallCommands window calls=%llu caller ops after call (sum)=%llu lists=%zu"
+                    " recordings=%zu\n", (unsigned long long)calls, (unsigned long long)copied_ops,
+                    replay->list_count, recordings);
+            fflush(nvn_replay_error_log);
+            calls = copied_ops = 0;
+            window_start = now;
         }
     }
     return charge_recording(replay, recording, 8 + 8u * count, 0) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;

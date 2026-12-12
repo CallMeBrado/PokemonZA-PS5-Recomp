@@ -3957,6 +3957,11 @@ static bool execute_nvn_copy_texture(void *opaque, const NvnReplayTextureCopy *c
     static unsigned logged;
     PokopiaVkTexture *source = copy->source.texture.native, *destination = copy->destination.texture.native;
     VkResult result = VK_SUCCESS;
+    /* Z-A: depth/stencil copies fail in pokopia_vk_copy_texture (VK_ERROR_FORMAT_NOT_SUPPORTED) after preparing the
+     * source, which re-uploaded a never-rendered 1920x1080 mip chain each time (~100 ms under the graphics lock,
+     * several a frame). Decline them up front. */
+    if (source->format >= VK_FORMAT_D16_UNORM && source->format <= VK_FORMAT_D32_SFLOAT_S8_UINT)
+        return false;
     if (source->deferred || source->layout == VK_IMAGE_LAYOUT_UNDEFINED)
         result = pokopia_live_texture_prepare_sample(&texture_upload, &copy->source.texture);
     const NvnReplayTextureCopySide *from = &copy->source, *to = &copy->destination;
@@ -5338,10 +5343,15 @@ static NvnFrontReplyKind dispatch_nvn_replay(Ctx *context, const char *name, con
         context->x[2] = request.minimum_bytes;
         context->x[3] = request.data;
         scope->nvn_memory_callback = true;
-        fprintf(probe_log, "NVN %s memory callback encoder=%#" PRIx64 " function=%#" PRIx64
-                           " minimum=%" PRIu64 " caller=%#" PRIx64 "\n",
-                control ? "control" : "command", request.encoder, request.function, request.minimum_bytes, saved.x[30]);
-        fflush(probe_log);
+        static unsigned callbacks_logged;   /* Z-A: the game asks for memory thousands of times a minute */
+        if (callbacks_logged < 200) {
+            ++callbacks_logged;
+            fprintf(probe_log, "NVN %s memory callback encoder=%#" PRIx64 " function=%#" PRIx64
+                               " minimum=%" PRIu64 " caller=%#" PRIx64 "\n",
+                    control ? "control" : "command", request.encoder, request.function, request.minimum_bytes,
+                    saved.x[30]);
+            fflush(probe_log);
+        }
         /* R90: the caller may hold the global lock or run with it released. */
         const bool had_kernel = scope->kernel_locked;
         const bool kernel_released = guest_kernel_released;
@@ -5524,14 +5534,25 @@ static void rec_acquire(void)
     }
     atomic_store_explicit(&rec_owner_id, lock_owner_tag(), memory_order_relaxed);
 }
+static uint64_t rec_held_since;   /* Z-A bring-up: who holds the recording lock for long */
 static void rec_lock(void)
 {
-    if (rec_depth++ == 0)
+    if (rec_depth++ == 0) {
         rec_acquire();
+        rec_held_since = stat_now_ns();
+    }
 }
 static void rec_unlock(void)
 {
     if (rec_depth && --rec_depth == 0) {
+        const uint64_t held = stat_now_ns() - rec_held_since;
+        static unsigned long_holds;
+        if (held > UINT64_C(200000000) && long_holds < 30) {
+            ++long_holds;
+            fprintf(probe_log, "Long recording lock hold %.0f ms by host %p call %s\n", held / 1e6,
+                    __builtin_return_address(0), stat_call_name ? stat_call_name : "-");
+            fflush(probe_log);
+        }
         atomic_store_explicit(&rec_owner_id, 0, memory_order_relaxed);
         pthread_mutex_unlock(&rec_mutex);
     }
