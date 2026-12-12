@@ -4,6 +4,18 @@ Nothing here is started. Nothing is tested on the PS5 until Brad says so.
 
 ## Phase 0: tools and dump (PC only)
 
+Checked 2026-12-11 on the Switch 2 Edition dump (program 0100F43008C44000, update 393216; exefs has
+main, sdk, rtld and no subsdk; Nintendo SDK 19.3.11, Pokopia's is 20.5.25):
+
+- Lifter (switch2-recomp 0.2.0, `--game generic`): instruction coverage 100% of main (12.9 M words)
+  and sdk (1.65 M). Function discovery: 228,334 functions from unwind tables, none heuristic. A full
+  lift of main wrote 230 units (230,058 functions, 4,426 jump tables, 7,047 landing pads), 0 words
+  untranslated, in 42 s. Not yet compiled or run.
+- Shaders: the game's data is one Trinity pack (`arc/data.trpfs`, `ONEPACK`, index `data.trpfd`).
+  Shaders are BNSH inside GRSN containers, Oodle-compressed in the pack: the raw scan finds no valid
+  NVN2 control section. The generic extractor reads BNSH, but needs a Trinity pack reader and an
+  Oodle decoder (oozx) in front of it.
+
 - Pick the exact Switch 2 Edition version to support and record its build ID. The port checks
   for that one version, as the Pokopia port does.
 - Check whether the Switch 2 recompiler and shader tools this tree uses (Pokopia Recomp, fetched
