@@ -1482,7 +1482,7 @@ static NvnFrontReplyKind disable_tiled_cache(NvnReplay *replay, const uint64_t x
     Recording *r = *find_recording(replay, x[0]);
     if (!r)
         return NVN_FRONT_INVALID_GUEST;
-    if ((uint32_t)x[1] != 2)
+    if ((uint32_t)x[1] > 8)   /* Z-A: every tiled-cache action (enable, flush, ...) is accepted; there is no tiled cache */
         return NVN_FRONT_BOUNDARY;
     /* NVN disables its tile cache here. Our draws use separate rendering
        scopes and retire their attachment writes between operations. */
@@ -3796,6 +3796,43 @@ static uint64_t replay_now_ns(void)
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
 
+/* Z-A: nvnCommandBufferCallCommands / CopyCommands (command buffer, count, handles): the listed recordings'
+ * operations are appended to this recording, in order. */
+static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32])
+{
+    Recording *recording = *find_recording(replay, x[0]);
+    const uint32_t count = (uint32_t)x[1];
+    if (!recording || count > 4096)
+        return NVN_FRONT_INVALID_GUEST;
+    const uint8_t *handles = count ? replay->config.read_guest(replay->config.opaque, x[2], count * 8u) : NULL;
+    if (count && !handles)
+        return NVN_FRONT_INVALID_GUEST;
+    for (uint32_t h = 0; h < count; ++h) {
+        uint64_t handle;
+        memcpy(&handle, handles + h * 8u, sizeof handle);
+        const RecordedList *list = handle ? *find_list(replay, handle) : NULL;
+        if (!list) {
+            note_skip("CallCommands: unknown or evicted command handle skipped");
+            continue;
+        }
+        size_t offset = 0;
+        for (size_t i = 0; i < list->count; ++i) {
+            const OperationKind kind = (OperationKind)list->operations[offset];
+            const size_t payload = operation_payload_size(kind);
+            if (!payload)
+                return NVN_FRONT_BOUNDARY;
+            const size_t data_offset = operation_data_offset(offset, kind);
+            Operation operation;
+            operation.kind = kind;
+            memcpy(&operation.data, list->operations + data_offset, payload);
+            offset = data_offset + payload;
+            if (!append_operation(replay, recording, &operation))
+                return NVN_FRONT_BOUNDARY;
+        }
+    }
+    return charge_recording(replay, recording, 8 + 8u * count, 0) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
+}
+
 static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const RecordedList *list, bool execute)
 {
     size_t offset = 0;
@@ -4250,6 +4287,8 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         return record_sync(replay, x, true);
     if (NAME_IS("nvnCommandBufferEndRecording"))
         return end_recording(replay, x);
+    if (NAME_IS("nvnCommandBufferCallCommands") || NAME_IS("nvnCommandBufferCopyCommands"))
+        return call_commands(replay, x);
     if (NAME_IS("nvnDeviceFinalizeCommandHandle")) {
         if (!x[1])
             return NVN_FRONT_INVALID_GUEST;
