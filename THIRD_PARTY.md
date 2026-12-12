@@ -1,0 +1,19 @@
+# Third-party code and notices
+
+The project as a whole is licensed under the GNU General Public License, version 3 or later (see
+`LICENSE`). It includes or links the following, each under its own license:
+
+| Component | Where | License |
+|---|---|---|
+| Pokopia Recomp (`drakolordx7/pokopia-recomp`): the Switch 2 recompiler, runtime and shader tools this port builds on | fetched into `upstream/` (not tracked); parts adapted throughout | GPL-3.0 |
+| Vulkan loader shim | `ps5/compat/vkloader/` | MIT / Apache-2.0 (see file headers) |
+| AMD FidelityFX Super Resolution 1 (`ffx_a.h`, `ffx_fsr1.h`) | `gfx-bridge/shaders/ffx/` | MIT, Copyright (c) 2021 Advanced Micro Devices, Inc. |
+| DejaVu Sans 2.37 glyphs, rasterised into `gfx-bridge/osk_font.h` | `gfx-bridge/osk_font.h` | Bitstream Vera Fonts license; DejaVu changes are public domain (full notice in the header) |
+| Mesa RADV Vulkan driver (PS5 port), linked into the title | built separately (`PS5_Vulkan`) | MIT |
+| Opus audio codec | fetched into `upstream/` (not tracked) | BSD-3-Clause |
+| pokopia-native's co-op module (Link Play), as vendored with extensions by Recompia (`Dittobyte/Recompia`) | `third_party/pokopia-coop/` | MIT (`third_party/pokopia-coop/LICENSE`); Recompia's changes GPL-3.0 |
+| Recompia's ldn:u and socket service glue, adapted to C | `horizon/ldn.c`, `horizon/bsd_ssl.c`, `gfx-bridge/linkplay.c` | GPL-3.0 |
+| MihawkGen (`mihawk-99/PS5_MihawkGen`): frame generation, its network weights included | `third_party/mihawkgen/` (glue in `gfx-bridge/framegen_glue.cpp`) | GPL-3.0-or-later (`third_party/mihawkgen/LICENSE.md`) |
+
+Sony's PS5 system libraries are used through the console's own system interfaces; they are not
+part of this repository.

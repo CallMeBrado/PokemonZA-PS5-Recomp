@@ -1,0 +1,49 @@
+# Pokémon Legends: Z-A on PS5
+
+Unofficial, fan-made project to run Pokémon Legends: Z-A natively on PS5, from your own copy of
+the game. See [LEGAL.md](LEGAL.md).
+
+**Status: not playable yet.** Bring-up has not started. The plan is in
+[docs/ZA_BRINGUP_PLAN.md](docs/ZA_BRINGUP_PLAN.md).
+
+Targets, in order:
+
+1. **Nintendo Switch 2 Edition** first: it uses the same Switch 2 SDK and NVN graphics API as
+   the code this project starts from.
+2. **Nintendo Switch version** later: same system services, but it needs the older SDK and a
+   Maxwell GPU path in the graphics layer.
+
+## Where the code comes from
+
+This project starts from the code of the
+[Pokopia PS5 port](https://github.com/CallMeBrado/Pokopia-PS5-Recomp) (1.3.15), the same
+author's working port of another Switch 2 game. The parts that are not specific to one game are
+carried over:
+
+| Part | Folder |
+|---|---|
+| Switch system services (applets, file system, saves, controllers, accounts, time, add-ons, network) | `horizon/` |
+| NVN to Vulkan graphics bridge, presentation, upscaling, overlays, telemetry | `gfx-bridge/` |
+| PS5 loader and runtime | `boot/r41-cold-check/`, `ps5/` |
+| Windows builder (your dump in, PS5 title out) | `ps5/builder/` |
+
+Pokopia-specific work (its render-resolution fixes, shader list, frame-generation tuning, voice
+routing) is still in the tree and is replaced or removed as Z-A bring-up reaches it. Many names
+in the code still say `pokopia`; they are renamed as each part is reworked.
+
+## Title
+
+- PS5 title ID: `PPSA94012`
+- Data folder on the console: `/data/pokemon-za/`
+
+The title art in `ps5/title/` is still the Pokopia port's placeholder and must be replaced
+before any release.
+
+## Releases
+
+None yet. The GitHub Actions workflows are parked in `ps5/ci-disabled/` until there is something
+to release.
+
+## License
+
+GPL-3.0-or-later. Third-party parts and their licenses: [THIRD_PARTY.md](THIRD_PARTY.md).

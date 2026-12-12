@@ -1,0 +1,104 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* R86: on-screen keyboard in the style of the Switch's software keyboard,
+ * drawn by the port and driven by the pad. It stands in for the swkbd library
+ * applet (horizon/applet.c) when the game asks for text. */
+#ifndef POKOPIA_OSK_H
+#define POKOPIA_OSK_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+enum { POKOPIA_OSK_TEXT = 128, POKOPIA_OSK_TITLE = 128 };
+
+typedef struct {
+    char text[POKOPIA_OSK_TEXT + 1]; /* ASCII */
+    unsigned length, max_length, min_length;
+    char title[POKOPIA_OSK_TITLE + 1];
+    unsigned row, key;
+    bool shift;
+    /* auto-repeat of the held direction */
+    int held_dx, held_dy;
+    uint64_t next_repeat_ms;
+} PokopiaOsk;
+
+/* Pad buttons as Switch bits (horizon/hid_ps4.c): A=Circle, B=Cross,
+ * X=Triangle, Y=Square, Plus=OPTIONS, Minus=touch pad, d-pad bits 12-15. */
+enum {
+    POKOPIA_OSK_A = 1u << 0, POKOPIA_OSK_B = 1u << 1, POKOPIA_OSK_X = 1u << 2, POKOPIA_OSK_Y = 1u << 3,
+    POKOPIA_OSK_PLUS = 1u << 10, POKOPIA_OSK_MINUS = 1u << 11,
+    POKOPIA_OSK_LEFT = 1u << 12, POKOPIA_OSK_UP = 1u << 13, POKOPIA_OSK_RIGHT = 1u << 14, POKOPIA_OSK_DOWN = 1u << 15,
+};
+
+typedef enum { POKOPIA_OSK_OPEN, POKOPIA_OSK_DONE, POKOPIA_OSK_CANCELLED } PokopiaOskState;
+
+void pokopia_osk_init(PokopiaOsk *osk, const char *title, unsigned max_length, unsigned min_length);
+/* One pad sample (buttons held now, left stick, -32767..32767 with up positive).
+ * Sets *changed when the picture must be redrawn. */
+PokopiaOskState pokopia_osk_input(PokopiaOsk *osk, uint64_t buttons, uint64_t previous, int lx, int ly,
+                                  uint64_t now_ms, bool *changed);
+
+/* Draws the title band (width x top rows) followed by the keyboard panel
+ * (width x bottom rows) into one buffer of 4-byte pixels, B,G,R,A when bgra. */
+void pokopia_osk_draw(const PokopiaOsk *osk, uint8_t *pixels, unsigned width, unsigned top, unsigned bottom,
+                      bool bgra, uint64_t now_ms);
+
+/* R92: the port settings menu (opened by holding the touch pad), drawn in the
+ * keyboard's style. It edits a copy of the settings; the caller applies them. */
+#include "port_settings.h"
+
+enum {
+    POKOPIA_MENU_FPS, POKOPIA_MENU_DEBUG, POKOPIA_MENU_PROMPTS, POKOPIA_MENU_CONFIRM, POKOPIA_MENU_SPEAKER,
+    POKOPIA_MENU_RUMBLE, POKOPIA_MENU_CAP,
+    POKOPIA_MENU_FRAMEGEN,
+    POKOPIA_MENU_UPSCALER, POKOPIA_MENU_SHARPNESS, POKOPIA_MENU_RESOLUTION, POKOPIA_MENU_LOGS, POKOPIA_MENU_LINKPLAY, POKOPIA_MENU_DLC, POKOPIA_MENU_UPDATES,
+    POKOPIA_MENU_CLOSE, POKOPIA_MENU_ROWS
+};
+
+typedef struct {
+    PokopiaSettings values;
+    unsigned row;
+    int held_dx, held_dy;
+    uint64_t next_repeat_ms;
+    bool notice;       /* a pop-up is showing (notice_title / notice_text); any button closes it */
+    char notice_title[40];
+    char notice_text[200]; /* wrapped to the pop-up's width */
+    bool notice_shown; /* it was shown in this opening of the menu (once is enough) */
+    bool updates;      /* the Updates page is showing (A on Updates); B goes back to the list */
+    unsigned scroll;   /* the Updates page's first line of notes */
+} PokopiaMenu;
+
+typedef enum { POKOPIA_MENU_OPEN, POKOPIA_MENU_CLOSED } PokopiaMenuState;
+
+void pokopia_menu_init(PokopiaMenu *menu, const PokopiaSettings *settings);
+/* Same pad conventions as pokopia_osk_input. A changes the selected value, B,
+ * OPTIONS or the touch pad close; *changed is set when values or the
+ * selection moved. */
+PokopiaMenuState pokopia_menu_input(PokopiaMenu *menu, uint64_t buttons, uint64_t previous, int lx, int ly,
+                                    uint64_t now_ms, bool *changed);
+/* Draws the whole panel (width x height, 4-byte pixels, B,G,R,A when bgra). */
+void pokopia_menu_draw(const PokopiaMenu *menu, uint8_t *pixels, unsigned width, unsigned height, bool bgra);
+/* A notice band (width x height, for the top of the screen), text in ASCII. */
+void pokopia_notice_draw(const char *text, uint8_t *pixels, unsigned width, unsigned height, bool bgra);
+/* 1.3.9: the save request prompt (telemetry.h): the maintainer's message and two buttons, "Send my save" (choice 0)
+ * and "Don't send" (choice 1, the one selected first). cross: Cross is the confirm button. */
+void pokopia_save_prompt_draw(const char *message, int choice, bool cross, uint8_t *pixels, unsigned width,
+                              unsigned height, bool bgra);
+
+/* The first-launch setup screen (gfx-bridge/setup_screen.c), drawn full screen. */
+typedef struct {
+    const char *version;
+    bool exefs, romfs, ok;      /* the game files found, and whether they are the right ones */
+    const char *why;            /* what is wrong with them, or "" */
+    const char *address, *code; /* the web page and its code ("" address: no network) */
+    bool connected, uploading;
+    const char *current;        /* the file being received */
+    uint64_t file_done, file_size, batch_done, batch_size;
+    unsigned files_done, files_total;
+    double speed;               /* bytes a second, averaged; 0 while unknown */
+    const char *message;
+    bool confirm_cross;         /* the confirm button is Cross (else Circle) */
+    bool starting;              /* Start was pressed: "Starting..." */
+} PokopiaSetupView;
+void pokopia_setup_draw(const PokopiaSetupView *view, uint8_t *pixels, unsigned width, unsigned height, bool bgra);
+
+#endif
