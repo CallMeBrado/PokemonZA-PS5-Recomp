@@ -617,6 +617,17 @@ static NvnFrontReplyKind record_timestamp(NvnReplay *replay, const uint64_t x[32
     Recording *recording = *find_recording(replay, x[0]);
     if (!recording)
         return NVN_FRONT_INVALID_GUEST;
+    if ((uint32_t)x[1] != 0 && replay->config.timestamp_ns) {
+        /* Z-A: other counters (samples passed for occlusion queries, primitive counts) are not measured: the
+         * report says 1 (visible, the safe answer) with the current time. */
+        CounterReport *destination = resolve_counter_report(&replay->config, recording->device, x[2]);
+        if (!destination)
+            return NVN_FRONT_INVALID_GUEST;
+        const CounterReport report = { .counter = 1, .timestamp = replay->config.timestamp_ns() };
+        memcpy(destination, &report, sizeof report);
+        note_skip("counter report written immediately (not measured)");
+        return NVN_FRONT_HANDLED;
+    }
     if ((uint32_t)x[1] != 0 || !replay->config.timestamp_ns)
         return NVN_FRONT_BOUNDARY;
     if (!resolve_counter_report(&replay->config, recording->device, x[2]))
