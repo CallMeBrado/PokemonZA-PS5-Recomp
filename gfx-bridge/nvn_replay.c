@@ -1245,7 +1245,9 @@ static NvnFrontReplyKind set_rectangle(NvnReplay *replay, const uint64_t x[32], 
     if (!recording)
         return NVN_FRONT_INVALID_GUEST;
     /* Z-A sets several viewports/scissors at once; the port renders with one, so the first is used. */
-    if (array && ((uint32_t)x[1] != 0 || (uint32_t)x[2] == 0))
+    if (array && (uint32_t)x[1] != 0)   /* Z-A: only viewport/scissor 0 is used; others are accepted */
+        return charge_recording(replay, recording, 16, 0) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
+    if (array && (uint32_t)x[2] == 0)
         return NVN_FRONT_BOUNDARY;
     if (viewport) {
         float next[4];
@@ -1562,24 +1564,35 @@ static NvnFrontReplyKind record_clear(NvnReplay *replay, const uint64_t x[32])
 {
     Recording *recording = *find_recording(replay, x[0]);
     uint32_t index = (uint32_t)x[1], mask = (uint32_t)x[3];
-    if (!recording || index >= recording->target_count || !recording->targets[index])
+    if (!recording)
         return NVN_FRONT_INVALID_GUEST;
     if (!mask)
         return NVN_FRONT_HANDLED;
     if (mask > 15)
         return NVN_FRONT_BOUNDARY;
+    /* Z-A: a clear the bridge cannot do (unbound index, unsupported or layered target, partial lower-left area)
+     * is skipped with a note instead of stopping the game. */
+    const char *skip = NULL;
     NvnFrontTextureInfo texture;
-    if (!get_color_target(replay, recording->device, recording->targets[index], &texture))
-        return NVN_FRONT_INVALID_GUEST;
-    if (texture.create_info.config.depth != 1)
-        return NVN_FRONT_BOUNDARY;
-    const NvnFrontTextureConfig *config = &texture.create_info.config;
-    const VkRect2D area = clear_area(recording, config);
-    if (area.offset.x || area.offset.y || area.extent.width != config->width || area.extent.height != config->height) {
+    if (index >= recording->target_count || !recording->targets[index])
+        skip = "clear of an unbound colour target skipped";
+    else if (!get_color_target(replay, recording->device, recording->targets[index], &texture))
+        skip = "clear of an unsupported colour target skipped";
+    else if (texture.create_info.config.depth != 1)
+        skip = "clear of a layered colour target skipped";
+    const NvnFrontTextureConfig *config = skip ? NULL : &texture.create_info.config;
+    const VkRect2D area = skip ? (VkRect2D){0} : clear_area(recording, config);
+    if (!skip && (area.offset.x || area.offset.y || area.extent.width != config->width ||
+                  area.extent.height != config->height)) {
         NvnFrontDeviceModes modes;
         if (!nvn_front_get_device_modes(replay->config.front, recording->device, &modes) ||
             modes.window_origin != NVN_FRONT_WINDOW_ORIGIN_UPPER_LEFT)
-            return NVN_FRONT_BOUNDARY;
+            skip = "partial clear with a lower-left origin skipped";
+    }
+    if (skip) {
+        note_skip(skip);
+        ++skip_counts[SKIP_CLEAR];
+        return charge_recording(replay, recording, 28, 0) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
     }
     Operation operation = { .kind = OP_CLEAR, .data.clear = {
         .address = recording->targets[index], .native = texture.native, .mask = mask, .area = area,
