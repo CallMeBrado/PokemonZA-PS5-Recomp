@@ -32,6 +32,8 @@ typedef struct {
     const void *(*read_guest)(void *opaque, uint64_t address, size_t bytes);
     uint32_t (*open_applet_resource)(void *opaque, uint64_t aruid);
     uint32_t (*copy_hid_memory)(void *opaque, size_t bytes);
+    /* Z-A: AcquireNpadStyleSetUpdateEventHandle: a readable event handle for that controller id. */
+    uint32_t (*copy_style_event)(void *opaque, uint32_t npad_id);
     uint32_t (*open_vibration_list)(void *opaque);
     bool (*vibrate)(void *opaque, float amplitude_low, float amplitude_high);
     void *(*get_transfer_memory)(void *opaque, uint32_t handle, uint64_t size);

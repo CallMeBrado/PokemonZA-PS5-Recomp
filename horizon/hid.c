@@ -69,12 +69,22 @@ static HznHidReply configure(HznHidState *state, const HznHidConfig *config, uin
         static const uint16_t none[] = {1, 21, 31, 32, 51, 56, 60, 61, 63, 64, 66, 67, 70, 72, 73, 75, 76, 78, 79, 81,
                                         91, 107, 122, 123, 124, 125, 126, 127, 130, 132, 134, 204, 207, 209, 210, 212,
                                         300, 301, 302, 303, 304, 305, 306, 307, 308, 310, 1002, 1004, 3111, 3113, 3135,
-                                        3142, 3143};
+                                        3142, 3143,
+                                        /* Z-A (Switch 1 SDK): SetNpadJoyHoldType, the xpad/gesture setters,
+                                         * SetNpadAnalogStickUseCenterClamp, SetNpadCaptureButtonAssignment */
+                                        120, 40, 41, 92, 135, 136, 137};
         static const struct { uint16_t command; uint8_t bytes; uint8_t value; } fixed[] = {
             {55, 8, 0}, {59, 8, 0}, {71, 8, 0}, {74, 8, 0}, {208, 8, 0}, {77, 4, 0}, {80, 4, 0}, {309, 4, 0},
             {83, 1, 0}, {1003, 1, 0}, {68, 1, 0}, {82, 1, 1}, {121, 8, 0}, {131, 1, 0}, {205, 1, 1}, {211, 1, 1},
             {400, 1, 0}, {1001, 8, 0},
         };
+        if (command == 106 && !request->has_copy_handle) {
+            /* Z-A: AcquireNpadStyleSetUpdateEventHandle(u32 npad id, u64 aruid, u64 event pointer) */
+            const uint32_t npad = request->raw_size >= 20 ? hzn_cmif_read32(request->raw + 16) : 0;
+            const uint32_t handle = config && config->copy_style_event ? config->copy_style_event(config->opaque, npad) : 0;
+            return svc_result(hzn_cmif_reply_copy_handle(tls, size, false, handle ? 0 : OUT_OF_RESOURCE, handle) ? 0 :
+                              INVALID_COMBINATION, command);
+        }
         if (request->has_copy_handle)
             goto not_simple;
         for (size_t i = 0; i < sizeof none / sizeof none[0]; ++i)

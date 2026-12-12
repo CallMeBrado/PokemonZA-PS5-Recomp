@@ -200,6 +200,10 @@ static SharedRead shared_hid = {
     .handle_base = HZN_EVENT_HANDLE_END + 2 * SHARED_READ_HANDLE_COUNT,
 };
 static HznHidState hid_state;
+/* Z-A: pl:u's shared font memory, served empty (no system fonts; the game draws with its own). */
+static SharedRead shared_font = {
+    .size = 0x1100000, .handle_base = HZN_EVENT_HANDLE_END + 3 * SHARED_READ_HANDLE_COUNT,
+};
 #ifdef _WIN32
 static char account_save_root[HZN_SAVE_PATH_MAX];
 #else
@@ -645,7 +649,7 @@ typedef enum { SERVICE_LM, SERVICE_APPLET, SERVICE_AOC, SERVICE_PCTL, SERVICE_TI
                SERVICE_FSP, SERVICE_ACCOUNT, SERVICE_AUDIO_USER, SERVICE_AUDIO_RENDERER_MANAGER,
                SERVICE_AUDIO_DEVICE, SERVICE_AUDIO_OUTPUT_MANAGER, SERVICE_AUDIO_OUT, SERVICE_HWOPUS,
                SERVICE_BSD_SSL, SERVICE_STPL, SERVICE_STPL_USER, SERVICE_OFFLINE_APP,
-               SERVICE_HID, SERVICE_HID_RESOURCE, SERVICE_HID_VIBRATION_LIST, SERVICE_PREPO, SERVICE_LDN, SERVICE_NGC } ServiceType;
+               SERVICE_HID, SERVICE_HID_RESOURCE, SERVICE_HID_VIBRATION_LIST, SERVICE_PREPO, SERVICE_LDN, SERVICE_NGC, SERVICE_PL } ServiceType;
 typedef struct {
     uint32_t handle;
     ServiceType type;
@@ -2091,6 +2095,7 @@ static MemoryInfo query_memory(uint64_t address)
 #ifdef POKOPIA_GFX
         { shared_streamplay.mapping.address, shared_streamplay.mapping.address + shared_streamplay.size, 0x06, 1 },
         { mapped_hid.address, mapped_hid.address + mapped_hid.size, 0x06, 1 },
+        { shared_font.mapping.address, shared_font.mapping.address + shared_font.size, 0x06, 1 },
 #endif
         { heap_size ? POKOPIA_BOOT_HEAP_BASE : 0, POKOPIA_BOOT_HEAP_BASE + heap_size, 0x05, 3 },
         { exception_context ? exception_context_address : 0, exception_context_address + 0x1000, 0x05, 3 },
@@ -6328,7 +6333,7 @@ static bool shared_memory_svc(Ctx *context, uint32_t number)
     const uint32_t handle = (uint32_t)context->x[0];
     SharedRead *const ranges[] = { &shared_clock,
 #ifdef POKOPIA_GFX
-        &shared_streamplay, &shared_hid,
+        &shared_streamplay, &shared_hid, &shared_font,
 #endif
     };
     SharedRead *shared = NULL;
@@ -6823,6 +6828,13 @@ static uint32_t clone_offline_app(void *opaque, HznOfflineApp *source)
     return source == &shared->service.offline_app ? clone_shared(shared, SERVICE_OFFLINE_APP) : 0;
 }
 
+/* Z-A: a controller's style-set update event (never signalled: the attached controller does not change). */
+static uint32_t hid_style_event(void *opaque, uint32_t npad_id)
+{
+    (void)opaque;
+    return hzn_events_copy_read(events, UINT64_C(0x4849445300) + (npad_id & 0xff));
+}
+
 /* nifm IRequest's two state events (Link Play): never signalled, no request is accepted. */
 static uint32_t nifm_request_event(void *opaque, unsigned which)
 {
@@ -7264,7 +7276,7 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
     }
     if (service && service->type >= SERVICE_HID && service->type <= SERVICE_HID_VIBRATION_LIST) {
         const HznHidConfig config = { .opaque = &shared_hid, .read_guest = read_guest,
-            .open_applet_resource = open_hid_resource, .copy_hid_memory = copy_input_memory,
+            .open_applet_resource = open_hid_resource, .copy_hid_memory = copy_input_memory, .copy_style_event = hid_style_event,
             .open_vibration_list = open_hid_vibration_list, .get_transfer_memory = get_hid_transfer_memory,
 #ifndef _WIN32
             .vibrate = vibrate_hid_pad,
@@ -7411,6 +7423,59 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
         fflush(probe_log);
         return true;
     }
+#ifdef POKOPIA_GFX
+    if (service && service->type == SERVICE_PL) {
+        /* Z-A: pl:u (shared system fonts). The fonts are not available, so the shared memory is empty and every
+         * font reports loaded at size 0; the game draws text with its own fonts. */
+        if ((request_type == 2 || request_type == 15) && !hzn_cmif_read32(tls + 4)) {   /* session close */
+            memset(tls, 0, 8);
+            context->x[0] = 0;
+            return true;
+        }
+        HznCmifRequest request;
+        uint32_t command = UINT32_MAX;
+        const bool domain = service->state.ectx_domain && (request_type == 4 || request_type == 6);
+        const size_t offset = domain ? 16 : 0;
+        const bool parsed = hzn_cmif_parse(tls, 0x100, &request) || hzn_cmif_parse_with_output(tls, 0x100, &request) ||
+                            hzn_cmif_parse_with_auto_output(tls, 0x100, &request);
+        if (parsed && request.raw_size >= offset + 16 && hzn_cmif_read32(request.raw + offset) == HZN_SFCI)
+            command = hzn_cmif_read32(request.raw + offset + 8);
+        if (request_type == 5 || request_type == 7) {
+            if (command != 0 && command != 3)
+                stop("unsupported shared-font control request", command);
+            uint32_t data = command == 0 ? 1 : 0x8000;
+            if (!hzn_cmif_reply(tls, 0x100, false, 0, &data))
+                stop("service control reply failed", command);
+            if (command == 0)
+                service->state.ectx_domain = true;
+            context->x[0] = 0;
+            return true;
+        }
+        bool ok;
+        if (command == 4) {
+            if (!shared_font.data)
+                shared_font.data = calloc(1, shared_font.size);
+            const uint32_t handle = shared_font.data ? copy_shared_read_handle(&shared_font) : 0;
+            ok = hzn_cmif_reply_copy_handle(tls, 0x100, domain, handle ? 0 : 0xce01, handle);
+        } else if (command == 1 || command == 2 || command == 3) {
+            const uint32_t value = command == 1 ? 1 : 0;   /* GetLoadState: loaded; GetSize, GetSharedMemoryAddressOffset: 0 */
+            ok = hzn_cmif_reply_data(tls, 0x100, domain, 0, &value, sizeof value);
+        } else if (command == 5) {
+            const uint32_t loaded_count[2] = { 1, 0 };   /* GetSharedFontInOrderOfPriority: loaded, no fonts */
+            ok = hzn_cmif_reply_data(tls, 0x100, domain, 0, loaded_count, sizeof loaded_count);
+        } else if (command == 0) {
+            ok = hzn_cmif_reply(tls, 0x100, domain, 0, NULL);   /* RequestLoad */
+        } else {
+            fprintf(probe_log, "pl:u: unsupported command %u (request type %u, words %08x %08x)\n", (unsigned)command,
+                    (unsigned)request_type, (unsigned)hzn_cmif_read32(tls), (unsigned)hzn_cmif_read32(tls + 4));
+            stop("unsupported shared-font command", command);
+        }
+        if (!parsed || !ok)
+            stop("shared-font reply failed", command);
+        context->x[0] = 0;
+        return true;
+    }
+#endif
     if (service && service->type == SERVICE_PREPO) {
         /* R74: prepo:u (play reports) is accepted and every report dropped.
          * The game opens it after character creation. */
@@ -7510,6 +7575,8 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
             type = SERVICE_ECTX;
         } else if (strcmp(reply.service, "prepo:u") == 0) {
             type = SERVICE_PREPO;
+        } else if (strcmp(reply.service, "pl:u") == 0) {
+            type = SERVICE_PL;
 #ifdef POKOPIA_AUDIO_OUT
         } else if (strcmp(reply.service, "aud:u") == 0) {
             type = SERVICE_AUDIO_USER;
