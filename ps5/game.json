@@ -40,7 +40,7 @@
  "_local_br_functions": "Functions whose unresolved 'br xN' jump inside themselves (threaded interpreters): the lifter dispatches over the function's own instructions instead of treating them as tail calls. Module-relative starts.",
  "local_br_functions": {
   "main": [
-   "0x17c6eb0"
+   "0x17c6eb0", "0x8a7890"
   ]
  }
 }

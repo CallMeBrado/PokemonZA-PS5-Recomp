@@ -6250,6 +6250,9 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
             reply.kind = window_reply;
         else {
             NvnFrontReplyKind frame_reply = nvn_frame_control(reply.name, context->x);
+            /* Z-A: debug labels on any object (memory pools, buffers, textures, ...) change nothing. */
+            if (frame_reply == NVN_FRONT_NOT_OURS && reply.name && strstr(reply.name, "SetDebugLabel"))
+                frame_reply = NVN_FRONT_HANDLED;
             if (frame_reply != NVN_FRONT_NOT_OURS)
                 reply.kind = frame_reply;
             else {
