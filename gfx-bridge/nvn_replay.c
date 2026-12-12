@@ -180,6 +180,7 @@ typedef struct Recording {
 
 typedef struct RecordedList {
     struct RecordedList *next;
+    struct RecordedList **pprev; /* Z-A: the link pointing here, for O(1) removal */
     uint64_t device, handle;
     size_t count;
     /* R63: bytes held and the last submit, for the bounded list cache. */
@@ -288,6 +289,11 @@ struct NvnReplay {
      * submitted first once they hold more than LIST_CACHE_BYTES. */
     size_t list_bytes, list_count;
     uint64_t use_clock;
+    /* Z-A: lists by handle ((handle - first handle) / 8). The game keeps ~150k lists and looks them up for
+     * every CallCommands; the linear chain walk made recording take ~1.7 s a frame. */
+    RecordedList **by_handle;
+    size_t by_handle_size;
+    RecordedList *no_list; /* always NULL: find_list's answer for an unknown handle */
     /* Z-A: render targets, viewport and scissor last bound on the device. The game records draws in secondary
      * command buffers that bind none of them and calls those from a buffer that has; a draw recorded without
      * them takes these. */
@@ -333,10 +339,38 @@ static void remove_recording(Recording **link)
     free(recording);
 }
 
+enum { FIRST_LIST_HANDLE = 0x7f10000000 };
+
+static RecordedList **handle_slot(NvnReplay *replay, uint64_t handle, bool grow)
+{
+    if (handle < FIRST_LIST_HANDLE || (handle & 7))
+        return NULL;
+    const uint64_t index = (handle - FIRST_LIST_HANDLE) >> 3;
+    if (index >= replay->by_handle_size) {
+        if (!grow || index > (UINT64_C(1) << 28))
+            return NULL;
+        size_t size = replay->by_handle_size ? replay->by_handle_size : 65536;
+        while (size <= index)
+            size *= 2;
+        RecordedList **grown = realloc(replay->by_handle, size * sizeof *grown);
+        if (!grown)
+            return NULL;
+        memset(grown + replay->by_handle_size, 0, (size - replay->by_handle_size) * sizeof *grown);
+        replay->by_handle = grown;
+        replay->by_handle_size = size;
+    }
+    return &replay->by_handle[index];
+}
+
 static void remove_list(NvnReplay *replay, RecordedList **link)
 {
     RecordedList *list = *link;
     *link = list->next;
+    if (list->next)
+        list->next->pprev = link;
+    RecordedList **slot = list->handle ? handle_slot(replay, list->handle, false) : NULL;
+    if (slot && *slot == list)
+        *slot = NULL;
     replay->list_bytes -= list->bytes;
     --replay->list_count;
     stream_release(list->operations, list->capacity);
@@ -392,6 +426,7 @@ void nvn_replay_destroy(NvnReplay *replay)
         remove_recording(&replay->recordings);
     while (replay->lists)
         remove_list(replay, &replay->lists);
+    free(replay->by_handle);
     free(replay);
 }
 
@@ -405,10 +440,11 @@ static Recording **find_recording(NvnReplay *replay, uint64_t encoder)
 
 static RecordedList **find_list(NvnReplay *replay, uint64_t handle)
 {
-    RecordedList **link = &replay->lists;
-    while (*link && (*link)->handle != handle)
-        link = &(*link)->next;
-    return link;
+    RecordedList **slot = handle_slot(replay, handle, false);
+    if (slot && *slot && (*slot)->handle == handle)
+        return (*slot)->pprev;
+    replay->no_list = NULL;
+    return &replay->no_list;
 }
 
 bool nvn_replay_take_memory_request(NvnReplay *replay, NvnReplayMemoryRequest *request)
@@ -3911,7 +3947,13 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     nvn_replay_cached_list_bytes = replay->list_bytes;
     nvn_replay_cached_lists = replay->list_count;
     remove_recording(link);
+    list->pprev = &replay->lists;
+    if (replay->lists)
+        replay->lists->pprev = &list->next;
     replay->lists = list;
+    RecordedList **slot = handle_slot(replay, list->handle, true);
+    if (slot)
+        *slot = list;
     replay->next_handle += 8;
 #if defined(__PROSPERO__)
     pokopia_trace_producer("rec-seal", 0, x[0], list->handle);
@@ -4441,6 +4483,9 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         if (!*link || (*link)->device != x[0])
             return NVN_FRONT_INVALID_GUEST;
         if (__atomic_load_n(&(*link)->pinned, __ATOMIC_ACQUIRE)) {
+            RecordedList **slot = handle_slot(replay, (*link)->handle, false);
+            if (slot && *slot == *link)
+                *slot = NULL;
             (*link)->handle = 0; /* R76: still executing; the cache evicts it later */
             (*link)->last_use = 0;
             return NVN_FRONT_HANDLED;

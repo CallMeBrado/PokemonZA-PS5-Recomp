@@ -5985,7 +5985,19 @@ static bool dispatch_graphics(Ctx *context, uint64_t address)
         atomic_store_explicit(&host_stats->in_host, 1, memory_order_relaxed);
     }
 #endif
+    const uint64_t slow_start = stat_now_ns();   /* Z-A bring-up: NVN calls that block a frame */
     const bool handled = dispatch_graphics_inner(context, address);
+    {
+        const uint64_t slow_ns = stat_now_ns() - slow_start;
+        static unsigned slow_logged;
+        if (slow_ns > UINT64_C(200000000) && slow_logged < 60) {
+            ++slow_logged;
+            fprintf(probe_log, "Slow NVN call %s %.0f ms address=%#" PRIx64 " x0=%#" PRIx64 " x1=%#" PRIx64
+                    " x2=%#" PRIx64 "\n", stat_call_name ? stat_call_name : "(unnamed)", slow_ns / 1e6, address,
+                    context->x[0], context->x[1], context->x[2]);
+            fflush(probe_log);
+        }
+    }
 #if defined(__PROSPERO__)
     if (host_stats) {
         atomic_store_explicit(&host_stats->in_host, 0, memory_order_relaxed);
@@ -8036,12 +8048,58 @@ static void guest_svc_inner(Ctx *context, uint32_t number)
             kernel_unlock();
         }
     }
-    if (hzn_event_svc(events, number, context->x, waiter_id))
+    if (number == 0x18) {   /* Z-A bring-up: which waits take long (frames take ~2 s) */
+        const uint64_t args[4] = {context->x[0], context->x[1], context->x[2], context->x[3]};
+        const uint64_t lr = context->x[30], started = stat_now_ns();
+        const bool done = hzn_event_svc(events, number, context->x, waiter_id);
+        const uint64_t took = stat_now_ns() - started;
+        static unsigned slow_logged;
+        if (done && took > UINT64_C(500000000) && slow_logged < 40) {
+            ++slow_logged;
+            const uint32_t count = (uint32_t)args[2];
+            const unsigned char *handles = count && count <= 64 ? read_guest(NULL, args[1], count * 4u) : NULL;
+            fprintf(probe_log, "Slow WaitSynchronization %.0f ms count=%u timeout=%" PRId64 " result=%#" PRIx64
+                    " lr=%#" PRIx64 " handles", took / 1e6, count, (int64_t)args[3], context->x[0], lr);
+            for (uint32_t i = 0; handles && i < count && i < 8; ++i) {
+                uint32_t handle;
+                memcpy(&handle, handles + i * 4u, 4);
+                fprintf(probe_log, " %#x", handle);
+            }
+            fputc('\n', probe_log);
+            fflush(probe_log);
+        }
+        if (done)
+            return;
+    } else if (hzn_event_svc(events, number, context->x, waiter_id))
         return;
     if ((number >= 0x1a && number <= 0x1d) || number == 0x34 || number == 0x35) {
         uint64_t id = hzn_thread_id(threads, context, 0xffff8000u);
         int32_t priority = hzn_thread_priority(threads, context);
-        if (hzn_key_sync_svc(key_sync, number, context->x, id, priority))
+        const uint64_t args[4] = {context->x[0], context->x[1], context->x[2], context->x[3]};
+        const uint64_t lr = context->x[30], fp = context->x[29], started = stat_now_ns();
+        const bool done = hzn_key_sync_svc(key_sync, number, context->x, id, priority);
+        const uint64_t took = stat_now_ns() - started;
+        static unsigned slow_sync_logged;   /* Z-A bring-up: frames take ~2 s; which waits are long */
+        if (done && (number == 0x1c || number == 0x34) && took > UINT64_C(300000000) && slow_sync_logged < 60) {
+            ++slow_sync_logged;
+            fprintf(probe_log, "Slow svc %#x %.0f ms tid=%" PRIu64 " x0=%#" PRIx64 " x1=%#" PRIx64 " x2=%#" PRIx64
+                    " x3=%" PRId64 " result=%#" PRIx64 " lr=%#" PRIx64, number, took / 1e6, id, args[0], args[1],
+                    args[2], (int64_t)args[3], context->x[0], lr);
+            uint64_t frame = fp;
+            for (int depth = 0; depth < 6 && frame; ++depth) {
+                const unsigned char *record = read_guest(NULL, frame, 16);
+                if (!record)
+                    break;
+                uint64_t next, ret;
+                memcpy(&next, record, 8);
+                memcpy(&ret, record + 8, 8);
+                fprintf(probe_log, " <- %#" PRIx64, ret);
+                frame = next;
+            }
+            fputc('\n', probe_log);
+            fflush(probe_log);
+        }
+        if (done)
             return;
     }
     kernel_lock();
