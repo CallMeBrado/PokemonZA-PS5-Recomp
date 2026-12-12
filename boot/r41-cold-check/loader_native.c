@@ -4950,6 +4950,14 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
         fflush(probe_log);
     }
 #else
+    {
+        static unsigned drawn;   /* Z-A bring-up */
+        if (++drawn == 1 || drawn % 600 == 0) {
+            fprintf(probe_log, "Drawn frame presented count=%u render serial=%" PRIu64 " %ux%u\n", drawn,
+                    texture->render_serial, image.create_info.config.width, image.create_info.config.height);
+            fflush(probe_log);
+        }
+    }
     const PokopiaLiveFrame frame = {
         .image = texture->backing.image, .format = texture->format,
         .extent = { image.create_info.config.width, image.create_info.config.height },

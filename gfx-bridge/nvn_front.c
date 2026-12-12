@@ -2356,7 +2356,12 @@ static NvnFrontReplyKind program_operation(NvnFront *front, uint32_t offset, uin
              * hash then covers the constants too. */
             const uint32_t constants = (end + 0xff) & ~0xffu;
             uint32_t constants_end = constants;
-            for (uint32_t block = constants; block < constants + 0x2000; block += 0x100) {
+            NvnFrontPoolHit code_pool;
+            uint64_t pool_left = 0;   /* bytes of the code's memory pool from the code address on */
+            if (nvn_front_resolve_pool(front, program->info.device, shader->code_address, 1, &code_pool) &&
+                code_pool.config.size > code_pool.offset)
+                pool_left = code_pool.config.size - code_pool.offset;
+            for (uint32_t block = constants; block < constants + 0x2000 && block + 0x100 <= pool_left; block += 0x100) {
                 const uint8_t *data = read_guest(front, shader->code_address + block, 0x100);
                 if (!data || read32(data) == 0x12345678 || read32(data) == 0x12345679)
                     break;

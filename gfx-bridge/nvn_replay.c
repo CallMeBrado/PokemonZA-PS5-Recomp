@@ -2604,6 +2604,10 @@ static bool generic_texture_token(const char *token, size_t length, unsigned *sl
 
 /* R66: detailed notes for draws the general path skips, capped so they never
  * crowd out the other notes. */
+/* Z-A: NVN1 Maxwell shaders read the driver's c[0]; the only word seen is +0x644, the draw's base instance
+ * (gl_InstanceIndex - gl_BaseInstance + c[0][0x644]). All zero: right for draws with base instance 0. */
+static const uint8_t nvn1_driver_constants[0x1000];
+
 static void note_skip_detail(const char *text)
 {
     if (skip_note_count < SKIP_NOTES - 24)
@@ -2892,8 +2896,17 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     const unsigned stage_count = record->target ? 2 : 1;
     for (unsigned stage = 0; stage < stage_count; ++stage) {
         NvnFrontProgramInfo program;
-        if (!require_program_stage(config->front, device, record->program[stage], stage, &program, &stages[stage]))
+        if (!require_program_stage(config->front, device, record->program[stage], stage, &program, &stages[stage])) {
+            static unsigned noted;   /* Z-A bring-up: which stage and why */
+            if (noted < 8) {
+                ++noted;
+                char note[160];
+                snprintf(note, sizeof note, "general draw: stage%u unavailable program=%#llx hash=%s", stage,
+                         (unsigned long long)record->program[stage], stages[stage].hash ? stages[stage].hash : "-");
+                note_skip_detail(note);
+            }
             GENERIC_SKIP("general draw: program stage unavailable");
+        }
         /* R95: debug/skip in the mailbox names a shader hash whose draws are skipped. */
         if (nvn_replay_skip_hash[0] && stages[stage].hash && !strcmp(stages[stage].hash, nvn_replay_skip_hash))
             GENERIC_SKIP(NULL);
@@ -2909,6 +2922,11 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                         GENERIC_SKIP("general draw: uniform slot out of range");
                     draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
                         item->binding, {stages[stage].constants, stages[stage].constants_bytes}};
+                } else if (cb == 0) {
+                    if (draw.uniform_count >= POKOPIA_GENERIC_UNIFORMS)
+                        GENERIC_SKIP("general draw: uniform slot out of range");
+                    draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
+                        item->binding, {nvn1_driver_constants, sizeof nvn1_driver_constants}};
                 } else if (cb < 3) {
                     GENERIC_SKIP("general draw: shader reads a driver constant buffer (cb0-cb2)");
                 } else {
@@ -2961,8 +2979,13 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                         GENERIC_SKIP("general draw: uniform slot out of range");
                     draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
                         binding, {stages[stage].constants, stages[stage].constants_bytes}};
+                } else if (cb == 0) {
+                    if (draw.uniform_count >= POKOPIA_GENERIC_UNIFORMS)
+                        GENERIC_SKIP("general draw: uniform slot out of range");
+                    draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
+                        binding, {nvn1_driver_constants, sizeof nvn1_driver_constants}};
                 } else if (cb < 3) {
-                    if (execute) {
+                    {
                         char note[160];
                         snprintf(note, sizeof note, "general draw: stage%u %s reads driver cb%lu [%s]", stage,
                                  stages[stage].hash ? stages[stage].hash : "?", cb, resources);
