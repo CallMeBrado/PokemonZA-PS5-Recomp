@@ -410,6 +410,8 @@ class Builder:
         za = self.src / "upstream/switch2-recomp-0.2.0/recomp/games" / GAME.id
         shutil.copytree(self.src / "ps5/recomp-games" / GAME.id, za)
         shutil.copy2(self.src / "ps5/game.json", za / "game.json")
+        subprocess.run([sys.executable, "-I", str(self.src / "ps5/recomp-games/patch_upstream.py"),
+                        str(self.src / "upstream/switch2-recomp-0.2.0/recomp")], check=True)
         opus = self.src / "upstream/opus-1.6.1"
         shutil.copytree(self.toolchain / "opus/include", opus / "include")
         shutil.copy2(self.toolchain / "opus/COPYING", opus / "COPYING")
@@ -429,6 +431,8 @@ class Builder:
         # the marker records the sites the module was translated with: other sites translate it again
         # (main only: its port sites change between versions; sdk's are regenerated the same each build)
         stamp = "ok " + hashlib.sha256(Path(sites).read_bytes()).hexdigest() + "\n" if name == "main" and sites else "ok\n"
+        if lifter == "upstream":   # Z-A: the game profile's extra entries translate the module again when they change
+            stamp = stamp.rstrip("\n") + " " + hashlib.sha256(PROFILE.read_bytes()).hexdigest() + "\n"
         marker = out / ".lifted"
         if marker.exists() and (marker.read_text() == stamp or (stamp == "ok\n" and marker.read_text().startswith("ok"))):
             return
@@ -437,7 +441,7 @@ class Builder:
         out.mkdir(parents=True)
         recomp = self.upstream_recomp if lifter == "upstream" else self.release_recomp
         args = ["lift", str(self.exefs / name), str(out), "--name", name, "--base", hex(base), "--index", str(index),
-                "--game", "generic", "--shards", str(shards), "--jobs", str(self.jobs)]
+                "--game", GAME.id if lifter == "upstream" else "generic", "--shards", str(shards), "--jobs", str(self.jobs)]
         if sites:
             args += ["--sites", str(sites)]
         self.runner.run(self.python() + [str(HERE / "pipeline.py"), "--lift-one", str(recomp), json.dumps(args)],

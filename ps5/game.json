@@ -16,8 +16,31 @@
  },
  "_modules": "Lifted modules. Indices keep the Pokopia port's numbering (rtld stays 3) with no subsdk0.",
  "modules": [
-  {"name": "main", "base": "0x7100000000", "index": 0, "shards": 230},
-  {"name": "sdk", "base": "0x7500000000", "index": 1, "shards": 45}
+  {
+   "name": "main",
+   "base": "0x7100000000",
+   "index": 0,
+   "shards": 230
+  },
+  {
+   "name": "sdk",
+   "base": "0x7500000000",
+   "index": 1,
+   "shards": 45
+  }
  ],
- "rtld": {"base": "0x7700000000", "index": 3}
+ "rtld": {
+  "base": "0x7700000000",
+  "index": 3
+ },
+ "_extra_entries": "Function entries the lifter's discovery misses (reached only through pointers), module-relative, from 'unimplemented guest call' stops.",
+ "extra_entries": {
+  "main": []
+ },
+ "_local_br_functions": "Functions whose unresolved 'br xN' jump inside themselves (threaded interpreters): the lifter dispatches over the function's own instructions instead of treating them as tail calls. Module-relative starts.",
+ "local_br_functions": {
+  "main": [
+   "0x17c6eb0"
+  ]
+ }
 }

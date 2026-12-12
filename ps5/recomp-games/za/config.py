@@ -27,5 +27,9 @@ class Config(GameConfig):
               [ModuleSpec("rtld", int(_GAME["rtld"]["base"], 16), "rtld")]
     overrides = {}
     # rtld's process entry (0x0) has no FDE, symbol or direct branch, so discovery never roots it
-    extra_entries = {"rtld": [0x0]}
+    extra_entries = {"rtld": [0x0], **{name: [int(v, 16) for v in values]
+                                       for name, values in _GAME.get("extra_entries", {}).items()}}
     patches = None
+    # Applied by ps5/recomp-games/patch_upstream.py: unresolved `br` in these functions stays inside them.
+    local_br_functions = {name: {int(v, 16) for v in values}
+                          for name, values in _GAME.get("local_br_functions", {}).items()}
