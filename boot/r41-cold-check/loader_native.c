@@ -649,7 +649,7 @@ typedef enum { SERVICE_LM, SERVICE_APPLET, SERVICE_AOC, SERVICE_PCTL, SERVICE_TI
                SERVICE_FSP, SERVICE_ACCOUNT, SERVICE_AUDIO_USER, SERVICE_AUDIO_RENDERER_MANAGER,
                SERVICE_AUDIO_DEVICE, SERVICE_AUDIO_OUTPUT_MANAGER, SERVICE_AUDIO_OUT, SERVICE_HWOPUS,
                SERVICE_BSD_SSL, SERVICE_STPL, SERVICE_STPL_USER, SERVICE_OFFLINE_APP,
-               SERVICE_HID, SERVICE_HID_RESOURCE, SERVICE_HID_VIBRATION_LIST, SERVICE_PREPO, SERVICE_LDN, SERVICE_NGC, SERVICE_PL } ServiceType;
+               SERVICE_HID, SERVICE_HID_RESOURCE, SERVICE_HID_VIBRATION_LIST, SERVICE_PREPO, SERVICE_LDN, SERVICE_NGC, SERVICE_PL, SERVICE_CSRNG } ServiceType;
 typedef struct {
     uint32_t handle;
     ServiceType type;
@@ -7500,6 +7500,43 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
         return true;
     }
 #ifdef POKOPIA_GFX
+    if (service && service->type == SERVICE_CSRNG) {
+        /* Z-A: csrng GenerateRandomBytes (cmd 0) into its B buffer, from an OS-seeded splitmix64 stream. */
+        if ((request_type == 2 || request_type == 15) && !hzn_cmif_read32(tls + 4)) {
+            memset(tls, 0, 8);
+            context->x[0] = 0;
+            return true;
+        }
+        HznCmifRequest request;
+        const bool parsed = hzn_cmif_parse(tls, 0x100, &request) || hzn_cmif_parse_with_output(tls, 0x100, &request);
+        const uint32_t command = parsed && request.raw_size >= 16 && hzn_cmif_read32(request.raw) == HZN_SFCI ?
+                                 hzn_cmif_read32(request.raw + 8) : UINT32_MAX;
+        bool ok = false;
+        if (request_type == 5 || request_type == 7) {
+            const uint32_t data = 0x8000;
+            ok = command == 3 && hzn_cmif_reply(tls, 0x100, false, 0, &data);
+        } else if (command == 0) {
+            static uint64_t state;
+            if (!state && !hzn_get_info_entropy_seed(&state))
+                state = stat_now_ns();
+            uint64_t address, bytes;
+            uint8_t *out = hipc_b_buffer(tls, 0, &address, &bytes) && bytes ? write_guest(NULL, address, (size_t)bytes) : NULL;
+            for (uint64_t i = 0; out && i < bytes; i += 8) {
+                uint64_t z = (state += UINT64_C(0x9e3779b97f4a7c15));
+                z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+                z ^= z >> 31;
+                memcpy(out + i, &z, bytes - i < 8 ? (size_t)(bytes - i) : 8);
+            }
+            ok = hzn_cmif_reply(tls, 0x100, false, out || !bytes ? 0 : 0xcc01, NULL);
+        }
+        if (!ok) {
+            fprintf(probe_log, "csrng: unsupported request type %u command %u\n", (unsigned)request_type, (unsigned)command);
+            stop("unsupported csrng request", command);
+        }
+        context->x[0] = 0;
+        return true;
+    }
     if (service && service->type == SERVICE_PL) {
         /* Z-A: pl:u (shared system fonts). The fonts are not available, so the shared memory is empty and every
          * font reports loaded at size 0; the game draws text with its own fonts. */
@@ -7687,6 +7724,8 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
             type = SERVICE_PREPO;
         } else if (strcmp(reply.service, "pl:u") == 0) {
             type = SERVICE_PL;
+        } else if (strcmp(reply.service, "csrng") == 0) {
+            type = SERVICE_CSRNG;
 #ifdef POKOPIA_AUDIO_OUT
         } else if (strcmp(reply.service, "aud:u") == 0) {
             type = SERVICE_AUDIO_USER;

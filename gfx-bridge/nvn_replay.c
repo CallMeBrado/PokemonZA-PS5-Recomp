@@ -4085,6 +4085,10 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         NAME_IS("nvnCommandBufferPopDebugGroupGraphics") || NAME_IS("nvnCommandBufferPopDebugGroupCompute") ||
         NAME_IS("nvnCommandBufferSetTiledCacheTileSize") ||
         NAME_IS("nvnCommandBufferSetDepthClamp") ||   /* Z-A: depth clamp is not replayed */
+        /* Z-A: conditional rendering; everything renders (no occlusion-query predication yet) */
+        NAME_IS("nvnCommandBufferSetRenderEnable") || NAME_IS("nvnCommandBufferSetRenderEnableConditional") ||
+        NAME_IS("nvnCommandBufferSetComputeEnable") || NAME_IS("nvnCommandBufferSetComputeEnableConditional") ||
+        NAME_IS("nvnCommandBufferSetCopyEnable") || NAME_IS("nvnCommandBufferSetCopyEnableConditional") ||
         /* Z-A: rendering state the replay does not model yet (SetBlendColor should be implemented). */
         NAME_IS("nvnCommandBufferSetAlphaRef") ||
         NAME_IS("nvnCommandBufferSetConservativeRasterEnable") ||
