@@ -17,7 +17,7 @@ enum {
     GUEST_PAGE_SIZE = 0x1000,
 };
 
-enum { MAX_DECODERS = 32, FIRST_DECODER_ID = 2 };
+enum { MAX_DECODERS = 256, FIRST_DECODER_ID = 2 };
 
 /* Z-A: single-stream decoder objects opened in the domain (OpenHardwareOpusDecoder / Ex). */
 typedef struct {
