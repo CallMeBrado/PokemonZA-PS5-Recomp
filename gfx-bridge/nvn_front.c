@@ -2351,6 +2351,26 @@ static NvnFrontReplyKind program_operation(NvnFront *front, uint32_t offset, uin
                 return NVN_FRONT_INVALID_GUEST;
             }
             shader->parsed.code_bytes = (end + 31) & ~31u;
+            /* The compiler's constant data (read as c[1]) follows at the next 0x100 boundary, up to the next
+             * program's header; trailing all-zero 0x100 blocks are dropped, at most 8 KiB are taken. The block's
+             * hash then covers the constants too. */
+            const uint32_t constants = (end + 0xff) & ~0xffu;
+            uint32_t constants_end = constants;
+            for (uint32_t block = constants; block < constants + 0x2000; block += 0x100) {
+                const uint8_t *data = read_guest(front, shader->code_address + block, 0x100);
+                if (!data || read32(data) == 0x12345678 || read32(data) == 0x12345679)
+                    break;
+                bool zero = true;
+                for (uint32_t w = 0; w < 0x100 && zero; w += 8)
+                    zero = read64(data + w) == 0;
+                if (!zero)
+                    constants_end = block + 0x100;
+            }
+            if (constants_end > constants) {
+                shader->parsed.constants_offset = constants;
+                shader->parsed.constants_bytes = constants_end - constants;
+                shader->parsed.code_bytes = constants_end;
+            }
         }
         NvnFrontPoolHit hit;
         if (!nvn_front_resolve_pool(front, program->info.device, shader->code_address, shader->parsed.code_bytes, &hit))

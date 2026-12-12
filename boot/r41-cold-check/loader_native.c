@@ -5851,14 +5851,6 @@ static void save_missing_shader(const NvnFrontShaderData *shader, const char *ha
         return;
     fwrite(shader->code, 1, shader->parsed.code_bytes, file);
     fclose(file);
-    if (version == 1 && saved_count <= 64) {   /* Z-A bring-up: what follows an NVN1 program (constant data?) */
-        snprintf(path, sizeof path, "/data/pokemon-za/debug/missing/tail_%s.bin", hash);
-        file = fopen(path, "wb");
-        if (file) {
-            fwrite((const uint8_t *)shader->code + shader->parsed.code_bytes, 1, 0x200, file);
-            fclose(file);
-        }
-    }
     snprintf(path, sizeof path, "/data/pokemon-za/debug/missing/ctrl_%s.bin", hash);
     file = fopen(path, "wb");
     if (!file)

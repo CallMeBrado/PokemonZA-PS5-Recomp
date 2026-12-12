@@ -42,13 +42,19 @@ def main():
                 continue
             start = 0x30
             ctrl = bytearray(0x800)
-            struct.pack_into('<I', ctrl, 0x6f8, len(code) - start)
+            const_off, const_size = int(r['const_off'], 0), int(r['const_size'], 0)
+            if const_size and const_off + const_size <= len(code):
+                struct.pack_into('<I', ctrl, 0x6fc, const_size)
+                struct.pack_into('<I', ctrl, 0x700, const_off)
+            else:
+                const_off = const_size = 0
+            struct.pack_into('<I', ctrl, 0x6f8, (const_off or len(code)) - start)
             struct.pack_into('<I', ctrl, 0x708, start)
             struct.pack_into('<I', ctrl, 0x714, STAGES[r['stage']])
             shutil.copyfile(os.path.join(src, r['code_file']), os.path.join(a.out, f'code_{h}.bin'))
             open(os.path.join(a.out, f'ctrl_{h}.bin'), 'wb').write(ctrl)
             rows.append([f'za_{h}', r['stage'], '0x0', hex(len(code)), '0x0', '0x800', hex(start),
-                         hex(len(code) - start), '0', '0', h, f'code_{h}.bin', f'ctrl_{h}.bin'])
+                         hex((const_off or len(code)) - start), hex(const_off), hex(const_size), h, f'code_{h}.bin', f'ctrl_{h}.bin'])
     with open(os.path.join(a.out, 'manifest.tsv'), 'w', newline='') as f:
         f.write('\t'.join(HEADER) + '\n')
         for row in rows:
