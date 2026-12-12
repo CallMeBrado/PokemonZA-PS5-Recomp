@@ -80,6 +80,21 @@ bool hzn_readonly_span_map(HznReadonlyPage *page, uint64_t address, size_t size,
     /* Request a non-replacing hint. Orbis uses FreeBSD's MAP_ANON value. */
     void *memory = mmap(wanted, reservation_bytes, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | ORBIS_MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED && errno == ENOMEM) {
+        /* Z-A: the large eboot leaves little flexible memory; big read-only spans (the 17 MiB shared font block)
+         * come from direct memory instead. Its physical pages are kept for the life of the process. */
+        off_t physical;
+        if (sceKernelAllocateDirectMemory(0, (off_t)sceKernelGetDirectMemorySize(), reservation_bytes,
+                                          RESERVATION_BYTES, ORBIS_KERNEL_WB_ONION, &physical) == 0) {
+            memory = wanted;
+            if (sceKernelMapDirectMemory(&memory, reservation_bytes, ORBIS_KERNEL_PROT_CPU_RW, 0, physical,
+                                         RESERVATION_BYTES) != 0) {
+                sceKernelReleaseDirectMemory(physical, reservation_bytes);
+                memory = MAP_FAILED;
+                errno = ENOMEM;
+            }
+        }
+    }
     if (memory == MAP_FAILED) {
         page->last_host_error = errno;
         return false;

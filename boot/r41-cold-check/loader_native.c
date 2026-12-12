@@ -6828,6 +6828,85 @@ static uint32_t clone_offline_app(void *opaque, HznOfflineApp *source)
     return source == &shared->service.offline_app ? clone_shared(shared, SERVICE_OFFLINE_APP) : 0;
 }
 
+/* Z-A: shared system fonts from the PS5's own fonts. Each Switch font slot gets a PS5 font with a similar
+ * script coverage; the shared memory holds {magic ^ key, size ^ key} then the plain font file, as on the Switch. */
+static struct { uint32_t type, offset, size; } font_slots[6];
+static unsigned font_slot_count;
+
+static void build_shared_fonts(void)
+{
+    static bool built;
+    if (built)
+        return;
+    built = true;
+    uint8_t *memory = calloc(1, shared_font.size);
+    if (!memory)
+        return;
+    shared_font.data = memory;
+    static const char *const files[6] = {
+        "SSTJpPro-Regular.otf",      /* 0 Standard (Latin + Japanese) */
+        "DFHEI5-SONY.ttf",           /* 1 Chinese Simplified */
+        "DFHEI5-SONY.ttf",           /* 2 Chinese Simplified extension */
+        "DFHEI5-SONY.ttf",           /* 3 Chinese Traditional */
+        "YoonGothicProSIE760.otf",   /* 4 Korean */
+        "SST-Roman.otf",             /* 5 Nintendo extended (no button icons) */
+    };
+    uint32_t at = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        unsigned same = 0;
+        while (same < i && strcmp(files[same], files[i]))
+            ++same;
+        if (same < i && font_slots[same].size) {   /* one copy for slots that share a file */
+            font_slots[i] = (typeof(font_slots[i])){ i, font_slots[same].offset, font_slots[same].size };
+            continue;
+        }
+        char path[128];
+        snprintf(path, sizeof path, "/preinst/common/font/%s", files[i]);
+        FILE *file = fopen(path, "rb");
+        size_t bytes = 0;
+        if (file) {
+            fseek(file, 0, SEEK_END);
+            const long length = ftell(file);
+            fseek(file, 0, SEEK_SET);
+            if (length > 0 && at + 8 + (uint64_t)length <= shared_font.size)
+                bytes = fread(memory + at + 8, 1, (size_t)length, file);
+            fclose(file);
+        }
+        fprintf(probe_log, "Shared font %u: %s (%zu bytes)\n", i, path, bytes);
+        if (!bytes)
+            continue;
+        const uint32_t key = 0x49621806, magic = 0x18029a7f;
+        const uint32_t header[2] = { magic ^ key, (uint32_t)bytes ^ key };
+        memcpy(memory + at, header, sizeof header);
+        font_slots[i] = (typeof(font_slots[i])){ i, at + 8, (uint32_t)bytes };
+        at = (at + 8 + (uint32_t)bytes + 3) & ~3u;
+    }
+    font_slot_count = 0;
+    for (unsigned i = 0; i < 6; ++i)
+        if (font_slots[i].size)
+            font_slots[font_slot_count++] = font_slots[i];
+    fflush(probe_log);
+}
+
+/* The address and size of the request's nth B (receive) buffer descriptor, from the HIPC header. */
+static bool hipc_b_buffer(const uint8_t *tls, unsigned n, uint64_t *address, uint64_t *size)
+{
+    const uint32_t w0 = hzn_cmif_read32(tls), w1 = hzn_cmif_read32(tls + 4);
+    const unsigned x = (w0 >> 16) & 15, a = (w0 >> 20) & 15, b = (w0 >> 24) & 15;
+    if (n >= b)
+        return false;
+    size_t at = 8;
+    if (w1 >> 31) {
+        const uint32_t special = hzn_cmif_read32(tls + at);
+        at += 4 + ((special & 1) ? 8 : 0) + 4 * (((special >> 1) & 15) + ((special >> 5) & 15));
+    }
+    at += 8 * x + 12 * a + 12 * n;
+    const uint32_t d0 = hzn_cmif_read32(tls + at), d1 = hzn_cmif_read32(tls + at + 4), d2 = hzn_cmif_read32(tls + at + 8);
+    *size = d0 | ((uint64_t)((d2 >> 24) & 15) << 32);
+    *address = d1 | ((uint64_t)((d2 >> 28) & 15) << 32) | ((uint64_t)((d2 >> 2) & 7) << 36);
+    return true;
+}
+
 /* Z-A: a controller's style-set update event (never signalled: the attached controller does not change). */
 static uint32_t hid_style_event(void *opaque, uint32_t npad_id)
 {
@@ -7436,8 +7515,24 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
         uint32_t command = UINT32_MAX;
         const bool domain = service->state.ectx_domain && (request_type == 4 || request_type == 6);
         const size_t offset = domain ? 16 : 0;
-        const bool parsed = hzn_cmif_parse(tls, 0x100, &request) || hzn_cmif_parse_with_output(tls, 0x100, &request) ||
-                            hzn_cmif_parse_with_auto_output(tls, 0x100, &request);
+        bool parsed = hzn_cmif_parse(tls, 0x100, &request) || hzn_cmif_parse_with_output(tls, 0x100, &request) ||
+                      hzn_cmif_parse_with_auto_output(tls, 0x100, &request);
+        if (!parsed && (request_type == 4 || request_type == 6)) {
+            /* GetSharedFontInOrderOfPriority carries three B buffers: find the raw data after the descriptors. */
+            const uint32_t w0 = hzn_cmif_read32(tls), w1 = hzn_cmif_read32(tls + 4);
+            size_t at = 8;
+            if (w1 >> 31) {
+                const uint32_t special = hzn_cmif_read32(tls + at);
+                at += 4 + ((special & 1) ? 8 : 0) + 4 * (((special >> 1) & 15) + ((special >> 5) & 15));
+            }
+            at += 8 * ((w0 >> 16) & 15) + 12 * (((w0 >> 20) & 15) + ((w0 >> 24) & 15) + ((w0 >> 28) & 15));
+            at = (at + 15) & ~(size_t)15;
+            memset(&request, 0, sizeof request);
+            request.type = request_type;
+            request.raw = tls + at;
+            request.raw_size = (w1 & 0x3ff) * 4 > at - 8 ? (w1 & 0x3ff) * 4 - (at - 8) : 0;
+            parsed = at < 0x100 && request.raw_size >= 16;
+        }
         if (parsed && request.raw_size >= offset + 16 && hzn_cmif_read32(request.raw + offset) == HZN_SFCI)
             command = hzn_cmif_read32(request.raw + offset + 8);
         if (request_type == 5 || request_type == 7) {
@@ -7452,16 +7547,34 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
             return true;
         }
         bool ok;
+        if (command == 4 || command == 5)
+            build_shared_fonts();
         if (command == 4) {
-            if (!shared_font.data)
-                shared_font.data = calloc(1, shared_font.size);
             const uint32_t handle = shared_font.data ? copy_shared_read_handle(&shared_font) : 0;
             ok = hzn_cmif_reply_copy_handle(tls, 0x100, domain, handle ? 0 : 0xce01, handle);
         } else if (command == 1 || command == 2 || command == 3) {
-            const uint32_t value = command == 1 ? 1 : 0;   /* GetLoadState: loaded; GetSize, GetSharedMemoryAddressOffset: 0 */
+            /* GetLoadState: loaded; GetSize / GetSharedMemoryAddressOffset: of the font type in the request */
+            build_shared_fonts();
+            const uint32_t type = request.raw_size >= offset + 20 ? hzn_cmif_read32(request.raw + offset + 16) : 0;
+            uint32_t value = command == 1 ? 1 : 0;
+            for (unsigned i = 0; command != 1 && i < 6; ++i)
+                if (font_slots[i].size && font_slots[i].type == type)
+                    value = command == 2 ? font_slots[i].size : font_slots[i].offset;
             ok = hzn_cmif_reply_data(tls, 0x100, domain, 0, &value, sizeof value);
         } else if (command == 5) {
-            const uint32_t loaded_count[2] = { 1, 0 };   /* GetSharedFontInOrderOfPriority: loaded, no fonts */
+            /* GetSharedFontInOrderOfPriority: font types, offsets and sizes in three B buffers */
+            for (unsigned which = 0; which < 3; ++which) {
+                uint64_t address, bytes;
+                if (!hipc_b_buffer(tls, which, &address, &bytes))
+                    break;
+                uint8_t *out = bytes ? write_guest(NULL, address, (size_t)bytes) : NULL;
+                for (unsigned i = 0; out && i < font_slot_count && (i + 1) * 4 <= bytes; ++i) {
+                    const uint32_t value = which == 0 ? font_slots[i].type : which == 1 ? font_slots[i].offset :
+                                                                                           font_slots[i].size;
+                    memcpy(out + 4 * i, &value, 4);
+                }
+            }
+            const uint32_t loaded_count[2] = { 1, font_slot_count };
             ok = hzn_cmif_reply_data(tls, 0x100, domain, 0, loaded_count, sizeof loaded_count);
         } else if (command == 0) {
             ok = hzn_cmif_reply(tls, 0x100, domain, 0, NULL);   /* RequestLoad */
