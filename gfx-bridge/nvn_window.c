@@ -8,7 +8,9 @@
 enum {
     BUILDER_DEVICE = 0x08, BUILDER_COUNT = 0x10, BUILDER_ACTIVE = 0x14,
     BUILDER_NATIVE = 0x18, BUILDER_INTERVAL = 0x20, BUILDER_TEXTURES = 0x28,
-    BUILDER_HDR = 0x30, BUILDER_SIZE = 0x60,
+    /* Z-A (SDK 19): NVNwindowBuilder is 0x40 bytes with no HDR block (NVN2's is 0x60 with HDR at 0x30); writing
+     * 0x60 overran the game's stack next to its builder. The window keeps the default HDR values itself. */
+    BUILDER_HDR = 0x30, BUILDER_SIZE = 0x40,
     WINDOW_DEVICE = 0x00, WINDOW_NATIVE = 0x08, WINDOW_CROP = 0x10,
     WINDOW_COUNT = 0x20, WINDOW_ACTIVE = 0x24, WINDOW_INTERVAL = 0x28,
     /* Z-A (SDK 19): NVNwindow is 0x180 bytes; its game keeps its own members right after it (0x218 is NVN2's). */
@@ -187,7 +189,7 @@ static NvnFrontReplyKind initialize(NvnWindowBridge *bridge, uint64_t x[32])
     store32(fields + WINDOW_COUNT, info.texture_count);
     store32(fields + WINDOW_ACTIVE, info.active_texture_count);
     store32(fields + WINDOW_INTERVAL, info.present_interval);
-    memcpy(fields + WINDOW_HDR, builder + BUILDER_HDR, sizeof default_hdr);
+    memcpy(fields + WINDOW_HDR, default_hdr, sizeof default_hdr);
     memcpy(fields + WINDOW_TEXTURES, info.textures, array_size);
     memcpy(object, fields, sizeof fields);
     *link = window;
@@ -290,8 +292,7 @@ NvnFrontReplyKind nvn_window_dispatch(NvnWindowBridge *bridge, const char *name,
     switch (call) {
     case SET_DEVICE: store64(builder + BUILDER_DEVICE, x[1]); break;
     case SET_DEFAULTS:
-        memset(builder + BUILDER_COUNT, 0, BUILDER_HDR - BUILDER_COUNT);
-        memcpy(builder + BUILDER_HDR, default_hdr, sizeof default_hdr);
+        memset(builder + BUILDER_COUNT, 0, BUILDER_SIZE - BUILDER_COUNT);
         break;
     case SET_NATIVE: store64(builder + BUILDER_NATIVE, x[1]); break;
     case SET_TEXTURES:

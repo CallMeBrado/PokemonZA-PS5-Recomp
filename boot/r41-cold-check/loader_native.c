@@ -1983,6 +1983,16 @@ static _Noreturn void stop(const char *reason, uint64_t detail)
 #endif
     fprintf(probe_log, "STOP %s detail=%#" PRIx64 " guest-function=%#" PRIx64 " lr=%#" PRIx64 "\n",
             reason, detail, context->fn, context->x[30]);
+    /* Z-A bring-up: the guest frame chain (x29) and the first arguments. */
+    fprintf(probe_log, "  x0=%#" PRIx64 " x1=%#" PRIx64 " x2=%#" PRIx64 " x19=%#" PRIx64 " x20=%#" PRIx64 " sp=%#" PRIx64 "\n",
+            context->x[0], context->x[1], context->x[2], context->x[19], context->x[20], context->x[31]);
+    for (uint64_t fp = context->x[29], depth = 0; depth < 16 && fp && !(fp & 7); ++depth) {
+        const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
+        if (fp < UINT64_C(0x7800000000) || fp >= UINT64_C(0x7e20000000))
+            break;
+        fprintf(probe_log, "  frame %u: return %#" PRIx64 "\n", (unsigned)depth, frame[1]);
+        fp = frame[0];
+    }
 #if defined(__PROSPERO__)
     /* 1.3.2: the command number goes with the reason, so a report keeps it even without the log's stop line. */
     static char reported[96];
