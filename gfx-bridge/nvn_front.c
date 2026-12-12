@@ -836,21 +836,26 @@ static NvnFrontReplyKind pool_operation(NvnFront *front, uint32_t offset, uint64
     if (!pool)
         return NVN_FRONT_INVALID_GUEST;
     switch (offset) {
-    case POOL_FINALIZE:
-        if (pool->texture_uses)
-            return NVN_FRONT_INVALID_GUEST;
-        for (const DescriptorPool *descriptors = front->descriptor_pools; descriptors; descriptors = descriptors->next)
-            if (descriptors->info.memory_pool == x[0])
-                return NVN_FRONT_INVALID_GUEST;
-        for (const Buffer *buffer = front->buffers; buffer; buffer = buffer->next)
-            if (buffer->pool == pool)
-                return NVN_FRONT_INVALID_GUEST;
-        for (const CommandBuffer *command = front->command_buffers; command; command = command->next)
-            if (command->info.command_pool == x[0])
-                return NVN_FRONT_INVALID_GUEST;
+    case POOL_FINALIZE: {
+        /* Z-A finalizes pools that textures, buffers or descriptor pools still name (NVN leaves those objects
+         * unusable). Such a pool leaves the lookups but its record is kept, so the objects pointing at it stay
+         * valid; a pool with no users is freed as before. */
+        bool referenced = pool->texture_uses != 0;
+        for (const DescriptorPool *descriptors = front->descriptor_pools; !referenced && descriptors;
+             descriptors = descriptors->next)
+            referenced = descriptors->info.memory_pool == x[0];
+        for (const Buffer *buffer = front->buffers; !referenced && buffer; buffer = buffer->next)
+            referenced = buffer->pool == pool;
+        for (const CommandBuffer *command = front->command_buffers; !referenced && command; command = command->next)
+            referenced = command->info.command_pool == x[0];
         unindex_pool(front, pool);
-        remove_pool(link);
+        if (referenced) {
+            *link = pool->next;   /* unlinked, not freed */
+        } else {
+            remove_pool(link);
+        }
         break;
+    }
     case POOL_MAP:
         x[0] = (pool->config.flags & POOL_CPU_NO_ACCESS) ? 0 : pool->config.storage;
         break;

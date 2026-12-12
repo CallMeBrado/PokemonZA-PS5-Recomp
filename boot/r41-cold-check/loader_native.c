@@ -626,6 +626,25 @@ static void update_guest_pad(void)
         pad.lx = pad.ly = pad.rx = pad.ry = 0;
     }
 #endif
+    {   /* Z-A bring-up: what the game is given */
+        static uint64_t last_buttons;
+        static int32_t last_axes[4];
+        static unsigned changes;
+        const int32_t axes[4] = {pad.lx, pad.ly, pad.rx, pad.ry};
+        bool moved = pad.buttons != last_buttons;
+        for (int a = 0; a < 4; ++a)
+            moved = moved || (axes[a] - last_axes[a] > 4000 || last_axes[a] - axes[a] > 4000);
+        if (moved && changes < 60) {
+            ++changes;
+            fprintf(probe_log, "Pad published t=%.2fs connected=%d buttons=%#" PRIx64 " lx=%d ly=%d rx=%d ry=%d"
+                    " styles=%#x ids=%#x active=%d\n", pokopia_boot_monotonic_ns() * 1e-9, (int)pad.connected,
+                    (uint64_t)pad.buttons, axes[0], axes[1], axes[2], axes[3], (unsigned)hid_state.styles,
+                    (unsigned)hid_state.ids, (int)hid_state.npad_active);
+            fflush(probe_log);
+            last_buttons = pad.buttons;
+            memcpy(last_axes, axes, sizeof axes);
+        }
+    }
     hzn_hid_publish(mapped_hid.writer, &hid_state, &pad);
 #if defined(__PROSPERO__)
     pthread_mutex_unlock(&pad_mutex);

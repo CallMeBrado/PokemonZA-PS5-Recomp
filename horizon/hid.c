@@ -521,6 +521,16 @@ void hzn_hid_publish(void *memory, const HznHidState *hid, const HznHidPad *pad)
                                                  (UINT64_C(1) << 14) : 0, memory_order_release);
     if (connected)
         put32(entry + NPAD_STYLE, HZN_HID_STYLE_FULLKEY);
+    /* Z-A: the game also lists the Handheld npad (id 0x20, entry 8); give it the same pad so a game that reads
+     * Handheld first sees the controller. */
+    if (hid->ids & (1u << 8)) {
+        uint8_t *handheld = base + NPADS + 8 * NPAD_BYTES;
+        const bool on = hid->npad_active && (hid->styles & 2u) && pad && pad->connected;
+        publish_ring(handheld + 0x378, on ? &state : NULL, sizeof state);
+        publish_ring(handheld + SYSTEM_EXT_RING, on ? &state : NULL, sizeof state);
+        put32(handheld + NPAD_DEVICE_TYPE, on ? 1 : 0);
+        put32(handheld + NPAD_STYLE, on ? 2u : 0);
+    }
 }
 
 
