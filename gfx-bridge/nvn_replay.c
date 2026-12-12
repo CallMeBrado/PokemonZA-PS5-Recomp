@@ -288,9 +288,24 @@ struct NvnReplay {
      * submitted first once they hold more than LIST_CACHE_BYTES. */
     size_t list_bytes, list_count;
     uint64_t use_clock;
+    /* Z-A: render targets, viewport and scissor last bound on the device. The game records draws in secondary
+     * command buffers that bind none of them and calls those from a buffer that has; a draw recorded without
+     * them takes these. */
+    struct {
+        bool targets_valid, viewport_valid, scissor_valid;
+        uint64_t device, targets[COLOR_TARGETS], depth_target;
+        uint32_t target_layers[COLOR_TARGETS], target_levels[COLOR_TARGETS], target_count;
+        float viewport[4], depth_range[2];
+        int32_t scissor[4];
+        uint32_t raster_bound;   /* the four raster states, as Recording.raster_bound */
+        bool blend_enable, unsupported_color, polygon_offset_fill, unsupported_polygon;
+        bool depth_test, depth_write, stencil_test;
+        uint32_t blend_mask, color_write_mask, color_write_masks, cull, front_face, polygon_mode, depth_func;
+        NvnFrontStencilInfo stencil_faces[2];
+    } inherit;
 };
 
-enum { LIST_CACHE_BYTES = 12u * 1024 * 1024, LIST_CACHE_KEEP = 64 };
+enum { LIST_CACHE_BYTES = 64u * 1024 * 1024, LIST_CACHE_KEEP = 64 };   /* Z-A: 12 MiB evicted lists before CallCommands */
 const char *nvn_replay_boundary_reason;
 uint64_t nvn_replay_lists_evicted, nvn_replay_evicted_submits;
 size_t nvn_replay_cached_lists, nvn_replay_cached_list_bytes;
@@ -942,6 +957,15 @@ static NvnFrontReplyKind set_render_targets(NvnReplay *replay, const uint64_t x[
     memcpy(recording->target_levels, levels, sizeof levels);
     recording->target_count = count;
     recording->depth_target = x[4];
+    if (present || x[4]) {
+        replay->inherit.targets_valid = true;
+        replay->inherit.device = recording->device;
+        memcpy(replay->inherit.targets, targets, sizeof targets);
+        memcpy(replay->inherit.target_layers, layers, sizeof layers);
+        memcpy(replay->inherit.target_levels, levels, sizeof levels);
+        replay->inherit.target_count = count;
+        replay->inherit.depth_target = x[4];
+    }
     return NVN_FRONT_HANDLED;
 }
 
@@ -1264,6 +1288,9 @@ static NvnFrontReplyKind set_rectangle(NvnReplay *replay, const uint64_t x[32], 
             return NVN_FRONT_BOUNDARY;
         memcpy(recording->viewport, next, sizeof next);
         recording->viewport_set = true;
+        memcpy(replay->inherit.viewport, next, sizeof next);
+        memcpy(replay->inherit.depth_range, recording->depth_range, sizeof recording->depth_range);
+        replay->inherit.viewport_valid = true;
     } else {
         int32_t next[4];
         if (array) {
@@ -1279,6 +1306,8 @@ static NvnFrontReplyKind set_rectangle(NvnReplay *replay, const uint64_t x[32], 
             return NVN_FRONT_BOUNDARY;
         memcpy(recording->scissor, next, sizeof next);
         recording->scissor_set = true;
+        memcpy(replay->inherit.scissor, next, sizeof next);
+        replay->inherit.scissor_valid = true;
     }
     return NVN_FRONT_HANDLED;
 }
@@ -1336,6 +1365,10 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         r->blend_mask = state.blend_mask;
         r->unsupported_color = state.logic_op != 3 || state.alpha_func != 8;
         r->raster_bound |= 1;
+        replay->inherit.blend_enable = r->blend_enable;
+        replay->inherit.blend_mask = r->blend_mask;
+        replay->inherit.unsupported_color = r->unsupported_color;
+        replay->inherit.raster_bound |= 1;
     } else if (NAME_IS("nvnCommandBufferBindChannelMaskState")) {
         uint32_t masks;
         if (!r || !nvn_front_read_channel_masks(front, x[1], &masks))
@@ -1345,6 +1378,9 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         r->color_write_mask = masks & 15;
         r->color_write_masks = masks;
         r->raster_bound |= 2;
+        replay->inherit.color_write_mask = r->color_write_mask;
+        replay->inherit.color_write_masks = r->color_write_masks;
+        replay->inherit.raster_bound |= 2;
     } else if (NAME_IS("nvnCommandBufferBindPolygonState")) {
         NvnFrontPolygonInfo state;
         if (!r || !nvn_front_read_polygon(front, x[1], &state))
@@ -1360,6 +1396,12 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         r->polygon_offset_fill = (state.offset_enables & 4u) != 0;
         r->unsupported_polygon = false;
         r->raster_bound |= 4;
+        replay->inherit.cull = r->cull;
+        replay->inherit.front_face = r->front_face;
+        replay->inherit.polygon_mode = r->polygon_mode;
+        replay->inherit.polygon_offset_fill = r->polygon_offset_fill;
+        replay->inherit.unsupported_polygon = r->unsupported_polygon;
+        replay->inherit.raster_bound |= 4;
     } else if (NAME_IS("nvnCommandBufferBindDepthStencilState")) {
         NvnFrontDepthStencilInfo state;
         if (!r || !nvn_front_read_depth_stencil(front, x[1], &state))
@@ -1374,6 +1416,13 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         r->stencil_faces[0] = state.front;
         r->stencil_faces[1] = state.back;
         r->raster_bound |= 8;
+        replay->inherit.depth_test = r->depth_test;
+        replay->inherit.depth_write = r->depth_write;
+        replay->inherit.depth_func = r->depth_func;
+        replay->inherit.stencil_test = r->stencil_test;
+        replay->inherit.stencil_faces[0] = r->stencil_faces[0];
+        replay->inherit.stencil_faces[1] = r->stencil_faces[1];
+        replay->inherit.raster_bound |= 8;
     } else if (NAME_IS("nvnCommandBufferBindMultisampleState")) {
         NvnFrontMultisampleInfo state;
         if (!r || !nvn_front_read_multisample(front, x[1], &state))
@@ -1963,6 +2012,50 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     const uint32_t index_type = indexed ? (uint32_t)x[2] : 0;
     if (indexed && index_type != 1 && index_type != 2)
         { note_skip("general record: 8-bit indices"); return NVN_FRONT_BOUNDARY; }
+    if (r->target_count == 0 && !r->depth_target && replay->inherit.targets_valid &&
+        replay->inherit.device == r->device) {   /* Z-A: secondary command buffer */
+        memcpy(r->targets, replay->inherit.targets, sizeof r->targets);
+        memcpy(r->target_layers, replay->inherit.target_layers, sizeof r->target_layers);
+        memcpy(r->target_levels, replay->inherit.target_levels, sizeof r->target_levels);
+        r->target_count = replay->inherit.target_count;
+        r->depth_target = replay->inherit.depth_target;
+        note_skip("general record: render targets inherited from the last bound (secondary command buffer)");
+    }
+    if (!r->viewport_set && replay->inherit.viewport_valid) {
+        memcpy(r->viewport, replay->inherit.viewport, sizeof r->viewport);
+        memcpy(r->depth_range, replay->inherit.depth_range, sizeof r->depth_range);
+        r->viewport_set = true;
+    }
+    if (!r->scissor_set && replay->inherit.scissor_valid) {
+        memcpy(r->scissor, replay->inherit.scissor, sizeof r->scissor);
+        r->scissor_set = true;
+    }
+    const uint32_t take = replay->inherit.raster_bound & ~r->raster_bound;
+    if (take & 1) {
+        r->blend_enable = replay->inherit.blend_enable;
+        r->blend_mask = replay->inherit.blend_mask;
+        r->unsupported_color = replay->inherit.unsupported_color;
+    }
+    if (take & 2) {
+        r->color_write_mask = replay->inherit.color_write_mask;
+        r->color_write_masks = replay->inherit.color_write_masks;
+    }
+    if (take & 4) {
+        r->cull = replay->inherit.cull;
+        r->front_face = replay->inherit.front_face;
+        r->polygon_mode = replay->inherit.polygon_mode;
+        r->polygon_offset_fill = replay->inherit.polygon_offset_fill;
+        r->unsupported_polygon = replay->inherit.unsupported_polygon;
+    }
+    if (take & 8) {
+        r->depth_test = replay->inherit.depth_test;
+        r->depth_write = replay->inherit.depth_write;
+        r->depth_func = replay->inherit.depth_func;
+        r->stencil_test = replay->inherit.stencil_test;
+        r->stencil_faces[0] = replay->inherit.stencil_faces[0];
+        r->stencil_faces[1] = replay->inherit.stencil_faces[1];
+    }
+    r->raster_bound |= take;
     NvnFrontTextureInfo target = {0}, depth_target = {0};
     /* R63: up to eight colour targets. color0 must be present when there are
      * several; later empty slots are allowed. R62 lumped every rejection into one

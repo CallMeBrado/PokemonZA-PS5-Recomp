@@ -2277,6 +2277,16 @@ static NvnFrontReplyKind program_operation(NvnFront *front, uint32_t offset, uin
     if (count && !entries)
         return NVN_FRONT_INVALID_GUEST;
 
+    if (stride == 0x18 && front->config.note) {   /* Z-A bring-up: what the Ext entries' third field holds */
+        static unsigned logged;
+        for (uint32_t i = 0; i < count && logged < 24; ++i, ++logged) {
+            const uint64_t third = read64(entries + i * stride + 16);
+            front->config.note(front->config.backend_opaque, "SetShadersExt entry third lo", i, (int32_t)third);
+            front->config.note(front->config.backend_opaque, "SetShadersExt entry third hi", i, (int32_t)(third >> 32));
+            const uint8_t *code = read_guest(front, read64(entries + i * stride), 4);
+            front->config.note(front->config.backend_opaque, "SetShadersExt entry code magic", i, code ? (int32_t)read32(code) : -1);
+        }
+    }
     NvnFrontShaderData shaders[PROGRAM_MAX_STAGES] = {0};
     for (uint32_t i = 0; i < count; ++i) {
         NvnFrontShaderData *shader = &shaders[i];

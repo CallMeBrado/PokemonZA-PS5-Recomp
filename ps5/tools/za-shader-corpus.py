@@ -6,6 +6,8 @@ code block, first 16 hex digits), so results.tsv rows match the console's lookup
 
 Compute programs are left out: the compact control carries no work-group size.
 
+Every manifest*.tsv in each input directory is read (keep one per pull).
+
 Usage: za-shader-corpus.py <missing dir> [<missing dir> ...] --out <corpus dir>
 """
 import argparse, csv, os, shutil, struct
@@ -22,8 +24,11 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     seen, rows, skipped = set(), [], 0
-    for src in a.inputs:
-        for r in csv.DictReader(open(os.path.join(src, 'manifest.tsv'), newline=''), delimiter='\t'):
+    manifests = [os.path.join(src, n) for src in a.inputs for n in sorted(os.listdir(src))
+                 if n.startswith('manifest') and n.endswith('.tsv')]   # manifest.tsv or one per pull
+    for path in manifests:
+        src = os.path.dirname(path)
+        for r in csv.DictReader(open(path, newline=''), delimiter='\t'):
             h = r['code_sha1_16']
             if h in seen:
                 continue

@@ -4925,6 +4925,12 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
     if (!texture || !texture->backing.image || !texture->render_serial) {
         if (replay_worker_thread) {
             release_nvn_image(x[1], index); /* R78: nothing drawn yet; drop this frame */
+            static unsigned dropped;   /* Z-A bring-up: why nothing reaches the window image */
+            if (++dropped % 300 == 1) {
+                fprintf(probe_log, "Present dropped (window image never drawn) count=%u\n", dropped);
+                nvn_replay_report_skips(probe_log);
+                fflush(probe_log);
+            }
             return NVN_FRONT_HANDLED;
         }
         return NVN_FRONT_BOUNDARY;
@@ -5845,6 +5851,14 @@ static void save_missing_shader(const NvnFrontShaderData *shader, const char *ha
         return;
     fwrite(shader->code, 1, shader->parsed.code_bytes, file);
     fclose(file);
+    if (version == 1 && saved_count <= 64) {   /* Z-A bring-up: what follows an NVN1 program (constant data?) */
+        snprintf(path, sizeof path, "/data/pokemon-za/debug/missing/tail_%s.bin", hash);
+        file = fopen(path, "wb");
+        if (file) {
+            fwrite((const uint8_t *)shader->code + shader->parsed.code_bytes, 1, 0x200, file);
+            fclose(file);
+        }
+    }
     snprintf(path, sizeof path, "/data/pokemon-za/debug/missing/ctrl_%s.bin", hash);
     file = fopen(path, "wb");
     if (!file)
