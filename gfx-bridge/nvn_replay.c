@@ -49,7 +49,7 @@ enum { TEXTURE_SLOTS = 32, COMPUTE_STORAGE_SLOTS = 16 };
 enum { STENCIL_VALUE_MASK, STENCIL_WRITE_MASK, STENCIL_REFERENCE, STENCIL_VALUE_COUNT };
 
 /* R61: what the general draw path keeps beyond the pinned path's snapshot. */
-enum { GENERIC_UNIFORM_SLOTS = 8, GENERIC_VERTEX_TEXTURES = 16, GENERIC_STREAM_SLOTS = 8, GENERIC_ATTRIBUTE_SLOTS = 16 };
+enum { GENERIC_UNIFORM_SLOTS = 14,   /* Z-A: uniform slots up to 13 (c[16]) */ GENERIC_VERTEX_TEXTURES = 16, GENERIC_STREAM_SLOTS = 8, GENERIC_ATTRIBUTE_SLOTS = 16 };
 
 typedef struct {
     uint64_t target, depth_target, program[2], texture_pool, sampler_pool;
@@ -302,10 +302,12 @@ struct NvnReplay {
         bool depth_test, depth_write, stencil_test;
         uint32_t blend_mask, color_write_mask, color_write_masks, cull, front_face, polygon_mode, depth_func;
         NvnFrontStencilInfo stencil_faces[2];
+        BufferRange uniform[NVN_SHADER_COMPUTE][UNIFORM_BUFFERS];   /* graphics stages */
+        uint64_t texture_pool, sampler_pool, textures[NVN_SHADER_COMPUTE][TEXTURE_SLOTS];
     } inherit;
 };
 
-enum { LIST_CACHE_BYTES = 64u * 1024 * 1024, LIST_CACHE_KEEP = 64 };   /* Z-A: 12 MiB evicted lists before CallCommands */
+enum { LIST_CACHE_BYTES = 128u * 1024 * 1024, LIST_CACHE_KEEP = 64 };   /* Z-A: 12 MiB evicted lists before CallCommands */
 const char *nvn_replay_boundary_reason;
 uint64_t nvn_replay_lists_evicted, nvn_replay_evicted_submits;
 size_t nvn_replay_cached_lists, nvn_replay_cached_list_bytes;
@@ -996,9 +998,9 @@ static NvnFrontReplyKind set_descriptor_pool(NvnReplay *replay, const uint64_t x
     if (!charge_recording(replay, recording, 0, 16))
         return NVN_FRONT_BOUNDARY;
     if (sampler)
-        recording->sampler_pool = x[1];
+        recording->sampler_pool = replay->inherit.sampler_pool = x[1];
     else
-        recording->texture_pool = x[1];
+        recording->texture_pool = replay->inherit.texture_pool = x[1];
     return NVN_FRONT_HANDLED;
 }
 
@@ -1172,6 +1174,8 @@ static NvnFrontReplyKind bind_texture(NvnReplay *replay, const uint64_t x[32])
     if (!charge_recording(replay, r, command_bytes, compute && !command_bytes ? 16 : 0))
         return NVN_FRONT_BOUNDARY;
     r->textures[stage][slot] = x[3];
+    if (stage < NVN_SHADER_COMPUTE)
+        replay->inherit.textures[stage][slot] = x[3];
     return NVN_FRONT_HANDLED;
 }
 
@@ -1243,6 +1247,8 @@ static NvnFrontReplyKind bind_buffers(NvnReplay *replay, const uint64_t x[32], b
         if (!charge_recording(replay, recording, bytes, 0))
             return NVN_FRONT_BOUNDARY;
         bindings[first] = (BufferRange){args[1], (size_t)args[2]};
+        if (uniform)
+            replay->inherit.uniform[stage][first] = bindings[first];
         return NVN_FRONT_HANDLED;
     }
     const uint8_t *ranges = replay->config.read_guest(replay->config.opaque, args[2], count * 16u);
@@ -1260,6 +1266,8 @@ static NvnFrontReplyKind bind_buffers(NvnReplay *replay, const uint64_t x[32], b
     if (!charge_recording(replay, recording, 8 + (uniform ? 8 : 16) * count, 0))
         return NVN_FRONT_BOUNDARY;
     memcpy(bindings + first, pending, count * sizeof pending[0]);
+    if (uniform)
+        memcpy(replay->inherit.uniform[stage] + first, pending, count * sizeof pending[0]);
     return NVN_FRONT_HANDLED;
 }
 
@@ -2056,6 +2064,18 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         r->stencil_faces[1] = replay->inherit.stencil_faces[1];
     }
     r->raster_bound |= take;
+    for (unsigned stage = 0; stage < NVN_SHADER_COMPUTE; ++stage)   /* Z-A: uniform buffers bound by the caller */
+        for (unsigned slot = 0; slot < UNIFORM_BUFFERS; ++slot)
+            if (!r->uniform[stage][slot].address && replay->inherit.uniform[stage][slot].address)
+                r->uniform[stage][slot] = replay->inherit.uniform[stage][slot];
+    if (!r->texture_pool)
+        r->texture_pool = replay->inherit.texture_pool;
+    if (!r->sampler_pool)
+        r->sampler_pool = replay->inherit.sampler_pool;
+    for (unsigned stage = 0; stage < NVN_SHADER_COMPUTE; ++stage)
+        for (unsigned slot = 0; slot < TEXTURE_SLOTS; ++slot)
+            if (!r->textures[stage][slot])
+                r->textures[stage][slot] = replay->inherit.textures[stage][slot];
     NvnFrontTextureInfo target = {0}, depth_target = {0};
     /* R63: up to eight colour targets. color0 must be present when there are
      * several; later empty slots are allowed. R62 lumped every rejection into one
@@ -3926,7 +3946,9 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32])
     for (uint32_t h = 0; h < count; ++h) {
         uint64_t handle;
         memcpy(&handle, handles + h * 8u, sizeof handle);
-        const RecordedList *list = handle ? *find_list(replay, handle) : NULL;
+        RecordedList *list = handle ? *find_list(replay, handle) : NULL;
+        if (list)
+            list->last_use = ++replay->use_clock;   /* kept like a submitted list */
         if (!list) {
             note_skip("CallCommands: unknown or evicted command handle skipped");
             continue;
