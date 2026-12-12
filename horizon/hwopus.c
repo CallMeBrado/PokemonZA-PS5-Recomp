@@ -160,6 +160,19 @@ HznHwopusReply hzn_hwopus_send_sync(HznHwopus *manager, uint8_t *tls, size_t siz
     if (hzn_cmif_read32(cmif) != HZN_SFCI)
         return handled(INVALID_COMBINATION);
     const uint32_t command = hzn_cmif_read32(cmif + 8);
+    if (command == 1 || command == 5 || command == 8) {
+        /* Z-A: GetWorkBufferSize / Ex / ExEx for a single-stream decoder: sample rate and channel count in the raw
+         * data (the Ex forms add flags the decoder size does not depend on). */
+        const uint32_t rate = hzn_cmif_read32(cmif + 16), channels = hzn_cmif_read32(cmif + 20);
+        if ((rate != 8000 && rate != 12000 && rate != 16000 && rate != 24000 && rate != 48000) ||
+            !channels || channels > 2)
+            return wrote(hzn_cmif_reply(tls, size, domain, INVALID_COMBINATION, NULL));
+        const opus_int32 decoder_bytes = opus_decoder_get_size((int)channels);
+        if (decoder_bytes <= 0)
+            return wrote(hzn_cmif_reply(tls, size, domain, INVALID_COMBINATION, NULL));
+        const uint32_t aligned_bytes = ((uint32_t)decoder_bytes + GUEST_PAGE_SIZE - 1) & ~(GUEST_PAGE_SIZE - 1u);
+        return wrote(hzn_cmif_reply_data(tls, size, domain, 0, &aligned_bytes, sizeof aligned_bytes));
+    }
     if (command != GET_MULTISTREAM_WORK_SIZE_EXEX)
         return boundary(command);
     if (domain && hzn_cmif_read32(request.raw) >> 16 != 16)

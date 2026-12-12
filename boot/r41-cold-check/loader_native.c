@@ -6740,7 +6740,8 @@ static void send_audio(ServiceSession *service, uint8_t *tls, uint32_t request_t
     const bool cmif = parsed && request.raw_size >= 16 && hzn_cmif_read32(request.raw) == HZN_SFCI;
     const uint32_t command = cmif ? hzn_cmif_read32(request.raw + 8) : UINT32_MAX;
     const bool simple = cmif && !request.has_pid && !request.has_copy_handle && !request.has_buffer_descriptors;
-    if (out && simple && (request.type == 5 || request.type == 7) && command == 3) {
+    if ((out || renderer_manager || device || user || out_manager) && simple && (request.type == 5 || request.type == 7) &&
+        command == 3) {
         const uint32_t pointer_buffer_size = 0x8000;
         if (!hzn_cmif_reply(tls, 0x100, false, 0, &pointer_buffer_size))
             stop("audio pointer buffer reply failed", command);
@@ -7512,6 +7513,10 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
 #ifdef POKOPIA_AUDIO_OUT
         } else if (strcmp(reply.service, "aud:u") == 0) {
             type = SERVICE_AUDIO_USER;
+        } else if (strcmp(reply.service, "audout:u") == 0) {
+            type = SERVICE_AUDIO_OUTPUT_MANAGER;   /* Z-A: the Switch 1 audio output service, opened directly */
+        } else if (strcmp(reply.service, "audren:u") == 0) {
+            type = SERVICE_AUDIO_RENDERER_MANAGER;   /* Z-A: the Switch 1 audio renderer service, opened directly */
 #endif
 #ifdef POKOPIA_HWOPUS
         } else if (strcmp(reply.service, "hwopus") == 0) {
