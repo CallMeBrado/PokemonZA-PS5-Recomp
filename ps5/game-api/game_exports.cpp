@@ -10,15 +10,16 @@
 
 #include "../../cpu-probe/generated/lift-7700000000/funcs.h"
 #include "../../gfx-bridge/sdk-graphics.inc"
+#include "../../gfx-bridge/sdk-worker.inc"
 #include "../../loader-probe/generated/process.inc"
 
 #ifndef POKOPIA_GAME_VERSION
-#define POKOPIA_GAME_VERSION "2.0.1 (655360)"
+#define POKOPIA_GAME_VERSION "Switch 2 Edition (393216)"
 #endif
 
 extern "C" {
-extern const NxModule nxmod_main, nxmod_sdk, nxmod_subsdk0;
-extern const uint32_t nxmod_main_abi, nxmod_sdk_abi, nxmod_subsdk0_abi;
+extern const NxModule nxmod_main, nxmod_sdk;
+extern const uint32_t nxmod_main_abi, nxmod_sdk_abi;
 extern const PokopiaGameExports pokopia_game_exports;
 }
 
@@ -42,10 +43,10 @@ extern "C" __attribute__((visibility("default"))) const PokopiaGameExports pokop
 
     .module_main = &nxmod_main,
     .module_sdk = &nxmod_sdk,
-    .module_subsdk0 = &nxmod_subsdk0,
+    .module_subsdk0 = nullptr,   /* Z-A has no subsdk0 */
     .abi_main = &nxmod_main_abi,
     .abi_sdk = &nxmod_sdk_abi,
-    .abi_subsdk0 = &nxmod_subsdk0_abi,
+    .abi_subsdk0 = nullptr,
 
     .modules = game_modules,
     .module_count = COUNT(game_modules),
@@ -64,6 +65,15 @@ extern "C" __attribute__((visibility("default"))) const PokopiaGameExports pokop
     .thread_destroy = POKOPIA_THREAD_DESTROY,
     .gs_flag = POKOPIA_GS_FLAG,
     .nv_driver_slot = POKOPIA_NV_DRIVER_SLOT,
+    .nvn_bootstrap = POKOPIA_NVN_BOOTSTRAP,
+    .nvn_bootstrap_internal = POKOPIA_NVN_BOOTSTRAP_INTERNAL,
+    .vi_calls = { POKOPIA_VI_INITIALIZE, POKOPIA_VI_FINALIZE, POKOPIA_VI_OPEN_DEFAULT_DISPLAY, POKOPIA_VI_CLOSE_DISPLAY,
+                  POKOPIA_VI_CREATE_LAYER, POKOPIA_VI_DESTROY_LAYER, POKOPIA_VI_GET_NATIVE_WINDOW,
+                  POKOPIA_VI_SET_DISPLAY_VRR, POKOPIA_VI_SET_EXTENDED_LUMINANCE, POKOPIA_VI_SET_STANDARD_LUMINANCE,
+                  POKOPIA_STREAMPLAY_CREATE_INDIVIDUAL_DISPLAYS, POKOPIA_STREAMPLAY_GET_NATIVE_WINDOW },
+    .worker_site = POKOPIA_WORKER_SITE,
+    .worker_thread = POKOPIA_WORKER_THREAD,
+    .worker_entry = POKOPIA_WORKER_ENTRY,
 
     .main_priority = POKOPIA_MAIN_PRIORITY,
     .main_core = POKOPIA_MAIN_CORE,

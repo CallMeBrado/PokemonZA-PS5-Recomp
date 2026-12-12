@@ -944,6 +944,22 @@ bool hzn_thread_svc(HznThreads *threads, Ctx *ctx, uint32_t number)
     case 0x25: /* GetThreadId */
         get_thread_info(threads, ctx, caller, number);
         break;
+    case 0x0d: { /* SetThreadPriority (Z-A): tracked like the creation priority, not applied to the host thread */
+        const uint32_t handle = (uint32_t)ctx->x[0];
+        const int32_t priority = (int32_t)ctx->x[1];
+        HznWorker *target = handle == current_thread ? caller : find_worker(threads, handle);
+        const bool main = target_is_main(threads, ctx, handle);
+        if (!main && !target)
+            ctx->x[0] = INVALID_HANDLE;
+        else if (!valid_priority(threads->config.process_priority_mask, priority))
+            ctx->x[0] = 0xe001; /* InvalidPriority */
+        else {
+            if (target)
+                target->priority = priority;
+            ctx->x[0] = 0;
+        }
+        break;
+    }
     case 0x0e: { /* GetThreadCoreMask */
         ThreadAffinity *affinity = find_affinity(threads, ctx, caller, (uint32_t)ctx->x[2]);
         ctx->x[0] = affinity ? 0 : INVALID_HANDLE;

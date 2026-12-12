@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Pokopia PS5 Builder: turns the user's own Pokopia 2.0.1 dump into the PS5 title PPSA94010.
+"""Pokemon Legends: Z-A PS5 builder: turns the user's own dump (ps5/game.json) into the PS5 title PPSA94013.
 
 Run by PokopiaPS5Builder.exe with the bundled Python, or by hand:
 
     python -I pipeline.py --dump <dump folder> --out <output folder>
                           [--formats folder,exfat,ffpkg,ftp,store] [--ps5-ip host[:port]] [--icon icon0.png] [--jobs N] [--keep]
 
-The dump folder holds base/ and updates/655360/, as Pokopia PC 0.1.1 expects: updates/655360/exefs
-(decrypted NSOs) and updates/655360/romfs. Nothing of the game ships with the builder; every
+The dump folder holds base/ and updates/<update>/ (ps5/game.json): updates/<update>/exefs
+(decrypted NSOs) and updates/<update>/romfs. Nothing of the game ships with the builder; every
 game-derived file is made here, from the dump.
 
 Steps (each one is resumable: a step counts once its marker is in <out>/work/done):
@@ -16,14 +16,14 @@ Steps (each one is resumable: a step counts once its marker is in <out>/work/don
   tools     Pokopia PC 0.1.1 (zig, lifter, shader translator) and the switch2-recomp 0.2.0 sources,
             downloaded once into the builder's cache and checked against pinned SHA-256s
   source    a private copy of the port's sources, where the generators write
-  lift      main and subsdk0 (switch2-recomp 0.2.0), sdk (Pokopia PC 0.1.1 + the port's graphics sites)
+  lift      main (switch2-recomp 0.2.0), sdk (Pokopia PC 0.1.1's lifter + the port's graphics sites)
   generate  rtld and the module images (cpu-probe/generate.py, loader-probe/prepare.py)
   shaders   extract_corpus -> spirv_harness --batch -> pack-shaders (zlib), every shader of the game
   build     winbuild.py: compile, link, sign
-  title     <out>/PPSA94010: eboot.bin, sce_sys, sce_module, modules, shaders, romfs
+  title     <out>/PPSA94013: eboot.bin, sce_sys, sce_module, modules, shaders, romfs
   export    the folder, an exFAT image and/or a UFS2 .ffpkg (both for ShadowMountPlus)
   store     the game package for RecompStore (<out>/PokopiaGamePackage): the game as a module the
-            store-installed runtime (PPSA94012) loads, with modules, shaders and romfs. The player
+            store-installed runtime (PPSA94013) loads, with modules, shaders and romfs. The player
             picks this folder in RecompStore > Pokopia > Your game files.
 
 Lines on stdout for the app: @progress <step> <done> <total> <text>  |  @log <text>  |  @error <text>
@@ -52,10 +52,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 APP = HERE.parent                      # the builder's folder: builder/, source/, toolchain/, python/, cache/
-TITLE_ID = "PPSA94010"
+TITLE_ID = "PPSA94013"
 FTP_ROOT = "/data/homebrew"
 FTP_PORT = 2121
-GAME_VERSION = "655360"
+sys.path.insert(0, str(HERE.parent))   # ps5/game_profile.py (source tree), or builder/ beside it (release)
+from game_profile import GAME, PROFILE  # noqa: E402
+
+GAME_VERSION = GAME.update
 FORMAT = 1                             # bump when the work layout changes: older work folders start over
 
 # Downloads, pinned. Pokopia PC (drakolordx7/switch2-recomp, GPL-3.0) provides zig, the lifter, the shader
@@ -74,23 +77,15 @@ DOWNLOADS = {
                  "e772e1bbef2609c1afb19ae9d5acccc0b62770c88a3494bca525e4116846628b", "UFS2Tool-4.1-win-x64.zip"),
 }
 
-# The supported dump (Pokopia 2.0.1, update 655360), as Pokopia PC 0.1.1's dump_hashes.json.
-DUMP_VERSION = "2.0.1 (update 655360)"
-MAIN_BUILD_ID = "76a489f3bd3642fa5e18bd83d32c98bacc5f7d0e"
-DUMP_SHA256 = {
-    "main": "8a8ce87b4edfce88c6260da5dd80d6cafc03a761eebc842d7a3476e353a8336f",
-    "sdk": "7c12078e9f853f5d77f395155f7308f264fa6e93fadaeba8dca525f4483c09b2",
-    "subsdk0": "2e91ffc8b6f036ffd34fdb3c3dc280dec80956308e34ea866167650842c9f3be",
-    "rtld": "166d3b75ec5559cd241cbacf03dbf16c267a2cbfc95c33c41ba02d3a03c5616f",
-    "main.npdm": "de024cc0dcdf3480b1fca447344fce0a35f49aaffe842c25e5fb4c6d359d42b4",
-}
+# The supported dump, from ps5/game.json.
+DUMP_VERSION = GAME.game_version
+MAIN_BUILD_ID = GAME.main_build_id
+DUMP_SHA256 = GAME.files
 
-# name, NSO, guest base, NxModule index, shards, lifter ("upstream" 0.2.0 or "release" 0.1.1)
-LIFTS = [
-    ("subsdk0", 0x7600000000, 2, 4, "upstream"),
-    ("main", 0x7100000000, 0, 230, "upstream"),
-    ("sdk", 0x7500000000, 1, 45, "release"),
-]
+# name, guest base, NxModule index, shards, lifter ("upstream" 0.2.0 or "release" 0.1.1, which the Pokopia port used
+# for sdk). No subsdk0: Z-A's exefs has main, sdk and rtld.
+LIFTS = [(name, base, index, shards, "release" if name == "sdk" else "upstream")
+         for name, base, index, shards in GAME.modules]
 CREATE_NO_WINDOW = 0x08000000
 BELOW_NORMAL = 0x00004000
 
@@ -275,6 +270,7 @@ class Builder:
         self.source = Path(a.source).resolve() if a.source else APP / "source"
         self.recomp_dir = Path(a.recomp).resolve() if a.recomp else None
         self.shader_pack = Path(a.shader_pack).resolve() if a.shader_pack else None
+        self.no_shaders = a.no_shaders
         self.exefs = self.dump / "updates" / GAME_VERSION / "exefs"
         self.romfs = self.dump / "updates" / GAME_VERSION / "romfs"
         self.src = self.work / "src"
@@ -299,16 +295,16 @@ class Builder:
     def verify(self):
         if not self.exefs.is_dir():
             raise Fail(f"{self.exefs} was not found. Pick the dump folder that holds base\\ and updates\\{GAME_VERSION}\\ "
-                       f"(Pokopia 2.0.1, update {GAME_VERSION}).")
-        if not (self.romfs / "LI_C0_R.IDX").is_file():
-            raise Fail(f"{self.romfs} has no LI_C0_R.IDX. Extract the update's romfs (decrypted) into "
+                       f"({GAME.title}, update {GAME_VERSION}).")
+        if not (self.romfs / GAME.romfs_marker).is_file():
+            raise Fail(f"{self.romfs} has no {GAME.romfs_marker}. Extract the update's romfs (decrypted) into "
                        f"updates\\{GAME_VERSION}\\romfs.")
         head = (self.exefs / "main").read_bytes()[:0x60] if (self.exefs / "main").is_file() else b""
         if head[:4] != b"NSO0":
             raise Fail("exefs\\main is not a decrypted NSO. Extract the game files with your own keys first.")
         if head[0x40:0x54].hex() != MAIN_BUILD_ID:
             raise Fail(f"This is a different version of the game (main build ID {head[0x40:0x54].hex()}). "
-                       f"The builder supports Pokopia {DUMP_VERSION}.")
+                       f"The builder supports {GAME.title} {DUMP_VERSION}.")
         names = list(DUMP_SHA256)
         for i, name in enumerate(names):
             progress("verify", i, len(names), f"Checking your game files: {name}")
@@ -316,9 +312,9 @@ class Builder:
             if not path.is_file():
                 raise Fail(f"exefs\\{name} is missing. Pick the exefs of a complete dump.")
             if sha256(path) != DUMP_SHA256[name]:
-                raise Fail(f"exefs\\{name} does not match Pokopia {DUMP_VERSION}. Re-dump the game, or check that "
+                raise Fail(f"exefs\\{name} does not match {GAME.title} {DUMP_VERSION}. Re-dump the game, or check that "
                            f"update {GAME_VERSION} is installed.")
-        progress("verify", len(names), len(names), f"Game files match Pokopia {DUMP_VERSION}")
+        progress("verify", len(names), len(names), f"Game files match {GAME.title} {DUMP_VERSION}")
 
     # --- downloads ----------------------------------------------------------------------------
     def fetch(self, key):
@@ -408,9 +404,12 @@ class Builder:
         progress("source", 0, 1, "Copying the port's sources")
         if self.src.exists():
             shutil.rmtree(self.src)
-        shutil.copytree(self.source, self.src)
+        shutil.copytree(self.source, self.src, ignore=shutil.ignore_patterns(".git"))
         with tarfile.open(self.upstream_tar) as t:
             t.extractall(self.src / "upstream", filter="data")
+        za = self.src / "upstream/switch2-recomp-0.2.0/recomp/games" / GAME.id
+        shutil.copytree(self.src / "ps5/recomp-games" / GAME.id, za)
+        shutil.copy2(self.src / "ps5/game.json", za / "game.json")
         opus = self.src / "upstream/opus-1.6.1"
         shutil.copytree(self.toolchain / "opus/include", opus / "include")
         shutil.copy2(self.toolchain / "opus/COPYING", opus / "COPYING")
@@ -438,7 +437,7 @@ class Builder:
         out.mkdir(parents=True)
         recomp = self.upstream_recomp if lifter == "upstream" else self.release_recomp
         args = ["lift", str(self.exefs / name), str(out), "--name", name, "--base", hex(base), "--index", str(index),
-                "--game", "pkp", "--shards", str(shards), "--jobs", str(self.jobs)]
+                "--game", "generic", "--shards", str(shards), "--jobs", str(self.jobs)]
         if sites:
             args += ["--sites", str(sites)]
         self.runner.run(self.python() + [str(HERE / "pipeline.py"), "--lift-one", str(recomp), json.dumps(args)],
@@ -454,17 +453,18 @@ class Builder:
             progress("lift", i, len(LIFTS), f"Translating the game code: {name} ({i + 1} of {len(LIFTS)})")
             sites = None
             if name == "main":
-                # upstream's sites plus the port's own (main-port.sites: the controller speaker hooks)
-                sites = self.work / "lift" / "main.sites"
-                sites.parent.mkdir(parents=True, exist_ok=True)
-                merged = (self.upstream_recomp / "games/pkp/main.sites").read_text().rstrip("\n") + "\n" + \
-                    (HERE / "main-port.sites").read_text()
-                if not sites.exists() or sites.read_text() != merged:
-                    sites.write_text(merged)
+                # the port's own hook sites in main (main-port.sites); none until Z-A needs some
+                port_sites = HERE / "main-port.sites"
+                text = port_sites.read_text() if port_sites.is_file() else ""
+                if any(line.split("#")[0].strip() for line in text.splitlines()):
+                    sites = self.work / "lift" / "main.sites"
+                    sites.parent.mkdir(parents=True, exist_ok=True)
+                    if not sites.exists() or sites.read_text() != text:
+                        sites.write_text(text)
             elif name == "sdk":
                 py = self.python()
-                self.runner.run(py + [sites_dir / "worker-site.py", self.exefs / "sdk", self.release_recomp, graphics_sites],
-                                "sdk worker sites", env=self.env)
+                self.runner.run(py + [sites_dir / "worker-site.py", self.exefs / "sdk", self.release_recomp, graphics_sites,
+                                      self.src / "gfx-bridge/sdk-worker.inc"], "sdk worker sites", env=self.env)
                 self.runner.run(py + [sites_dir / "graphics-sites.py", self.exefs / "sdk", self.release_recomp,
                                       graphics_sites, self.src / "gfx-bridge/sdk-graphics.inc"],
                                 "sdk graphics sites", env=self.env)
@@ -495,7 +495,17 @@ class Builder:
     def shaders(self):
         if self.is_done("shaders"):
             return
-        (self.done_dir / "extra-shaders-1").unlink(missing_ok=True)   # a new pack needs them added again
+        if self.no_shaders:
+            # Bring-up: an empty pack (header only). Every shader the game uses is then reported missing and saved
+            # under the data folder's debug/missing/, which is fine until Z-A's shader extraction exists.
+            pack = self.work / "shaders"
+            pack.mkdir(parents=True, exist_ok=True)
+            columns = ["hash", "group", "stage", "stages_using", "status", "ms", "spv_bytes", "resources",
+                       "translator_messages", "error", "draw_time_queries", "glslc_reflection", "spv_offset", "spv_zbytes"]
+            (pack / "results.tsv").write_text("\t".join(columns) + "\n", encoding="utf-8", newline="\n")
+            (pack / "shaders.spvpack").write_bytes(b"")
+            self.mark("shaders")
+            return
         if self.shader_pack:
             pack = self.work / "shaders"
             pack.mkdir(parents=True, exist_ok=True)
@@ -636,7 +646,7 @@ class Builder:
             "radv_local_map": str(t / "radv-platform-local.map"), "link_recipe": str(t / "link-recipe.json"),
             "builtins": str(t / "libclang_rt.builtins-x86_64.a"), "opus_lib": str(t / "opus/libopus.a"),
             "native_tool": str(t / "ps5-native-tool.exe"),
-            "lift": {n: str(self.work / "lift" / n) for n, *_ in LIFTS},
+            "lift": {n: str(self.work / "lift" / n) for n, *_ in LIFTS}, "modules": GAME.module_names(),
             "modules_dir": str(self.src / "loader-probe/generated"), "shader_cache": str(self.work / "shaders"),
             "icon": str(self.icon_path()), "work": str(self.work / "build"), "out": str(self.out),
         }
@@ -707,7 +717,7 @@ class Builder:
             raise Fail(f"{root} is incomplete; run the build again.")
         package = packages[0]
         romfs = package / "romfs"
-        if (romfs / "LI_C0_R.IDX").is_file() and self.is_done("store"):
+        if (romfs / GAME.romfs_marker).is_file() and self.is_done("store"):
             return root
         shutil.rmtree(romfs, ignore_errors=True)
         files = sorted(p for p in self.romfs.rglob("*") if p.is_file())
@@ -769,8 +779,8 @@ class Builder:
 
     def export_ftp(self, folder):
         required = ("eboot.bin", "sce_sys/param.json", "sce_sys/icon0.png", "sce_module/libc.prx",
-                    "shaders/shaders.spvpack", "shaders/results.tsv", "romfs/LI_C0_R.IDX",
-                    *(f"modules/{n}.bin" for n in ("main", "sdk", "subsdk0", "rtld")))
+                    "shaders/shaders.spvpack", "shaders/results.tsv", f"romfs/{GAME.romfs_marker}",
+                    *(f"modules/{n}.bin" for n in GAME.module_names()))
         for name in required:
             if not (folder / name).is_file() or not (folder / name).stat().st_size:
                 raise Fail(f"Cannot upload the incomplete title: {folder / name} is missing or empty.")
@@ -900,7 +910,6 @@ class Builder:
         self.lift()
         self.generate()
         self.shaders()
-        self.extra_shaders()
         self.build()
         outputs = []
         if "store" in self.formats:
@@ -975,6 +984,7 @@ def main():
     ap.add_argument("--toolchain", help=argparse.SUPPRESS)
     ap.add_argument("--source", help=argparse.SUPPRESS)
     ap.add_argument("--shader-pack", help=argparse.SUPPRESS)   # reuse a packed shaders folder (testing)
+    ap.add_argument("--no-shaders", action="store_true", help="bring-up: an empty shader pack (no extraction)")
     ap.add_argument("--recomp", help="an unpacked Pokopia PC 0.1.1 folder to use instead of downloading it")
     ap.add_argument("--lift-one", nargs=2, help=argparse.SUPPRESS)
     a = ap.parse_args()

@@ -12,6 +12,7 @@ extern "C" {
 
 enum {
     HZN_HEAP_GRANULE = 0x200000,
+    HZN_HEAP_SPARSE_GRANULES = 8192,   /* 16 GiB of 2 MiB granules */
     HZN_HEAP_OK = 0,
     HZN_HEAP_INVALID_SIZE = 0xca01,
     HZN_HEAP_OUT_OF_MEMORY = 0xd001,
@@ -26,6 +27,11 @@ typedef struct {
     void *mapping;
     size_t backing_size;
     int64_t direct_offset;
+
+    /* Z-A (hzn_heap_map): which 2 MiB granules of the alias window are backed, and how many bytes that is. `size`
+     * is then the end of the highest backed granule; granules below it may be unbacked (never touched by the game). */
+    uint8_t granules[HZN_HEAP_SPARSE_GRANULES / 8];
+    uint64_t committed;
 } HznHeap;
 
 /* Configure fresh storage. The caller serializes operations and stops all
@@ -37,6 +43,10 @@ bool hzn_heap_init(HznHeap *heap, uint64_t base, uint64_t budget);
  * committed, repeating the size succeeds and any resize is rejected without
  * touching the mapping. out_base is zero on error. */
 uint32_t hzn_heap_set_size(HznHeap *heap, uint64_t size, uint64_t *out_base);
+
+/* Z-A: back [offset, offset + size) of the window at base (MapPhysicalMemory), one 2 MiB granule of direct memory
+ * at a time, only where not backed yet. Backing is kept for the life of the process. */
+uint32_t hzn_heap_map(HznHeap *heap, uint64_t offset, uint64_t size);
 
 /* Drop owned backing, retaining the configuration for reuse. A false result
  * leaves ownership recorded so teardown can be retried. */

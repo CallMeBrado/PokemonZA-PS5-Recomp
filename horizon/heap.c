@@ -160,3 +160,59 @@ uint32_t hzn_heap_set_size(HznHeap *heap, uint64_t size, uint64_t *out_base)
     *out_base = heap->base;
     return HZN_HEAP_OK;
 }
+
+uint32_t hzn_heap_map(HznHeap *heap, uint64_t offset, uint64_t size)
+{
+    if (!heap || !heap->base || !size || offset + size < offset)
+        return HZN_HEAP_INVALID_MEMORY_STATE;
+    const uint64_t first = offset / HZN_HEAP_GRANULE;
+    const uint64_t last = (offset + size - 1) / HZN_HEAP_GRANULE;
+    if (last >= HZN_HEAP_SPARSE_GRANULES)
+        return HZN_HEAP_OUT_OF_MEMORY;
+    uint64_t needed = 0;
+    for (uint64_t g = first; g <= last; ++g)
+        if (!(heap->granules[g / 8] & (1u << (g % 8))))
+            needed += HZN_HEAP_GRANULE;
+    /* Requests are 4 KiB-aligned; 2 MiB granules can add up to two partial granules per request. */
+    if (heap->committed + needed > heap->budget + 4 * HZN_HEAP_GRANULE)
+        return HZN_HEAP_OUT_OF_MEMORY;
+    for (uint64_t g = first; g <= last; ++g) {
+        if (heap->granules[g / 8] & (1u << (g % 8)))
+            continue;
+        void *const requested = (void *)(uintptr_t)(heap->base + g * HZN_HEAP_GRANULE);
+#ifdef POKOPIA_SPARSE_HEAP
+        (void)requested;
+        return HZN_HEAP_INVALID_MEMORY_STATE;
+#elif defined(_WIN32)
+        void *mapped = VirtualAlloc(requested, HZN_HEAP_GRANULE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (mapped != requested) {
+            heap->last_host_error = (int32_t)GetLastError();
+            return HZN_HEAP_OUT_OF_MEMORY;
+        }
+#else
+        off_t physical;
+        int32_t result = sceKernelAllocateDirectMemory(0, (off_t)sceKernelGetDirectMemorySize(), HZN_HEAP_GRANULE,
+                                                       HZN_HEAP_GRANULE, ORBIS_KERNEL_WB_ONION, &physical);
+        if (result != 0) {
+            heap->last_host_error = result;
+            return HZN_HEAP_OUT_OF_MEMORY;
+        }
+        void *mapped = requested;
+        result = sceKernelMapDirectMemory(&mapped, HZN_HEAP_GRANULE, ORBIS_KERNEL_PROT_CPU_RW, 0, physical,
+                                          HZN_HEAP_GRANULE);
+        if (result != 0 || mapped != requested) {
+            if (!result)
+                sceKernelMunmap(mapped, HZN_HEAP_GRANULE);
+            sceKernelReleaseDirectMemory(physical, HZN_HEAP_GRANULE);
+            heap->last_host_error = result ? result : (int32_t)ORBIS_KERNEL_ERROR_EFAULT;
+            return HZN_HEAP_OUT_OF_MEMORY;
+        }
+        memset(mapped, 0, HZN_HEAP_GRANULE);
+#endif
+        heap->granules[g / 8] |= (uint8_t)(1u << (g % 8));
+        heap->committed += HZN_HEAP_GRANULE;
+        if ((g + 1) * HZN_HEAP_GRANULE > heap->size)
+            heap->size = (g + 1) * HZN_HEAP_GRANULE;
+    }
+    return HZN_HEAP_OK;
+}

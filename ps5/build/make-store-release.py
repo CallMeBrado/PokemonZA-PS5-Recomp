@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build the RecompStore release of the Pokopia PS5 runtime: PPSA94012.zip, with no game in it.
+"""Build the RecompStore release of the Pokopia PS5 runtime: PPSA94013.zip, with no game in it.
 
 The store installs this zip; each player adds their own game package, made from their own dump
 by the Pokopia PS5 Builder ("Game package for RecompStore"), which the runtime loads at boot
@@ -13,7 +13,7 @@ Inputs, all public and pinned: the builder's toolchain pack (--toolchain, a fold
 the Pokopia PC 0.1.1 and switch2-recomp 0.2.0 downloads (ps5/builder/pipeline.py DOWNLOADS, checked
 by SHA-256), for Zig, the nxrecomp headers and the pinned NVN sources.
 
-Outputs in --out: PPSA94012.zip (top folder PPSA94012/) and SHA256SUMS. Before zipping, a guard
+Outputs in --out: PPSA94013.zip (top folder PPSA94013/) and SHA256SUMS. Before zipping, a guard
 fails the build if the title holds anything but the runtime's own files, if any game-derived
 generated file is in the build tree, or if the linked runtime carries recompiled game code.
 """
@@ -32,9 +32,9 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-TITLE_ID = "PPSA94012"
+TITLE_ID = "PPSA94013"
 
-# The only files a store release may contain (paths inside PPSA94012/).
+# The only files a store release may contain (paths inside PPSA94013/).
 ALLOWED = {"eboot.bin", "sce_sys/param.json", "sce_sys/icon0.png", "sce_sys/pic0.dds", "sce_sys/pic1.dds",
            "sce_module/libc.prx", "opus-license.txt", "LICENSE.txt", "README.txt",
            "framegen/network.fgw", "framegen/LICENSE.md", "splash.qoi"}  # MihawkGen frame generation (third_party/mihawkgen)
@@ -42,7 +42,7 @@ ALLOWED = {"eboot.bin", "sce_sys/param.json", "sce_sys/icon0.png", "sce_sys/pic0
 BACKDROP = REPO / "ps5/title/store/pic0.dds"
 ALLOWED_DIRS = {"game"}  # created empty: the store's folder setup fills it with the player's package
 # Produced from a dump; must never be in the staged sources or the release.
-GAME_DERIVED = ["cpu-probe/generated", "loader-probe/generated", "gfx-bridge/generated", "gfx-bridge/sdk-graphics.inc",
+GAME_DERIVED = ["cpu-probe/generated", "loader-probe/generated", "gfx-bridge/generated", "gfx-bridge/sdk-graphics.inc", "gfx-bridge/sdk-worker.inc",
                 "game-bringup/lift", "sdk-bringup/lift-graphics"]
 # Names only recompiled game code defines (nxrecomp module descriptors, lifted functions).
 GAME_SYMBOLS = [rb"nxmod_main", rb"nxmod_sdk\b", rb"nxmod_subsdk0", rb"\bf_71[0-9a-f]{8}\b", rb"\bf_75[0-9a-f]{8}\b",

@@ -1,0 +1,23 @@
+{
+ "_comment": "The supported dump. Build scripts read this instead of naming a game themselves (ps5/game_profile.py).",
+ "id": "za",
+ "title": "Pokemon Legends: Z-A",
+ "edition": "Nintendo Switch 2 Edition",
+ "program_id": "0100F43008C44000",
+ "update": "393216",
+ "game_version": "Switch 2 Edition, update 393216",
+ "romfs_marker": "arc/data.trpfs",
+ "main_build_id": "b1f12fd919eae86ab8a978317677e64bce443d1f",
+ "files": {
+  "main": "2308530d73b7fea60bb845ad57d9b1f10d3ff213f89c01f73627dc8224f43ef9",
+  "sdk": "0449487b457490afae879c08d6a90dd28295eaaa5c55677089a46b13991afbab",
+  "rtld": "714ead44bbd81ccba54509399a5dca59c1a24e068b384292f6755829f1e9d523",
+  "main.npdm": "d9628a99180dd3d19e58146057086bb33d85944ca11e5f8fc2f43ad7fddc9042"
+ },
+ "_modules": "Lifted modules. Indices keep the Pokopia port's numbering (rtld stays 3) with no subsdk0.",
+ "modules": [
+  {"name": "main", "base": "0x7100000000", "index": 0, "shards": 230},
+  {"name": "sdk", "base": "0x7500000000", "index": 1, "shards": 45}
+ ],
+ "rtld": {"base": "0x7700000000", "index": 3}
+}

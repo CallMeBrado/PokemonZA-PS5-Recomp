@@ -9,6 +9,8 @@
 typedef enum {
     HZN_OFFLINE_NIFM_STATIC,
     HZN_OFFLINE_BCAT_CREATOR,
+    HZN_OFFLINE_APM_MANAGER,   /* Z-A: apm IManager (performance mode: docked) */
+    HZN_OFFLINE_APM_SESSION,   /* apm ISession (performance configuration) */
 } HznOfflineAppKind;
 
 typedef struct HznOfflineApp HznOfflineApp;
@@ -25,6 +27,8 @@ struct HznOfflineApp {
     bool domain, root_open;
     /* nifm IRequest: a readable handle to one of its two state events (never signalled: no request is accepted). */
     uint32_t (*copy_request_event)(void *opaque, unsigned which);
+    /* apm OpenSession outside a domain: a new session of the given kind; returns its handle (0: none). */
+    uint32_t (*open_session)(void *opaque, HznOfflineAppKind kind);
     char note[96]; /* nifm: the last IGeneralService / IRequest command and its first argument words, for the log */
 };
 

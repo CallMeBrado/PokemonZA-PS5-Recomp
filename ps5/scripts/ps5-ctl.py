@@ -2,7 +2,7 @@
 
     python ps5/scripts/ps5-ctl.py payload           # once per PS5 boot: send pokopia-ctl to elfldr (9021)
     python ps5/scripts/ps5-ctl.py ping | status
-    python ps5/scripts/ps5-ctl.py launch | kill     # the title (default PPSA94010)
+    python ps5/scripts/ps5-ctl.py launch | kill     # the title (default PPSA94013)
     python ps5/scripts/ps5-ctl.py push              # kill, push eboot, clear diagnostics, launch
     python ps5/scripts/ps5-ctl.py shot [--out f.png]   # screenshot from the running game
     python ps5/scripts/ps5-ctl.py pad A [B ...] [--hold 150] [--lx N --ly N --rx N --ry N]
@@ -21,7 +21,7 @@ import sys
 import time
 
 HOST = os.environ.get("PS5_HOST", "172.30.0.212")
-TITLE = "PPSA94010"
+TITLE = "PPSA94013"
 CTL_PORT, ELF_PORT, FTP_PORT = 9030, 9021, 2121
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAYLOAD = os.path.join(HERE, "..", "ctl", "pokopia-ctl.elf")

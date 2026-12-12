@@ -14,7 +14,9 @@ enum {
     NIFM_CREATE_GENERAL_SERVICE = 5,
     NIFM_CREATE_REQUEST = 4,
     NIFM_NO_INTERNET_CONNECTION = 0x2586e, /* nifm 300 */
-    OBJECT_GENERAL = 0, OBJECT_REQUEST = 1,
+    OBJECT_GENERAL = 0, OBJECT_REQUEST = 1, OBJECT_APM_SESSION = 2,
+    APM_PERFORMANCE_BOOST = 1,              /* docked */
+    APM_CONFIGURATION_DOCKED = 0x92220008,  /* a docked performance configuration id */
     BCAT_CREATE_SERVICE = 0,
 };
 
@@ -34,7 +36,8 @@ static HznOfflineAppReply boundary(HznOfflineAppKind kind, uint32_t command, uin
 {
     const bool child = id > DOMAIN_ROOT;
     const char *name = kind == HZN_OFFLINE_NIFM_STATIC ? (child ? "NIFM IGeneralService" : "NIFM IStaticService") :
-        (child ? "BCAT IBcatService" : "BCAT IServiceCreator");
+        kind == HZN_OFFLINE_BCAT_CREATOR ? (child ? "BCAT IBcatService" : "BCAT IServiceCreator") :
+        kind == HZN_OFFLINE_APM_SESSION || child ? "APM ISession" : "APM IManager";
     return (HznOfflineAppReply){ .command = command, .object_id = id, .boundary_type = name };
 }
 
@@ -101,6 +104,47 @@ static HznOfflineAppReply call_request(HznOfflineApp *service, uint32_t command,
     }
     default:
         return boundary(service->kind, command, id);
+    }
+}
+
+/* apm ISession: SetPerformanceConfiguration, GetPerformanceConfiguration, SetCpuOverclockEnabled. */
+static HznOfflineAppReply call_apm_session(HznOfflineApp *service, uint32_t command, uint32_t id, uint8_t *tls,
+                                           size_t size)
+{
+    switch (command) {
+    case 0: case 2:
+        return reply(hzn_cmif_reply(tls, size, service->domain, 0, NULL));
+    case 1: {
+        const uint32_t configuration = APM_CONFIGURATION_DOCKED;
+        return reply(hzn_cmif_reply_data(tls, size, service->domain, 0, &configuration, sizeof configuration));
+    }
+    default:
+        return boundary(HZN_OFFLINE_APM_SESSION, command, id);
+    }
+}
+
+/* apm IManager: OpenSession, GetPerformanceMode (docked), IsEnoughPowerSupplied. */
+static HznOfflineAppReply call_apm_manager(HznOfflineApp *service, uint32_t command, uint8_t *tls, size_t size)
+{
+    switch (command) {
+    case 0:
+        if (service->domain)
+            return create_object_of(service, tls, size, OBJECT_APM_SESSION);
+        else {
+            const uint32_t handle = service->open_session ?
+                service->open_session(service->opaque, HZN_OFFLINE_APM_SESSION) : 0;
+            return reply(hzn_cmif_reply_move_handle(tls, size, false, handle ? 0 : OUT_OF_RESOURCE, handle));
+        }
+    case 1: {
+        const uint32_t mode = APM_PERFORMANCE_BOOST;
+        return reply(hzn_cmif_reply_data(tls, size, service->domain, 0, &mode, sizeof mode));
+    }
+    case 6: {
+        const uint32_t enough = 1;
+        return reply(hzn_cmif_reply_data(tls, size, service->domain, 0, &enough, sizeof enough));
+    }
+    default:
+        return boundary(HZN_OFFLINE_APM_MANAGER, command, DOMAIN_ROOT);
     }
 }
 
@@ -186,6 +230,11 @@ HznOfflineAppReply hzn_offline_app_send(HznOfflineApp *service, void *buffer, si
         return svc(INVALID_COMBINATION);
 
     const uint32_t command = hzn_cmif_read32(raw + 8);
+    if (service->kind == HZN_OFFLINE_APM_SESSION)
+        return call_apm_session(service, command, id, tls, size);
+    if (service->kind == HZN_OFFLINE_APM_MANAGER)
+        return id == DOMAIN_ROOT ? call_apm_manager(service, command, tls, size) :
+                                   call_apm_session(service, command, id, tls, size);
     if (service->kind == HZN_OFFLINE_NIFM_STATIC && id != DOMAIN_ROOT) {
         uint32_t *child = find_object(service, id);
         const uint8_t kind = child ? service->object_kinds[child - service->objects] : OBJECT_GENERAL;

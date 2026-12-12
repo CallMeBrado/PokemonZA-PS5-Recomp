@@ -786,7 +786,7 @@ static const char *find_dump_folder(const char *sub, const char *marker)
 bool pokopia_game_dump_check(bool *exefs_found, bool *romfs_found, char *why, size_t why_size)
 {
     const char *exefs = find_dump_folder("exefs", "main");
-    const char *romfs = find_dump_folder("romfs", "LI_C0_R.IDX");
+    const char *romfs = find_dump_folder("romfs", "arc/data.trpfs");
     *exefs_found = exefs != NULL;
     *romfs_found = romfs != NULL;
     why[0] = '\0';
@@ -857,7 +857,7 @@ bool pokopia_game_boot(FILE *log)
     snprintf(port, sizeof port, "%s/%s", POKOPIA_PORT_DIR, POKOPIA_GAME_MODULE_FILE);
     const bool have_port = access(port, R_OK) == 0;
     const char *exefs = have_port ? find_dump_folder("exefs", "main") : NULL;
-    const char *romfs = have_port ? find_dump_folder("romfs", "LI_C0_R.IDX") : NULL;
+    const char *romfs = have_port ? find_dump_folder("romfs", "arc/data.trpfs") : NULL;
     if (have_port && log)
         fprintf(log, "Pokopia: your exefs: %s, romfs: %s\n", exefs ? exefs : "not found", romfs ? romfs : "not found");
     bool dump_ok = exefs && romfs;
@@ -900,7 +900,7 @@ bool pokopia_game_boot(FILE *log)
         snprintf(message, sizeof message,
                  "Pokopia: your game files are not set up (%s).\nAdd your Pokopia 2.0.1 dump's update 655360 exefs and "
                  "romfs folders in RecompStore > Pokopia > Your game files, or copy both by FTP into "
-                 "/data/homebrew/PPSA94012/game.",
+                 "/data/homebrew/PPSA94013/game.",
                  !exefs && !romfs ? "no exefs or romfs" : !exefs ? "no exefs" : !romfs ? "no romfs" : error);
     else if (count == 0)
         snprintf(message, sizeof message,

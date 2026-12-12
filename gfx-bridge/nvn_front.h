@@ -175,6 +175,11 @@ typedef struct {
     void *guest_opaque, *backend_opaque;
     /* The caller reserves this dispatch-only address range. Zero selects the default. */
     uint64_t thunk_base;
+    /* The game's nvnBootstrapLoader / nvnBootstrapLoaderInternal (by export name). When set, these are the only SDK
+     * addresses the front answers besides its thunks: the built-in table of SDK offsets (Pokopia's SDK) is unused. */
+    uint64_t bootstrap, bootstrap_internal;
+    /* Optional log line: what, a key and a value (Z-A bring-up: device info answered from the fallback table). */
+    void (*note)(void *opaque, const char *what, uint32_t key, int32_t value);
     const void *(*read_guest)(void *opaque, uint64_t address, size_t size);
     void *(*write_guest)(void *opaque, uint64_t address, size_t size);
     /* A nonnull object means the backend successfully initialized it. */

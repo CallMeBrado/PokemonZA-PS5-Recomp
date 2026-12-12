@@ -1,4 +1,4 @@
-"""Prepare exact-build Pokopia NSO images for the desktop RTLD probe."""
+"""Prepare the game's NSO images (modules/<name>.bin), their layout and the process profile (ps5/game.json)."""
 
 import argparse
 import hashlib
@@ -7,12 +7,11 @@ import re
 import struct
 import sys
 
-MODULES = (
-    ("main", 0x7100000000, "8a8ce87b4edfce88c6260da5dd80d6cafc03a761eebc842d7a3476e353a8336f"),
-    ("sdk", 0x7500000000, "7c12078e9f853f5d77f395155f7308f264fa6e93fadaeba8dca525f4483c09b2"),
-    ("subsdk0", 0x7600000000, "2e91ffc8b6f036ffd34fdb3c3dc280dec80956308e34ea866167650842c9f3be"),
-    ("rtld", 0x7700000000, "166d3b75ec5559cd241cbacf03dbf16c267a2cbfc95c33c41ba02d3a03c5616f"),
-)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ps5"))
+from game_profile import GAME  # noqa: E402
+
+MODULES = tuple((name, base, GAME.files[name]) for name, base, _, _ in GAME.modules) + \
+    (("rtld", GAME.rtld_base, GAME.files["rtld"]),)
 
 
 def page_end(address):
@@ -21,9 +20,9 @@ def page_end(address):
 
 def write_process_profile(exefs, output):
     raw = (exefs / "main.npdm").read_bytes()
-    digest = "de024cc0dcdf3480b1fca447344fce0a35f49aaffe842c25e5fb4c6d359d42b4"
+    digest = GAME.files["main.npdm"]
     if hashlib.sha256(raw).hexdigest() != digest or raw[:4] != b"META":
-        raise ValueError("main.npdm does not match Pokopia update 655360")
+        raise ValueError(f"main.npdm does not match {GAME.title} {GAME.game_version}")
 
     # META points to ACI0, whose KAC lists the process thread capabilities.
     aci, aci_size = struct.unpack_from("<II", raw, 0x70)
@@ -76,7 +75,7 @@ def main():
     for name, base, digest in MODULES:
         raw = (args.exefs / name).read_bytes()
         if hashlib.sha256(raw).hexdigest() != digest:
-            parser.error(f"{name} does not match the exact Pokopia 2.0.1 update 655360 build")
+            parser.error(f"{name} does not match {GAME.title} {GAME.game_version}")
         info = nso_info(raw)
         if name == "sdk":
             sdk = Image.from_nso(raw, base, name)

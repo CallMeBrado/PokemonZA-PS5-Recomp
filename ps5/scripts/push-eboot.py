@@ -1,6 +1,6 @@
 """Upload just eboot.bin of a built title and clear its previous boot log.
 
-    python ps5/scripts/push-eboot.py [PPSA94010] [--log ps5-game-boot-r65.txt]
+    python ps5/scripts/push-eboot.py [PPSA94013] [--log ps5-game-boot-r65.txt]
 """
 import argparse
 import ftplib
@@ -11,7 +11,7 @@ HOST = os.environ.get("PS5_HOST", "172.30.0.212")
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("title", nargs="?", default="PPSA94010")
+    ap.add_argument("title", nargs="?", default="PPSA94013")
     ap.add_argument("--log", default="ps5-game-boot-r65.txt")
     args = ap.parse_args()
     local = os.path.join(os.path.dirname(__file__), "..", "dist", args.title, "eboot.bin")

@@ -28,7 +28,7 @@ _Static_assert(sizeof(NvnWindowCrop) == 16, "NVNrectangle layout");
 typedef struct {
     uintptr_t native;
     uint64_t start, end;
-    uint32_t width, height;
+    uint32_t width, height, format;
 } TextureIdentity;
 
 typedef struct Window {
@@ -102,14 +102,17 @@ static bool get_backing(const NvnWindowBridge *bridge, const NvnWindowInfo *wind
         !texture->width || !texture->height || texture->width > INT32_MAX || texture->height > INT32_MAX ||
         (window->width && (texture->width != window->width || texture->height != window->height)) ||
         texture->depth != 1 || texture->levels != 1 || texture->samples > 1 ||
-        texture->format != window->format || texture->stride || texture->packaged_data ||
+        /* Z-A: the window takes the first texture's format: RGBA8 (0x25, Z-A) or RGBA8 sRGB (0x38, Pokopia). */
+        (window->format ? texture->format != window->format : texture->format != 0x25 && texture->format != 0x38) ||
+        texture->stride || texture->packaged_data ||
         texture->packaged_layout || texture->gl_texture_name ||
         !backing->storage_address || !backing->storage_size ||
         backing->storage_address > UINT64_MAX - backing->storage_size)
         return false;
 
     *identity = (TextureIdentity){.native = (uintptr_t)info.native, .start = backing->storage_address,
-        .end = backing->storage_address + backing->storage_size, .width = texture->width, .height = texture->height};
+        .end = backing->storage_address + backing->storage_size, .width = texture->width, .height = texture->height,
+        .format = texture->format};
     return true;
 }
 
@@ -127,7 +130,7 @@ static NvnFrontReplyKind initialize(NvnWindowBridge *bridge, uint64_t x[32])
     NvnWindowInfo info = {
         .device = load64(builder + BUILDER_DEVICE), .native_window = load64(builder + BUILDER_NATIVE),
         .texture_count = load32(builder + BUILDER_COUNT), .active_texture_count = load32(builder + BUILDER_ACTIVE),
-        .present_interval = load32(builder + BUILDER_INTERVAL) + 1u, .format = TEXTURE_RGBA8_SRGB,
+        .present_interval = load32(builder + BUILDER_INTERVAL) + 1u, .format = 0,
     };
     if (!info.device || !info.texture_count || info.texture_count > MAX_TEXTURES ||
         info.active_texture_count > info.texture_count)
@@ -156,6 +159,7 @@ static NvnFrontReplyKind initialize(NvnWindowBridge *bridge, uint64_t x[32])
         if (!i) {
             info.width = backing[i].width;
             info.height = backing[i].height;
+            info.format = backing[i].format;
         }
         for (uint32_t j = 0; j < i; ++j) {
             if (info.textures[i] == info.textures[j] || backing[i].native == backing[j].native ||

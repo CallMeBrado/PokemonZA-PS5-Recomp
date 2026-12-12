@@ -6,17 +6,17 @@ need no PC builder: they add their own dump's exefs and romfs, and the runtime d
 Runs on a PC that has a built game package (the builder's PokopiaGamePackage/<id>/, or its work
 folder), never on GitHub Actions: the game module is made from a dump.
 
-    python ps5/build/make-store-game.py --runtime dist/PPSA94012.zip
+    python ps5/build/make-store-game.py --runtime dist/PPSA94013.zip
         --package <PokopiaGamePackage>/<id> --list ps5/builder/shader_order.txt [--list more.txt]
         --version 1.2.0 --out dist
 
---runtime is make-store-release.py's runtime-only zip. The output, PPSA94012-<version>.zip, adds
-PPSA94012/port/: pokopia-game.elf (the translated game code) and shaders/ (shaders.spvpack and
+--runtime is make-store-release.py's runtime-only zip. The output, PPSA94013-<version>.zip, adds
+PPSA94013/port/: pokopia-game.elf (the translated game code) and shaders/ (shaders.spvpack and
 results.tsv with only the listed shaders, copied as they are from the package's full pack).
 
 The guard refuses game assets: no romfs, no NSOs or module images, nothing in game/, and only the
 listed port/ files. Upload the zip to the version's GitHub release by hand; RecompStore picks it up
-by the catalog's "PPSA94012-*.zip" pattern.
+by the catalog's "PPSA94013-*.zip" pattern.
 """
 import argparse
 import hashlib
@@ -25,7 +25,7 @@ import re
 import zipfile
 from pathlib import Path
 
-TITLE_ID = "PPSA94012"
+TITLE_ID = "PPSA94013"
 PORT_FILES = {"port/pokopia-game.elf", "port/shaders/shaders.spvpack", "port/shaders/results.tsv"}
 KEY = re.compile(r"^[0-9a-f]{16}$")
 
@@ -126,7 +126,7 @@ def guard(z):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--runtime", required=True, type=Path, help="make-store-release.py's PPSA94012.zip")
+    ap.add_argument("--runtime", required=True, type=Path, help="make-store-release.py's PPSA94013.zip")
     ap.add_argument("--package", required=True, type=Path,
                     help="a built game package folder with pokopia-game.elf and shaders/ (the full pack)")
     ap.add_argument("--list", required=True, action="append", help="shader keys to ship (repeatable)")

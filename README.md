@@ -33,11 +33,12 @@ in the code still say `pokopia`; they are renamed as each part is reworked.
 
 ## Title
 
-- PS5 title ID: `PPSA94012`
+- PS5 title ID: `PPSA94013`
 - Data folder on the console: `/data/pokemon-za/`
 
-The title art in `ps5/title/` is still the Pokopia port's placeholder and must be replaced
-before any release.
+Title art: `ps5/title/store/icon0.png` (home-screen icon), `ps5/title/store/pic0.dds` (launch backdrop) and
+`ps5/title/splash/splash.qoi` (splash while the game starts), made from the Z-A key art and logo with
+`ps5/title/store/make-backdrop.py` and `ps5/title/splash/make-splash.py`.
 
 ## Releases
 

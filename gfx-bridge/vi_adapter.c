@@ -3,21 +3,22 @@
 
 #include <string.h>
 
-/* Export offsets in the exact 655360 SDK. vi2 uses the original console
- * GraphicsSupervisor session, which host graphics initialization replaces. */
+/* Call ids, in the order of ViAdapterConfig.calls (the game API's vi_calls). The addresses come from the game's
+ * SDK by export name (sdk-bringup/graphics-sites.py). vi2 uses the original console GraphicsSupervisor session,
+ * which host graphics initialization replaces. */
 enum {
-    VI_INITIALIZE = 0x55e260,
-    VI_FINALIZE = 0x55e2d0,
-    VI_OPEN_DEFAULT_DISPLAY = 0x55e430,
-    VI_CLOSE_DISPLAY = 0x55e590,
-    VI_CREATE_LAYER = 0x55e5d0,
-    VI_DESTROY_LAYER = 0x55e830,
-    VI_GET_NATIVE_WINDOW = 0x55e870,
-    VI_SET_DISPLAY_VRR = 0x55eb70,
-    VI_SET_EXTENDED_LUMINANCE = 0x55ece0,
-    VI_SET_STANDARD_LUMINANCE = 0x55ecf0,
-    STREAMPLAY_CREATE_INDIVIDUAL_DISPLAYS = 0x6af060,
-    STREAMPLAY_GET_NATIVE_WINDOW = 0x6af0c0,
+    VI_INITIALIZE = 1,
+    VI_FINALIZE,
+    VI_OPEN_DEFAULT_DISPLAY,
+    VI_CLOSE_DISPLAY,
+    VI_CREATE_LAYER,
+    VI_DESTROY_LAYER,
+    VI_GET_NATIVE_WINDOW,
+    VI_SET_DISPLAY_VRR,
+    VI_SET_EXTENDED_LUMINANCE,
+    VI_SET_STANDARD_LUMINANCE,
+    STREAMPLAY_CREATE_INDIVIDUAL_DISPLAYS,
+    STREAMPLAY_GET_NATIVE_WINDOW,
     VI_OPERATION_FAILED = 0x272,
     VI_INVALID_ARGUMENT = 0xc72,
     VI_LAYER_IDENTITY = 0x100,
@@ -41,11 +42,11 @@ static const struct {
     {STREAMPLAY_CREATE_INDIVIDUAL_DISPLAYS, "nn::streamplay::CreateIndividualDisplays"},
     {STREAMPLAY_GET_NATIVE_WINDOW, "nn::streamplay::GetNativeWindowHandle"},
 };
+_Static_assert(sizeof calls / sizeof calls[0] == VI_ADAPTER_CALL_COUNT, "calls[] follows ViAdapterConfig.calls");
 
 bool vi_adapter_init(ViAdapter *adapter, const ViAdapterConfig *config)
 {
     if (!adapter || adapter->config.sdk_base || !config || !config->sdk_base ||
-        config->sdk_base > UINT64_MAX - STREAMPLAY_GET_NATIVE_WINDOW ||
         !config->guest_object_base || (config->guest_object_base & 7) ||
         config->guest_object_base > UINT64_MAX - VI_WINDOW_IDENTITY ||
         !config->graphics_ready || !config->query_output || !config->write_guest)
@@ -183,35 +184,31 @@ static ViAdapterReplyKind handle_call(ViAdapter *adapter, uint32_t offset, uint6
     }
 }
 
+/* The index of the handled call at pc, or -1. */
+static int call_at(const ViAdapter *adapter, uint64_t pc)
+{
+    if (!adapter || !adapter->config.sdk_base || !pc)
+        return -1;
+    for (int i = 0; i < VI_ADAPTER_CALL_COUNT; ++i)
+        if (adapter->config.calls[i] == pc)
+            return i;
+    return -1;
+}
+
 bool vi_adapter_may_own(const ViAdapter *adapter, uint64_t pc)
 {
-    if (!adapter || !adapter->config.sdk_base || pc < adapter->config.sdk_base)
-        return false;
-    const uint64_t offset = pc - adapter->config.sdk_base;
-    return offset >= VI_INITIALIZE && offset <= STREAMPLAY_GET_NATIVE_WINDOW;
+    return call_at(adapter, pc) >= 0;
 }
 
 bool vi_adapter_is_call(const ViAdapter *adapter, uint64_t pc)
 {
-    if (!vi_adapter_may_own(adapter, pc))
-        return false;
-    const uint64_t offset = pc - adapter->config.sdk_base;
-    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; ++i)
-        if (offset == calls[i].offset)
-            return true;
-    return false;
+    return call_at(adapter, pc) >= 0;
 }
 
 ViAdapterReply vi_adapter_dispatch(ViAdapter *adapter, uint64_t pc, uint64_t x[32])
 {
-    if (!adapter || !adapter->config.sdk_base || !x || pc < adapter->config.sdk_base)
+    const int i = x ? call_at(adapter, pc) : -1;
+    if (i < 0)
         return (ViAdapterReply){VI_ADAPTER_NOT_OURS, NULL};
-    const uint64_t offset = pc - adapter->config.sdk_base;
-    if (offset < VI_INITIALIZE || offset > STREAMPLAY_GET_NATIVE_WINDOW)
-        return (ViAdapterReply){VI_ADAPTER_NOT_OURS, NULL};
-    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; ++i) {
-        if (offset == calls[i].offset)
-            return (ViAdapterReply){handle_call(adapter, calls[i].offset, x), calls[i].name};
-    }
-    return (ViAdapterReply){VI_ADAPTER_NOT_OURS, NULL};
+    return (ViAdapterReply){handle_call(adapter, calls[i].offset, x), calls[i].name};
 }

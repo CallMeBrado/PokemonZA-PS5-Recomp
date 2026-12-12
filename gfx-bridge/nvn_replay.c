@@ -4077,12 +4077,19 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
      * here; transform feedback (capturing vertex output) is not replayed, and like other
      * unmodelled commands it is skipped with its command memory charged. */
     if (NAME_IS("nvnCommandBufferPushDebugGroupGraphics") || NAME_IS("nvnCommandBufferPushDebugGroupCompute") ||
+        /* Z-A: the plain, Static and Dynamic debug groups and markers */
+        NAME_IS("nvnCommandBufferPushDebugGroup") || NAME_IS("nvnCommandBufferPushDebugGroupStatic") ||
+        NAME_IS("nvnCommandBufferPushDebugGroupDynamic") || NAME_IS("nvnCommandBufferPopDebugGroup") ||
+        NAME_IS("nvnCommandBufferPopDebugGroupId") || NAME_IS("nvnCommandBufferInsertDebugMarker") ||
+        NAME_IS("nvnCommandBufferInsertDebugMarkerStatic") || NAME_IS("nvnCommandBufferInsertDebugMarkerDynamic") ||
         NAME_IS("nvnCommandBufferPopDebugGroupGraphics") || NAME_IS("nvnCommandBufferPopDebugGroupCompute") ||
         NAME_IS("nvnCommandBufferSetTiledCacheTileSize") ||
         NAME_IS("nvnCommandBufferBeginTransformFeedback") || NAME_IS("nvnCommandBufferEndTransformFeedback") ||
         NAME_IS("nvnCommandBufferBindTransformFeedbackBuffer") ||
         NAME_IS("nvnCommandBufferDrawTransformFeedback")) {
         Recording *r = *find_recording(replay, x[0]);
+        if (!r && strstr(name, "Debug"))
+            return NVN_FRONT_HANDLED;   /* Z-A: debug groups outside a recording command buffer (x0 = 0) */
         if (!r)
             return NVN_FRONT_INVALID_GUEST;
         if (strstr(name, "TransformFeedback"))

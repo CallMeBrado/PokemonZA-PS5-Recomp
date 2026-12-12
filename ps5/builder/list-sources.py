@@ -30,7 +30,7 @@ SCRIPTS = [
     "ps5/game-api/game_exports.cpp", "ps5/game-api/pokopia_game_api.h", "ps5/builder/VERSION",
 ]
 # Made from the dump by the builder: never shipped.
-GENERATED = ("cpu-probe/generated/", "loader-probe/generated/", "gfx-bridge/generated/", "gfx-bridge/sdk-graphics.inc",
+GENERATED = ("cpu-probe/generated/", "loader-probe/generated/", "gfx-bridge/generated/", "gfx-bridge/sdk-graphics.inc", "gfx-bridge/sdk-worker.inc",
              "sdk-bringup/graphics.sites")
 
 

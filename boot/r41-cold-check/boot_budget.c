@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "boot.h"
+
+#define POKOPIA_BOOT_ALIAS_SIZE UINT64_C(0x400000000) /* heap base .. stack region */
 #include "../../horizon/get_info.h"
 #include "../../horizon/heap.h"
 #ifdef POKOPIA_SPARSE_HEAP
@@ -34,9 +36,9 @@ typedef struct {
 } BootModule;
 
 /* The recompiled modules, from the game module (ps5/game-api). The order is the
- * guest's load order: main, sdk, subsdk0. */
+ * guest's load order: main, sdk (Z-A has no subsdk0). */
 #ifdef POKOPIA_BOOT_GAME
-#define BOOT_MODULE_COUNT 3u
+#define BOOT_MODULE_COUNT 2u
 #else
 #define BOOT_MODULE_COUNT 1u
 #endif
@@ -50,9 +52,6 @@ static const BootModule *boot_modules(void)
         table[n++] = (BootModule){ pokopia_game->module_main, pokopia_game->abi_main };
 #endif
         table[n++] = (BootModule){ pokopia_game->module_sdk, pokopia_game->abi_sdk };
-#ifdef POKOPIA_BOOT_GAME
-        table[n++] = (BootModule){ pokopia_game->module_subsdk0, pokopia_game->abi_subsdk0 };
-#endif
         ready = true;
     }
     return table;
@@ -188,8 +187,13 @@ bool pokopia_boot_init(FILE *log, uint64_t mapped_bytes)
 {
     uint64_t seed;
     const HznGetInfoLayout layout = {
-        .alias = { UINT64_C(0x6000000000), UINT64_C(0x200000000) },
-        .heap = { POKOPIA_BOOT_HEAP_BASE, UINT64_C(0x300000000) },
+        /* Z-A: its SDK (system resource size > 0) backs its heap with MapPhysicalMemory in the alias region, not
+         * SetHeapSize. The alias region is therefore where the port's heap lives (POKOPIA_BOOT_HEAP_BASE, grown on
+         * each map); the heap region is reported elsewhere and not backed. */
+        /* 16 GiB: Z-A's game reserves 12 GiB of address space for its allocator (StandardAllocator in virtual
+         * address memory mode) and maps physical memory into it as it grows. It ends at the stack region. */
+        .alias = { POKOPIA_BOOT_HEAP_BASE, POKOPIA_BOOT_ALIAS_SIZE },
+        .heap = { UINT64_C(0x6000000000), UINT64_C(0x300000000) },
         .aslr = { UINT64_C(0x8000000), UINT64_C(0x7ff8000000) },
         .stack = { POKOPIA_BOOT_STACK_REGION, POKOPIA_BOOT_STACK_REGION_SIZE },
         .remote = { UINT64_C(0x7200000000), UINT64_C(0x100000000) },
@@ -257,7 +261,10 @@ bool pokopia_boot_init(FILE *log, uint64_t mapped_bytes)
     }
 #endif
 #endif
-    if (!hzn_get_info_memory(&guest, guest_budget, mapped_bytes) ||
+    /* Z-A maps one block of (total - used) early and still maps more later: report 512 MiB less than the heap can
+     * back, so those later maps fit. */
+    const uint64_t headroom = guest_budget > (UINT64_C(1) << 30) ? UINT64_C(512) << 20 : 0;
+    if (!hzn_get_info_memory(&guest, guest_budget - headroom, mapped_bytes) ||
         !hzn_heap_init(&guest_heap, POKOPIA_BOOT_HEAP_BASE, guest_budget - mapped_bytes)) {
         fputs("FAIL guest mappings exceed the measured memory budget\n", log);
         return false;
@@ -426,6 +433,35 @@ bool pokopia_boot_svc(Ctx *cpu, uint32_t number, FILE *log)
 #endif
         cpu->x[0] = result;
         cpu->x[1] = address;
+        return true;
+    }
+    case 0x2c:   /* MapPhysicalMemory(address, size) */
+    case 0x2d: { /* UnmapPhysicalMemory(address, size) */
+        const uint64_t address = cpu->x[0], size = cpu->x[1];
+        uint32_t result = 0;
+        if (!size || ((address | size) & 0xfff) || address < POKOPIA_BOOT_HEAP_BASE ||
+            address + size > POKOPIA_BOOT_HEAP_BASE + POKOPIA_BOOT_ALIAS_SIZE || address + size < address) {
+            result = 0xcc01; /* InvalidMemoryRegion */
+        } else if (number == 0x2c) {
+            const uint64_t before = guest_heap.committed;
+            result = hzn_heap_map(&guest_heap, address - POKOPIA_BOOT_HEAP_BASE, size);
+            guest.used_memory += guest_heap.committed - before;
+        } else {
+            /* Kept mapped; a later map sees zeroes. Only backed granules are touched. */
+            for (uint64_t at = address; at < address + size;) {
+                const uint64_t g = (at - POKOPIA_BOOT_HEAP_BASE) / HZN_HEAP_GRANULE;
+                const uint64_t end = POKOPIA_BOOT_HEAP_BASE + (g + 1) * HZN_HEAP_GRANULE;
+                const uint64_t stop = end < address + size ? end : address + size;
+                if (g < HZN_HEAP_SPARSE_GRANULES && (guest_heap.granules[g / 8] & (1u << (g % 8))))
+                    memset((void *)(uintptr_t)at, 0, (size_t)(stop - at));
+                at = stop;
+            }
+        }
+        fprintf(log, "%s address=%#" PRIx64 " size=%#" PRIx64 " heap end=%#" PRIx64 " backed=%#" PRIx64
+                " result=%#" PRIx32 " host=%#" PRIx32 "\n", number == 0x2c ? "MapPhysicalMemory" : "UnmapPhysicalMemory",
+                address, size, guest_heap.size, guest_heap.committed, result, (uint32_t)guest_heap.last_host_error);
+        fflush(log);
+        cpu->x[0] = result;
         return true;
     }
     case 0x1e: /* GetSystemTick */

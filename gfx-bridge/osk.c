@@ -1089,7 +1089,7 @@ void pokopia_setup_draw(const PokopiaSetupView *v, uint8_t *pixels, unsigned wid
                                         : "Waiting for a computer. You can also import a save there.";
         draw_text(&c, x + (int)(36 * s), y + (int)(240 * s), text, 0.5f * s, v->connected ? good : muted);
         draw_text(&c, x + (int)(36 * s), y + (int)(296 * s),
-                  "Or copy the exefs and romfs folders by FTP to /data/homebrew/PPSA94012/game", 0.42f * s, muted);
+                  "Or copy the exefs and romfs folders by FTP to /data/homebrew/PPSA94013/game", 0.42f * s, muted);
     }
 
     /* the button */

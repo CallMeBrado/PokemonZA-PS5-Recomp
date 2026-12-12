@@ -1496,7 +1496,7 @@ static void *prof_main(void *unused)
         ++ticks;
         if (ticks % 16 == 0)
             hzn_hid_ps4_refresh(); /* R96: keep rumble alive (the PS5 drops unrepeated values) */
-        if (native_pad >= 0) { /* every 1 ms tick: a name stays in the slot only ~10 ms */
+        if (0 && native_pad >= 0) { /* Pokopia's text slots; Z-A has none at these addresses */
             /* R96: the game's text slots at 0x71036bdff0 (formatted on-screen
              * text) and 0x71036bbff0 (message templates); the light bar takes
              * the colour of a Pokemon name in either. Diagnostics log every
@@ -1942,8 +1942,24 @@ static void *map_module(uint64_t base, size_t size)
 #else
     /* Orbis expects FreeBSD's MAP_ANON. A hint avoids replacing an existing mapping. */
     void *mapping = mmap(wanted, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | 0x1000, -1, 0);
-    if (mapping == MAP_FAILED)
-        return NULL;
+    if (mapping == MAP_FAILED) {
+        /* Z-A: anonymous (flexible) memory is a small budget the large eboot already mostly uses; big modules
+         * (Z-A's main is 97 MiB) come from direct memory instead, like the guest heap. Never freed: modules live
+         * as long as the process. */
+        const size_t bytes = (size + 0xffff) & ~(size_t)0xffff;
+        off_t physical;
+        if (sceKernelAllocateDirectMemory(0, (off_t)sceKernelGetDirectMemorySize(), bytes, 0x10000,
+                                          ORBIS_KERNEL_WB_ONION, &physical) != 0)
+            return NULL;
+        mapping = wanted;
+        if (sceKernelMapDirectMemory(&mapping, bytes, ORBIS_KERNEL_PROT_CPU_RW, 0, physical, 0x10000) != 0 ||
+            mapping != wanted) {
+            sceKernelReleaseDirectMemory(physical, bytes);
+            return NULL;
+        }
+        memset(mapping, 0, bytes);
+        return mapping;
+    }
 #endif
     if (mapping != wanted) {
         unmap_module(mapping, size);
@@ -2154,12 +2170,12 @@ static void release_thread_tls(void *opaque, uint64_t tls, uint64_t tcb)
 
 void nx_site_inline(Ctx *context, uint64_t address)
 {
-    if (address != sdk_base + 0x14bf84)
+    if (address != pokopia_game->worker_site)
         return;
-    const uint64_t thread = sdk_base + 0xe13000;
-    const uint64_t source = sdk_base + 0xe14000;
+    const uint64_t thread = pokopia_game->worker_thread;
+    const uint64_t source = thread + HZN_STACK_ALIAS_BYTES;   /* the 4 KiB stack follows the ThreadType */
     if (context->x[0] != thread || context->x[2] != thread || context->x[3] != source ||
-        context->x[1] != sdk_base + 0x14c000 || context->x[4] != HZN_STACK_ALIAS_BYTES)
+        context->x[1] != pokopia_game->worker_entry || context->x[4] != HZN_STACK_ALIAS_BYTES)
         stop("unexpected SDK worker stack construction", address);
     kernel_lock();
     /* This SDK's 4 KiB static stack shares an Orbis page with SDK globals.
@@ -4360,6 +4376,12 @@ static NvnFrontProgramLinkResult link_nvn_program(void *opaque, void *program,
     return pokopia_vk_program_link(program, shaders, code, count, probe_log);
 }
 
+static void nvn_note(void *opaque, const char *what, uint32_t key, int32_t value)
+{
+    (void)opaque;
+    fprintf(probe_log, "%s %#" PRIx32 " = %" PRId32 "\n", what, key, value);
+}
+
 static bool nvn_device_integer(void *opaque, void *device, uint32_t query, int32_t *value)
 {
     PokopiaVkAdapter *adapter = opaque;
@@ -4369,6 +4391,8 @@ static bool nvn_device_integer(void *opaque, void *device, uint32_t query, int32
     switch (query) {
     case 0x06: *value = (int32_t)limits->maxVertexInputBindings; return true;
     case 0x0e: *value = (int32_t)limits->maxVertexInputAttributes; return true;
+    case 0x28: *value = 0; return true; /* Z-A: min/max filtering (the sampler reduction mode is not translated) */
+    case 0x29: *value = 0; return true; /* stencil-only 8-bit format: AMD has none */
     case 0x2a: *value = adapter->features.textureCompressionASTC_LDR != 0; return true;
     case 0x38: *value = NVN_GUEST_LINEAR_STRIDE_ALIGNMENT; return true;
     default: return false;
@@ -5969,7 +5993,8 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
         gfx_lock();
         rec_lock();
         kernel_lock();
-        void *initialized = write_guest(NULL, POKOPIA_GS_FLAG, sizeof(uint32_t));
+        /* POKOPIA_GS_FLAG is 0 when the SDK has no "graphics initialized" word (Z-A's SDK 19.3). */
+        void *initialized = POKOPIA_GS_FLAG ? write_guest(NULL, POKOPIA_GS_FLAG, sizeof(uint32_t)) : (void *)1;
         void *driver = write_guest(NULL, POKOPIA_NV_DRIVER_SLOT, sizeof(uint64_t));
         if (!initialized || !driver)
             stop("SDK graphics state is outside writable memory", address);
@@ -6014,8 +6039,9 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
         /* The exact SDK checks this pointer for presence and this flag for
          * successful boot. Host NVN calls are dispatched through nvn_front. */
         wr64(POKOPIA_NV_DRIVER_SLOT, gfx_driver_address);
-        wr32(POKOPIA_GS_FLAG, 1);
-        fprintf(probe_log, "Pokopia nv::InitializeGraphics bound to active Vulkan backend at %#" PRIx64 "\n", address);
+        if (POKOPIA_GS_FLAG)
+            wr32(POKOPIA_GS_FLAG, 1);
+        fprintf(probe_log, "nv::InitializeGraphics bound to active Vulkan backend at %#" PRIx64 "\n", address);
         fflush(probe_log);
         kernel_unlock();
         rec_unlock();
@@ -6423,17 +6449,19 @@ static uint32_t protect_module_data(uint32_t number, uint64_t address, uint64_t 
     uint64_t host_start = address & ~mask, host_end = (end + mask) & ~mask;
     /* The neighbouring guest pages on a larger host page must already
      * have the same access or the native protection would change them. */
+    /* A host page shared with guest pages of other access keeps its current (wider) access: only whole host pages
+     * inside the range change. Z-A's SDK protects a relocation range whose ends sit inside 16 KiB host pages. */
     if (host_start != address) {
         MemoryInfo first = query_memory(host_start);
         if (first.permission != value || first.base + first.size < address)
-            return HZN_STACK_MAP_INVALID_MEMORY_STATE;
+            host_start += mask + 1;
     }
     if (host_end != end) {
         MemoryInfo last = query_memory(end);
         if (last.permission != value || last.base + last.size < host_end)
-            return HZN_STACK_MAP_INVALID_MEMORY_STATE;
+            host_end -= mask + 1;
     }
-    if (!pokopia_host_protect(host_start, host_end - host_start, value))
+    if (host_end > host_start && !pokopia_host_protect(host_start, host_end - host_start, value))
         return HZN_STACK_MAP_INVALID_MEMORY_STATE;
     *slot = (CodeProtection){ address, end, value, 0 };
     return 0;
@@ -6787,6 +6815,8 @@ static uint32_t nifm_request_event(void *opaque, unsigned which)
     return hzn_events_copy_read(events, UINT64_C(0x4e49464d00) + which);
 }
 
+static uint32_t open_offline_session(void *opaque, HznOfflineAppKind kind);
+
 static bool init_offline_app(ServiceSession *slot, HznOfflineAppKind kind)
 {
     SharedSession *shared = calloc(1, sizeof *shared);
@@ -6795,8 +6825,24 @@ static bool init_offline_app(ServiceSession *slot, HznOfflineAppKind kind)
     shared->refs = 1;
     hzn_offline_app_init(&shared->service.offline_app, kind, clone_offline_app, shared);
     shared->service.offline_app.copy_request_event = nifm_request_event;
+    shared->service.offline_app.open_session = open_offline_session;
     slot->state.shared = shared;
     return true;
+}
+
+/* Z-A: apm OpenSession outside a domain gets its own session (its commands are not the manager's). */
+static uint32_t open_offline_session(void *opaque, HznOfflineAppKind kind)
+{
+    (void)opaque;
+    ServiceSession *slot = service_session(0);
+    if (!slot)
+        return 0;
+    const uint32_t handle = hzn_sm_allocate_handle(&service_manager);
+    if (!handle || !init_offline_app(slot, kind))
+        return 0;
+    slot->handle = handle;
+    slot->type = SERVICE_OFFLINE_APP;
+    return handle;
 }
 
 static bool init_fsp(ServiceSession *slot)
@@ -6818,7 +6864,7 @@ static bool init_fsp(ServiceSession *slot)
     static char package_romfs[512];
     snprintf(package_romfs, sizeof package_romfs, "%s/romfs", pokopia_game_dir);
     char package_index[600];
-    snprintf(package_index, sizeof package_index, "%s/LI_C0_R.IDX", package_romfs);
+    snprintf(package_index, sizeof package_index, "%s/arc/data.trpfs", package_romfs);   /* Z-A's game data */
     const char *root = access(package_index, R_OK) == 0 ? package_romfs : "/data/pokemon-za/romfs";
 #ifdef POKOPIA_GAME_MODULE
     if (pokopia_game_romfs_dir) /* the player's own romfs, next to the shipped module */
@@ -7432,6 +7478,7 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
 #ifdef POKOPIA_GFX
         const bool ssl = strcmp(reply.service, "ssl:s") == 0;
         const bool bcat = strcmp(reply.service, "bcat:u") == 0;
+        const bool apm = strcmp(reply.service, "apm") == 0 || strcmp(reply.service, "apm:am") == 0;
 #endif
         if (strcmp(reply.service, "lm") == 0) {
             type = SERVICE_LM;
@@ -7470,7 +7517,7 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
                        : strcmp(reply.service, "caps:su") == 0 ? HZN_CAPS
                        : strcmp(reply.service, "caps:u") == 0  ? HZN_CAPS_ALBUM
                                                                : HZN_NGC;
-        } else if (bcat || strcmp(reply.service, "nifm:u") == 0) {
+        } else if (bcat || apm || strcmp(reply.service, "nifm:u") == 0) {
             type = SERVICE_OFFLINE_APP;
         } else if (strcmp(reply.service, "stpl:u") == 0) {
             type = SERVICE_STPL;
@@ -7549,7 +7596,8 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
                     stop("could not initialize socket or TLS service", slot->handle);
             }
             if (type == SERVICE_OFFLINE_APP &&
-                !init_offline_app(slot, bcat ? HZN_OFFLINE_BCAT_CREATOR : HZN_OFFLINE_NIFM_STATIC))
+                !init_offline_app(slot, bcat ? HZN_OFFLINE_BCAT_CREATOR :
+                                        apm ? HZN_OFFLINE_APM_MANAGER : HZN_OFFLINE_NIFM_STATIC))
                 stop("could not initialize offline application service", slot->handle);
             if (type == SERVICE_LDN && !hzn_ldn_init(&slot->state.ldn, HZN_LDN_CREATOR, &ldn_config))
                 stop("could not initialize the Link Play service", slot->handle);
@@ -7681,8 +7729,7 @@ void guest_svc(Ctx *context, uint32_t number)
 static void guest_svc_inner(Ctx *context, uint32_t number)
 {
 #ifdef POKOPIA_BOOT_PROBE
-    bool system_worker_create = context == &cpu && number == 0x08 && context->x[1] == sdk_base + 0x1507c0 &&
-                                context->x[2] == sdk_base + 0xe13000;
+    bool system_worker_create = context == &cpu && number == 0x08 && context->x[2] == pokopia_game->worker_thread;
     if (hzn_thread_svc(threads, context, number)) {
         if (system_worker_create && context->x[0] == 0)
             system_worker_id = hzn_thread_id(threads, context, (uint32_t)context->x[1]);
@@ -7708,7 +7755,7 @@ static void guest_svc_inner(Ctx *context, uint32_t number)
         waiter_id = hzn_thread_id(threads, context, 0xffff8000u);
         if (waiter_id && waiter_id == system_worker_id) {
             kernel_lock();
-            if (rd64(context->tpidrro + 0x1f8) != sdk_base + 0xe13000 ||
+            if (rd64(context->tpidrro + 0x1f8) != pokopia_game->worker_thread ||
                 context->tpidr != context->tpidrro + POKOPIA_BOOT_TLS_SIZE)
                 stop("SDK worker failed to establish thread-local state", context->tpidrro);
             const uint32_t count = (uint32_t)context->x[2];
@@ -7849,6 +7896,20 @@ static void guest_svc_inner(Ctx *context, uint32_t number)
         longjmp(boundary, 1);
     }
 #endif
+    if (number == 0x26) {
+        /* Break (an SDK abort): the reason, then the guest's frame-pointer chain, so the log names the caller. */
+        fprintf(probe_log, "Break reason=%#" PRIx64 " info=%#" PRIx64 " size=%#" PRIx64 " lr=%#" PRIx64 "\n",
+                context->x[0], context->x[1], context->x[2], context->x[30]);
+        uint64_t fp = context->x[29];
+        for (int depth = 0; depth < 16 && fp && !(fp & 7); ++depth) {
+            const uint64_t *frame = read_guest(NULL, fp, 16);
+            if (!frame)
+                break;
+            fprintf(probe_log, "  frame %d: return %#" PRIx64 "\n", depth, frame[1]);
+            fp = frame[0];
+        }
+        fflush(probe_log);
+    }
     if (number != 0x06)
         stop("unimplemented Horizon SVC", number);
 
@@ -8054,20 +8115,14 @@ void host_import(Ctx *context, uint32_t id)
 #else
     const uint32_t thread_handle = 1;
 #endif
-    if (context->x[0] != thread_handle || context->x[1] != rtld_base + 0x20000 ||
-        context->x[2] != rtld_base + 0x1a78 || context->x[3] != rtld_base + 0x16a0 ||
-        context->x[4] != rtld_base + 0x1720)
+    /* Z-A: the argument addresses (rtld-relative) and rtld's GOT slot belong to each rtld build, so they are
+     * logged rather than checked (the Pokopia port checked its rtld's exact values here). */
+    if (context->x[0] != thread_handle || context->x[1] < rtld_base || context->x[1] >= rtld_base + 0x100000)
         stop("unexpected nn::init::Start ABI", id);
-
-    uint64_t got_entry = rd64(rtld_base + 0x42e8);
-    if (got_entry != sdk_start)
-        stop("RTLD did not resolve the SDK nn::init::Start export", got_entry);
-    fprintf(probe_log, "PASS actual translated RTLD reached SDK nn::init::Start at %#" PRIx64
-            " after %u QueryMemory calls\n", got_entry, query_count);
+    fprintf(probe_log, "Translated RTLD reached SDK nn::init::Start at %#" PRIx64 " after %u QueryMemory calls"
+            " (x1=rtld+%#" PRIx64 " x2=%#" PRIx64 " x3=%#" PRIx64 " x4=%#" PRIx64 ")\n", sdk_start, query_count,
+            context->x[1] - rtld_base, context->x[2], context->x[3], context->x[4]);
 #if defined(POKOPIA_SDK_PROBE) || defined(POKOPIA_BOOT_PROBE)
-    if (rd64(sdk_base + 0xde1c58) != sdk_base + 0xe15640 ||
-        rd64(sdk_base + 0xde1bf0) != sdk_base + 0xe15018)
-        stop("RTLD did not resolve the SDK startup globals", sdk_base);
     fflush(probe_log);
 #ifdef POKOPIA_BOOT_PROBE
     call_indirect(context, sdk_start);
@@ -8398,7 +8453,27 @@ int pokopia_guest_probe(FILE *log)
         const Module *module = &modules[i];
         void *mapping = map_module(module->base, module->memory_size);
         if (!mapping) {
-            fprintf(probe_log, "FAIL could not map %s at %#" PRIx64 "\n", module->name, module->base);
+            fprintf(probe_log, "FAIL could not map %s at %#" PRIx64 " size %#zx\n", module->name, module->base,
+                    module->memory_size);
+#ifndef _WIN32
+            /* Z-A bring-up: what the system gives for this range, and how much of it is free from base. */
+            void *got = mmap((void *)(uintptr_t)module->base, module->memory_size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | 0x1000, -1, 0);
+            fprintf(probe_log, "  mmap hint returned %p errno=%d\n", got == MAP_FAILED ? NULL : got,
+                    got == MAP_FAILED ? errno : 0);
+            if (got != MAP_FAILED)
+                munmap(got, module->memory_size);
+            size_t fits = 0;
+            for (size_t step = (size_t)1 << 30; step >= 0x4000; step >>= 1) {
+                void *try = mmap((void *)(uintptr_t)module->base, fits + step, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | 0x1000, -1, 0);
+                if (try != MAP_FAILED)
+                    munmap(try, fits + step);
+                if (try == (void *)(uintptr_t)module->base)
+                    fits += step;
+            }
+            fprintf(probe_log, "  free from base: %#zx bytes (to %#" PRIx64 ")\n", fits, module->base + fits);
+#endif
             goto done;
         }
         ++mapped_count;
@@ -8471,10 +8546,12 @@ int pokopia_guest_probe(FILE *log)
         goto done;
     }
 #ifdef POKOPIA_GFX
-    const ViAdapterConfig vi_config = {
+    ViAdapterConfig vi_config = {
         .sdk_base = sdk_base, .guest_object_base = gfx_driver_address + 0x100,
         .opaque = &graphics, .graphics_ready = gfx_ready, .query_output = vi_output, .write_guest = write_guest,
     };
+    _Static_assert(sizeof vi_config.calls == sizeof pokopia_game->vi_calls, "vi_calls matches ViAdapterConfig.calls");
+    memcpy(vi_config.calls, pokopia_game->vi_calls, sizeof vi_config.calls);
     if (!hzn_stack_sources_init(&stack_sources, UINT64_C(0x7e10000000), 0x400000) ||
         !vi_adapter_init(&vi, &vi_config)) {
         fputs("FAIL could not initialize game graphics resources\n", probe_log);
@@ -8483,6 +8560,9 @@ int pokopia_guest_probe(FILE *log)
         goto done;
     }
     const NvnFrontConfig nvn_config = {
+        .bootstrap = pokopia_game->nvn_bootstrap,
+        .bootstrap_internal = pokopia_game->nvn_bootstrap_internal,
+        .note = nvn_note,
         .backend_opaque = &graphics,
         .read_guest = read_guest,
         .write_guest = write_guest,

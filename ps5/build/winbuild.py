@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build the Pokopia PS5 title natively on Windows (no WSL).
+"""Build the PS5 title natively on Windows (no WSL).
 
 Mirrors compile-runtime.sh, compile-game.sh and link-title.sh with Zig's
 bundled clang and lld (`zig clang -target x86_64-sie-ps5`, `zig ld.lld`) and a
@@ -49,7 +49,8 @@ DEFAULT_CONFIG = {
     "builtins": "libclang_rt.builtins-x86_64.a",
     "opus_lib": "libopus.a",
     "native_tool": "ps5-native-tool.exe",
-    "lift": {"main": "lift/main", "sdk": "lift/sdk", "subsdk0": "lift/subsdk0"},
+    "lift": {"main": "lift/main", "sdk": "lift/sdk"},
+    "modules": ["main", "sdk", "rtld"],    # guest module images copied to the title (ps5/game.json order)
     "rtld_dir": "generated/rtld",          # rtld_7700000000.c, lift-7700000000/funcs.h, ...
     "modules_dir": "generated/modules",    # main.bin sdk.bin subsdk0.bin rtld.bin
     "shader_cache": "shaders",             # shaders.spvpack + results.tsv
@@ -58,7 +59,8 @@ DEFAULT_CONFIG = {
     "out": "out",
 }
 
-PACKED_UNITS = {"c_042", "c_050", "c_051", "c_052", "c_145"}   # compile-game.sh: main units with packed floats
+# Main units built with the packed-float helpers. These were Pokopia's units; none for Z-A until profiling says so.
+PACKED_UNITS = set()
 
 
 class Fail(Exception):
@@ -129,6 +131,8 @@ class Build:
         for key, value in raw.items():
             if value == "":
                 self.cfg[key] = None
+            elif isinstance(value, list):
+                self.cfg[key] = value
             elif isinstance(value, dict):
                 self.cfg[key] = {k: (base / v).resolve() for k, v in value.items()}
             else:
@@ -282,9 +286,7 @@ class Build:
         for name, lift in self.cfg["lift"].items():
             if not lift.is_dir():
                 raise Fail(f"missing lifted module {name}: {lift}")
-            if name == "main":
-                self.run([sys.executable, str(HERE / "patch-lift.py"), str(lift),
-                          str(packed / "obj-main/c_112.o")], "patch-lift")
+            # patch-lift.py (Pokopia's frame limiter and native inflate) targets Pokopia's main: not run for Z-A.
             obj = packed / f"obj-{name}"
             units = []
             for source in sorted(lift.glob("*.cpp")):
@@ -328,7 +330,7 @@ class Build:
         stub_sos = sorted((sdk / "target/lib").glob("*.so"))
         # rtld_7700000000.o moved to the game glue; a copy left by an older build must not link twice.
         objs = sorted(o for o in self.runtime_obj().glob("*.o") if o.stem != "rtld_7700000000")
-        game_libs = [] if self.split else [self.work / f"libpokopia-{n}-ps5.a" for n in ("glue", "sdk", "main", "subsdk0")]
+        game_libs = [] if self.split else [self.work / f"libpokopia-{n}-ps5.a" for n in ["glue", *self.cfg["lift"]]]
         args = (["-m", "elf_x86_64", "-pie", "--eh-frame-hdr", "-z", "max-page-size=0x4000", "-mllvm", "-emulated-tls"]
                 + script + ["--eh-frame-hdr"] + flags
                 + ["--version-script", str(c["vk_native"] / "app-symbols.map"), "--exclude-libs=ALL", "-e", "_start",
@@ -363,7 +365,7 @@ class Build:
         shutil.copy2(REPO / "ps5/title/param.json", out / "sce_sys/param.json")
         shutil.copy2(c["icon"] or REPO / "assets/icon0.png", out / "sce_sys/icon0.png")
         shutil.copy2(c["vk_libc_prx"], out / "sce_module/libc.prx")
-        for module in ("main", "sdk", "subsdk0", "rtld"):
+        for module in c["modules"]:
             shutil.copy2(c["modules_dir"] / f"{module}.bin", out / "modules" / f"{module}.bin")
         for name in ("shaders.spvpack", "results.tsv"):
             link_or_copy(c["shader_cache"] / name, out / "shaders" / name)
@@ -415,7 +417,7 @@ class Build:
         exports_map = obj / "exports.map"
         exports_map.write_text("{ global: pokopia_game_exports; local: *; };\n", encoding="utf-8")
         elf = self.work / "pokopia-game.elf"
-        game_libs = [self.work / f"libpokopia-{n}-ps5.a" for n in ("sdk", "main", "subsdk0")]
+        game_libs = [self.work / f"libpokopia-{n}-ps5.a" for n in self.cfg["lift"]]
         # Each segment gets its own page protection in game_loader.c, hence
         # separate-loadable-segments; only pokopia_game_exports is exported.
         args = (["-m", "elf_x86_64", "-shared", "-Bsymbolic", "--hash-style=both", "-z", "max-page-size=0x4000",
@@ -436,13 +438,13 @@ class Build:
         (folder / "modules").mkdir(parents=True)
         (folder / "shaders").mkdir()
         shutil.copy2(elf, folder / "pokopia-game.elf")
-        for module in ("main", "sdk", "subsdk0", "rtld"):
+        for module in c["modules"]:
             shutil.copy2(c["modules_dir"] / f"{module}.bin", folder / "modules" / f"{module}.bin")
         for name in ("shaders.spvpack", "results.tsv"):
             link_or_copy(c["shader_cache"] / name, folder / "shaders" / name)
         api = re.search(r"#define POKOPIA_GAME_API_VERSION (\d+)u",
                         (REPO / "ps5/game-api/pokopia_game_api.h").read_text(encoding="utf-8")).group(1)
-        marker = {"format": 1, "api": int(api), "package": package_id, "game_version": "2.0.1 (655360)",
+        marker = {"format": 1, "api": int(api), "package": package_id, "game_version": "Switch 2 Edition (393216)",
                   "built": built.isoformat(timespec="seconds"), "module_sha256": digest}
         # The store's folder setup looks for this file at the top of the folder the player picks.
         (root / "pokopia-game.json").write_text(json.dumps(marker, indent=1) + "\n", encoding="utf-8")

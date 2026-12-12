@@ -39,7 +39,7 @@ BUILDER_FILES = ["pipeline.py", "shader_order.txt", "default-icon0.png", "main-p
 
 README = """Pokopia PS5 Builder {version}
 
-Builds the PS5 version of Pokopia (PPSA94010) from your own copy of the game.
+Builds the PS5 version of Pokopia (PPSA94013) from your own copy of the game.
 
 You need
   - a dump of Pokopia 2.0.1 (update 655360) made with your own console and keys:
@@ -55,9 +55,9 @@ Use
   1. Run PokopiaPS5Builder.exe.
   2. Pick the dump and a local output folder. The builder uses an extracted Control icon when
      it finds one in your dump, with a built-in icon as the fallback. Choose an image to override it.
-  3. Choose the PPSA94010 folder, an exFAT image (.exfat), a UFS2 image (.ffpkg), or FTP upload.
+  3. Choose the PPSA94013 folder, an exFAT image (.exfat), a UFS2 image (.ffpkg), or FTP upload.
      For FTP, start the PS5's FTP server and enter its IP address (default port 2121). The title
-     is staged locally, then uploaded to /data/homebrew/PPSA94010 when that folder is free.
+     is staged locally, then uploaded to /data/homebrew/PPSA94013 when that folder is free.
   4. Press Build. The first build takes one to three hours, mostly for shader translation.
      Stop at any time. Press Build again to continue where it stopped.
 

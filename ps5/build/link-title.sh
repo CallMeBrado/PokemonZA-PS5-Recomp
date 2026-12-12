@@ -4,7 +4,7 @@
 #
 #   wsl -d PS5Build -u root -- bash /mnt/e/Pokopia-PS4/ps5/build/link-title.sh
 #
-# Output: /mnt/e/Pokopia-PS4/ps5/dist/PPSA94010/ (copy to /data/homebrew/ with ps5/scripts/deploy.py)
+# Output: /mnt/e/Pokopia-PS4/ps5/dist/PPSA94013/ (copy to /data/homebrew/ with ps5/scripts/deploy.py)
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/env.sh"
 

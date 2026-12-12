@@ -11,8 +11,13 @@ typedef struct {
     bool vrr_supported;
 } ViAdapterOutput;
 
+/* The display calls the adapter handles, in the order of the game API's vi_calls (ps5/game-api). */
+enum { VI_ADAPTER_CALL_COUNT = 12 };
+
 typedef struct {
     uint64_t sdk_base;
+    /* Guest address of each handled call (sdk-bringup/graphics-sites.py, by export name); 0 when the SDK lacks it. */
+    uint64_t calls[VI_ADAPTER_CALL_COUNT];
     /* Reserve distinct opaque identities at this address and +0x100/+0x200. */
     uint64_t guest_object_base;
     void *opaque;

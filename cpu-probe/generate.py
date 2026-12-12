@@ -1,4 +1,4 @@
-"""Generate the CPU bring-up sources locally from Pokopia 2.0.1 ExeFS."""
+"""Generate the CPU bring-up sources (the translated rtld) locally from the game's ExeFS (ps5/game.json)."""
 import argparse
 import hashlib
 import os
@@ -7,9 +7,12 @@ import struct
 import subprocess
 import sys
 
-RTLD_HASH = "166d3b75ec5559cd241cbacf03dbf16c267a2cbfc95c33c41ba02d3a03c5616f"
-MAIN_BUILD_ID = bytes.fromhex("76a489f3bd3642fa5e18bd83d32c98bacc5f7d0e")
-BASES = (0x7700000000, 0x2000000000)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ps5"))
+from game_profile import GAME  # noqa: E402
+
+RTLD_HASH = GAME.files["rtld"]
+MAIN_BUILD_ID = bytes.fromhex(GAME.main_build_id)
+BASES = (GAME.rtld_base, 0x2000000000)
 
 
 def main():
@@ -29,7 +32,7 @@ def main():
     raw = rtld.read_bytes()
     if (header[:4] != b"NSO0" or header[0x40:] != MAIN_BUILD_ID
             or hashlib.sha256(raw).hexdigest() != RTLD_HASH):
-        parser.error("the input must match the Pokopia update 655360 build")
+        parser.error(f"the input must match {GAME.title} {GAME.game_version}")
 
     image = bytearray(0x10008)
     for segment in nso_info(raw)["segments"]:
@@ -48,7 +51,7 @@ def main():
             source.write(f"    {row},\n")
 
     relr = Image.from_nso(raw, BASES[0], "rtld").relr_offsets()
-    if len(relr) != 39 or any(offset + 8 > len(image) for offset in relr):
+    if not relr or any(offset + 8 > len(image) for offset in relr):
         parser.error("unexpected RTLD relative relocation table")
     with (output / "rtld_relr.inc").open("w", encoding="ascii") as source:
         source.write("/* Generated from the local ExeFS. */\n")
@@ -64,7 +67,7 @@ def main():
             # -c with an explicit path rather than -m: an embedded Python (-I, ._pth) has no cwd on sys.path.
             [sys.executable, "-c", "import runpy, sys; sys.path.insert(0, '.'); sys.argv[0] = 'nxrecomp'; "
              "runpy.run_module('nxrecomp', run_name='__main__')", "lift", str(rtld), str(folder),
-             "--name", "rtld", "--base", hex(base), "--index", "3", "--game", "pkp",
+             "--name", "rtld", "--base", hex(base), "--index", str(GAME.rtld_index), "--game", GAME.id,
              "--shards", "1", "--jobs", "1"],
             cwd=args.recompiler, env=env, check=True,
         )

@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define POKOPIA_GAME_API_VERSION 1u
+#define POKOPIA_GAME_API_VERSION 2u /* 2: Z-A (no subsdk0; SDK addresses by export name) */
 #define POKOPIA_GAME_EXPORTS_SYMBOL "pokopia_game_exports"
 
 /* What the game module imports from the runtime (name, then nothing else: the
@@ -70,7 +70,8 @@ typedef struct {
     uint32_t size; /* sizeof(PokopiaGameExports) the module was built with */
     const char *game_version; /* e.g. "2.0.1 (655360)" */
 
-    /* Recompiled guest modules (nxrecomp descriptors and their ABI tags). */
+    /* Recompiled guest modules (nxrecomp descriptors and their ABI tags). module_subsdk0 is NULL for a game
+     * without one (Z-A). */
     const NxModule *module_main, *module_sdk, *module_subsdk0;
     const uint32_t *abi_main, *abi_sdk, *abi_subsdk0;
 
@@ -86,7 +87,13 @@ typedef struct {
     /* SDK addresses (sdk_start.inc, gfx-bridge/sdk-graphics.inc). */
     uint64_t sdk_start;
     uint64_t nv_initialize, nv_initialize_default, nv_initialize_devtools;
-    uint64_t thread_create, thread_destroy, gs_flag, nv_driver_slot;
+    uint64_t thread_create, thread_destroy, gs_flag, nv_driver_slot;   /* gs_flag 0: the SDK has none */
+    uint64_t nvn_bootstrap, nvn_bootstrap_internal;
+    /* The display calls the runtime handles (ViAdapterCall order in gfx-bridge/vi_adapter.h); 0 when absent. */
+    uint64_t vi_calls[12];
+    /* The SDK system worker's stack call (sdk-bringup/worker-site.py): the inline site, the worker's ThreadType
+     * (its 4 KiB stack follows it) and the worker's entry function. */
+    uint64_t worker_site, worker_thread, worker_entry;
 
     /* Process metadata from the NPDM (loader-probe/generated/process.inc). */
     uint32_t main_priority, main_core;

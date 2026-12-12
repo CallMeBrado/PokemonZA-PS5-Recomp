@@ -483,17 +483,19 @@ static HznAppletReply read_launch_storage(HznApplet *applet, uint8_t *tls, size_
 }
 
 static HznAppletReply open_proxy(HznApplet *applet, uint8_t *tls, size_t size,
-                                  const HznCmifRequest *request, size_t in_size)
+                                  const HznCmifRequest *request, size_t in_size, uint32_t command)
 {
     /* SDK cmd 10 sends the calling PID, one copy of its process handle,
-     * an applet attribute word and an explicit PID (zero for this caller). */
-    if (in_size != 32 || !request->has_pid || request->has_buffer_descriptors)
+     * an applet attribute word and an explicit PID (zero for this caller).
+     * Z-A's SDK 19 sends cmd 0 (OpenApplicationProxy): the same without the attribute word. */
+    const bool v1 = command == 0;
+    if (in_size != (v1 ? 24u : 32u) || !request->has_pid || request->has_buffer_descriptors)
         return svc_result(INVALID_COMBINATION);
     if (!request->has_copy_handle || request->copy_handle != current_process)
         return svc_result(INVALID_HANDLE);
 
-    uint32_t attributes = hzn_cmif_read32(request->raw + 32);
-    uint64_t pid = hzn_cmif_read64(request->raw + 40);
+    uint32_t attributes = v1 ? 0 : hzn_cmif_read32(request->raw + 32);
+    uint64_t pid = hzn_cmif_read64(request->raw + (v1 ? 32 : 40));
     if (attributes || (pid && pid != applet->process_id))
         return boundary(OPEN_APPLICATION_PROXY2, DOMAIN_ROOT, applet_service);
 
@@ -644,8 +646,8 @@ HznAppletReply hzn_applet_send_sync(HznApplet *applet, void *buffer, size_t size
     if (object && object->storage && (object->type == launch_storage || object->type == launch_accessor))
         return storage_command(applet, tls, size, &request, in_size, command, object);
     if (id == DOMAIN_ROOT && applet->root_open) {
-        if (command == OPEN_APPLICATION_PROXY2)
-            return open_proxy(applet, tls, size, &request, in_size);
+        if (command == OPEN_APPLICATION_PROXY2 || command == 0)
+            return open_proxy(applet, tls, size, &request, in_size, command);
         return boundary(command, id, applet_service);
     }
     if (!object)

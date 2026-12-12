@@ -7,9 +7,9 @@
   "attribute": 0,
   "attribute2": 0,
   "attribute3": 524352,
-  "conceptId": "94010",
+  "conceptId": "94013",
   "contentBadgeType": 1,
-  "contentId": "UP9000-PPSA94010_00-POKOPIAPS5GAME001",
+  "contentId": "UP9000-PPSA94013_00-POKEMONZAPS5GAME",
   "contentVersion": "01.000.000",
   "downloadDataSize": 256,
   "gameIntent": {
@@ -33,6 +33,6 @@
   },
   "requiredSystemSoftwareVersion": "0x0000000000000000",
   "sdkVersion": "0x0000000000000000",
-  "titleId": "PPSA94010",
+  "titleId": "PPSA94013",
   "versionFileUri": ""
 }

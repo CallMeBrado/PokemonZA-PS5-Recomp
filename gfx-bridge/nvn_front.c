@@ -292,6 +292,13 @@ static const Proc *proc_at(const NvnFront *front, uint64_t pc)
     uint64_t delta = pc - front->config.thunk_base;
     if (delta < PROC_COUNT * 4u && !(delta & 3))
         return &procs[delta / 4];
+    if (front->config.bootstrap) {   /* a game whose SDK addresses came by name: procs[0] and [1] are the loaders */
+        if (pc == front->config.bootstrap)
+            return &procs[0];
+        if (pc == front->config.bootstrap_internal)
+            return &procs[1];
+        return NULL;
+    }
     if (pc == sdk_base + DEVICE_GET_PROC_INTERNAL) {
         static const Proc internal = { "nvnDeviceGetProcAddress", DEVICE_GET_PROC };
         return &internal;
@@ -568,8 +575,17 @@ static NvnFrontReplyKind device_integer(NvnFront *front, uint64_t x[32])
     case 0x5a: value = 0; break; /* Release frontend has no NVN debug layer. */
     default:
         if (!front->config.get_integer || !front->config.get_integer(front->config.backend_opaque,
-                device ? device->native : NULL, (uint32_t)x[1], &value))
-            return NVN_FRONT_BOUNDARY;
+                device ? device->native : NULL, (uint32_t)x[1], &value)) {
+            /* Z-A: the rest from the NVN device info table (real Switch values). */
+            static const int32_t fallback[] = {
+#include "nvn_device_info_fallback.inc"
+            };
+            if ((uint32_t)x[1] >= sizeof fallback / sizeof fallback[0])
+                return NVN_FRONT_BOUNDARY;
+            value = fallback[(uint32_t)x[1]];
+            if (front->config.note)
+                front->config.note(front->config.backend_opaque, "nvnDeviceGetInteger fallback", (uint32_t)x[1], value);
+        }
         break;
     }
     write32(output, (uint32_t)value);
@@ -1064,6 +1080,32 @@ static NvnFrontReplyKind texture_query(NvnFront *front, uint32_t offset, uint64_
     if (offset == TEXTURE_BUILDER_GET_WIDTH || offset == TEXTURE_BUILDER_GET_HEIGHT) {
         x[0] = offset == TEXTURE_BUILDER_GET_WIDTH ? config.width : config.height;
         return NVN_FRONT_HANDLED;
+    }
+    /* Z-A: the other plain fields of the builder. */
+    switch (offset) {
+    case 0x5EE2F0: x[0] = config.depth; return NVN_FRONT_HANDLED;
+    case 0x5EE300: x[0] = config.levels; return NVN_FRONT_HANDLED;
+    case 0x5EE310: x[0] = config.format; return NVN_FRONT_HANDLED;
+    case 0x5EE320: x[0] = config.samples; return NVN_FRONT_HANDLED;
+    case 0x5EE2C0: x[0] = config.target; return NVN_FRONT_HANDLED;
+    case 0x5EE2B0: x[0] = config.flags; return NVN_FRONT_HANDLED;
+    case 0x5EE3E0: x[0] = config.stride; return NVN_FRONT_HANDLED;
+    case 0x5EE3F0: x[0] = config.pool; return NVN_FRONT_HANDLED;
+    case 0x5EE400: x[0] = config.offset; return NVN_FRONT_HANDLED;
+    case 0x5EE2A0: x[0] = config.device; return NVN_FRONT_HANDLED;
+    case 0x5EE360: x[0] = config.depth_stencil_mode; return NVN_FRONT_HANDLED;
+    case 0x5EE980: x[0] = config.gl_texture_name; return NVN_FRONT_HANDLED;
+    case 0x5EE370: x[0] = config.packaged_data; return NVN_FRONT_HANDLED;
+    case 0x5EE330:   /* GetSwizzle(builder, r, g, b, a) */
+        for (int i = 0; i < 4; ++i) {
+            uint8_t *out = write_guest(front, x[1 + i], 4);
+            if (!out)
+                return NVN_FRONT_INVALID_GUEST;
+            write32(out, config.swizzle[i]);
+        }
+        return NVN_FRONT_HANDLED;
+    default:
+        break;
     }
     if (!*find_object(&front->devices, config.device))
         return NVN_FRONT_INVALID_GUEST;
@@ -2239,6 +2281,19 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
     case INSTALL_GLOBAL_DEBUG_CALLBACK:
         /* The pinned release SDK's exported function returns immediately. */
         return NVN_FRONT_HANDLED;
+    /* Z-A: multisample settings the port does not render with (coverage modulation, coverage to colour,
+     * truncation, sample locations): setters accepted, getters report the defaults (0). */
+    case 0x5EC990: case 0x5EC9F0: case 0x5ECA20: case 0x5EC9C0: case 0x5ECB20: case 0x5ECA50: case 0x5ECAF0:
+        return NVN_FRONT_HANDLED;
+    case 0x5EC9B0: case 0x5ECA10: case 0x5ECA40: case 0x5EC9E0: case 0x5ECA70: case 0x5ECB10:
+        x[0] = 0;
+        return NVN_FRONT_HANDLED;
+    /* Z-A: fast-clear colour/depth registration is a compression hint; report it registered (NVN_TRUE). */
+    case 0x5D6920: case 0x5D6940: case 0x5D6960: case 0x5D6980:
+        x[0] = 1;
+        return NVN_FRONT_HANDLED;
+    case 0x5D6930: case 0x5D6950: case 0x5D6970: case 0x5D69A0: case 0x5D69B0: case 0x5D69E0:
+        return NVN_FRONT_HANDLED;
     case DEVICE_GET_INTEGER: return device_integer(front, x);
     case DEVICE_GET_IMAGE_HANDLE:
     case DEVICE_GET_SEPARATE_SAMPLER_HANDLE:
@@ -2321,6 +2376,8 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
     case TEXTURE_BUILDER_GET_HEIGHT:
     case TEXTURE_BUILDER_GET_ALIGNMENT:
     case TEXTURE_BUILDER_GET_SIZE:
+    case 0x5EE2F0: case 0x5EE300: case 0x5EE310: case 0x5EE320: case 0x5EE2C0: case 0x5EE2B0: case 0x5EE3E0:
+    case 0x5EE3F0: case 0x5EE400: case 0x5EE2A0: case 0x5EE360: case 0x5EE980: case 0x5EE370: case 0x5EE330:
         return texture_query(front, offset, x);
     case TEXTURE_INITIALIZE: return initialize_texture(front, x);
     case TEXTURE_FINALIZE: return finalize_texture(front, x[0]);
@@ -2575,6 +2632,8 @@ bool nvn_front_may_own(const NvnFront *front, uint64_t pc)
      * (which contains DEVICE_GET_PROC_INTERNAL). */
     if (pc - front->config.thunk_base < PROC_COUNT * 4u)
         return true;
+    if (front->config.bootstrap)
+        return pc == front->config.bootstrap || pc == front->config.bootstrap_internal;
     return pc >= sdk_base + 0x5c0000 && pc < sdk_base + 0x640000;
 }
 

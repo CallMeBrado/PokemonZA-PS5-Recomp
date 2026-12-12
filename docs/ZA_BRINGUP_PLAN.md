@@ -50,7 +50,7 @@ main, sdk, rtld and no subsdk; Nintendo SDK 19.3.11, Pokopia's is 20.5.25):
 - Telemetry project `pokemon-za-ps5` must be added to the log server's `PROJECTS` allowlist
   before reports are accepted.
 - Bring back the workflows from `ps5/ci-disabled/` with Z-A names.
-- RecompStore listing for `PPSA94012`.
+- RecompStore listing for `PPSA94013`.
 
 ## Later: Switch 1 version
 
