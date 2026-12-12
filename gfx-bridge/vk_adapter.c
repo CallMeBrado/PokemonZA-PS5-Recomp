@@ -484,6 +484,36 @@ static bool bc_format(VkFormat format)
     return format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC7_SRGB_BLOCK;
 }
 
+/* Uncompressed colour formats the backing supports, and their texel size (0: not supported). Pokopia's list plus
+ * the integer, normalized and packed formats Z-A uses. */
+static unsigned color_texel_bytes(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+        return 1;
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R16_SINT: case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT:
+    case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_B5G6R5_UNORM_PACK16:
+    case VK_FORMAT_R4G4B4A4_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+        return 2;
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        return 4;
+    case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32G32_SFLOAT:
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+        return 8;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+        return 16;
+    default:
+        return 0;
+    }
+}
+
 static VkFormat bc_sample_alias(VkFormat format)
 {
     switch (format) {
@@ -531,11 +561,7 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
     const bool layered = array || cube_compatible;
     const bool pitch_linear = (config->flags & TEXTURE_LINEAR) != 0;
     const VkImageViewType view_type = volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
-    const unsigned texel_bytes = linear_format == VK_FORMAT_R8_UNORM ? 1 :
-        linear_format == VK_FORMAT_R16_SFLOAT ? 2 :
-        linear_format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 :
-        (linear_format == VK_FORMAT_R16G16B16A16_UNORM || linear_format == VK_FORMAT_R16G16B16A16_SFLOAT ||
-         linear_format == VK_FORMAT_R32G32_SFLOAT) ? 8 : 4;
+    const unsigned texel_bytes = color_texel_bytes(linear_format) ? color_texel_bytes(linear_format) : 4;
     uint32_t max_levels = 0;
     uint32_t edge = config->width > config->height ? config->width : config->height;
     for (; edge; edge >>= 1)
@@ -549,13 +575,7 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         (config->target == TEXTURE_2D && config->depth == 1);
     /* Guest uploads and alternate subresource views have separate lifetimes.
      * Here we support attachment shapes with no packaged initial contents. */
-    if ((!depth && !block_compressed && linear_format != VK_FORMAT_R8_UNORM && linear_format != VK_FORMAT_R16_SFLOAT &&
-         linear_format != VK_FORMAT_R8G8B8A8_UNORM && linear_format != VK_FORMAT_B8G8R8A8_UNORM &&
-         linear_format != VK_FORMAT_R16G16_SFLOAT && linear_format != VK_FORMAT_R16G16B16A16_SFLOAT &&
-         linear_format != VK_FORMAT_R16G16B16A16_UNORM &&
-         linear_format != VK_FORMAT_R32_SFLOAT && linear_format != VK_FORMAT_R32G32_SFLOAT &&
-         linear_format != VK_FORMAT_R32G32B32A32_SFLOAT &&
-         linear_format != VK_FORMAT_B10G11R11_UFLOAT_PACK32) ||
+    if ((!depth && !block_compressed && !color_texel_bytes(linear_format)) ||
         (block_compressed && (volume || (config->flags & (TEXTURE_DISPLAY | TEXTURE_LINEAR)))) ||
         !valid_shape || !config->width || !config->height ||
         !config->levels || config->levels > max_levels ||
@@ -1648,7 +1668,7 @@ static uint32_t dump_texel_bytes(VkFormat format, VkImageAspectFlags *aspect)
     /* R82: block-compressed formats dump raw 4x4 blocks (bytes per block). */
     case 131: case 132: case 133: case 134: case 139: case 140: return 8;
     case 135: case 136: case 137: case 138: case 141: case 142: case 143: case 144: case 145: case 146: return 16;
-    default: return 0;
+    default: return color_texel_bytes(format);   /* Z-A's added colour formats */
     }
 }
 

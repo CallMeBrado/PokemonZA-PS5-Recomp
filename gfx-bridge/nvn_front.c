@@ -2502,7 +2502,9 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
     case TEXTURE_GET_LEVELS:
     case TEXTURE_GET_FORMAT:
     case TEXTURE_GET_SAMPLES:
-    case TEXTURE_GET_STORAGE_SIZE: {
+    case TEXTURE_GET_STORAGE_SIZE:
+    /* Z-A: the other texture getters */
+    case 0x5F01C0: case 0x5F0E50: case 0x5F0E60: case 0x5F0190: case 0x5F0150: case 0x5F1040: case 0x5F01D0: case 0x5EFFB0: case 0x5F0020: case 0x5EFF30: {
         const Texture *texture = lookup_texture(front, x[0]);
         if (!texture)
             return NVN_FRONT_INVALID_GUEST;
@@ -2516,6 +2518,20 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
         case TEXTURE_GET_LEVELS: x[0] = config->levels; break;
         case TEXTURE_GET_FORMAT: x[0] = config->format; break;
         case TEXTURE_GET_SAMPLES: x[0] = config->samples; break;
+        case 0x5F01C0: x[0] = config->stride; break;
+        case 0x5F0E50: x[0] = config->pool; break;
+        case 0x5F0E60: x[0] = config->offset; break;
+        case 0x5F0190: x[0] = config->depth_stencil_mode; break;
+        case 0x5F01D0: x[0] = texture->info.create_info.storage_address; break;
+        case 0x5F1040: case 0x5EFFB0: case 0x5F0020: case 0x5EFF30: x[0] = 0; break;
+        case 0x5F0150:   /* GetSwizzle(texture, r, g, b, a) */
+            for (int i = 0; i < 4; ++i) {
+                uint8_t *out = write_guest(front, x[1 + i], 4);
+                if (!out)
+                    return NVN_FRONT_INVALID_GUEST;
+                write32(out, config->swizzle[i]);
+            }
+            break;
         default: x[0] = (uint32_t)texture->info.create_info.storage_size; break;
         }
         return NVN_FRONT_HANDLED;
@@ -2726,6 +2742,7 @@ bool nvn_front_is_shared_call(const NvnFront *front, uint64_t pc)
     case TEXTURE_GET_FLAGS: case TEXTURE_GET_TARGET: case TEXTURE_GET_WIDTH: case TEXTURE_GET_HEIGHT:
     case TEXTURE_GET_DEPTH: case TEXTURE_GET_LEVELS: case TEXTURE_GET_FORMAT: case TEXTURE_GET_SAMPLES:
     case TEXTURE_GET_STORAGE_SIZE:
+    case 0x5F01C0: case 0x5F0E50: case 0x5F0E60: case 0x5F0190: case 0x5F0150: case 0x5F1040: case 0x5F01D0: case 0x5EFFB0: case 0x5F0020: case 0x5EFF30:
     /* Descriptor slots: NVN forbids rewriting one that queued work still uses,
      * and queued work is what the replay worker runs. */
     case TEXTURE_POOL_REGISTER_TEXTURE: case TEXTURE_POOL_REGISTER_IMAGE:
