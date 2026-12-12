@@ -4135,6 +4135,7 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         NAME_IS("nvnCommandBufferPopDebugGroupGraphics") || NAME_IS("nvnCommandBufferPopDebugGroupCompute") ||
         NAME_IS("nvnCommandBufferSetTiledCacheTileSize") ||
         NAME_IS("nvnCommandBufferSetDepthClamp") ||   /* Z-A: depth clamp is not replayed */
+        NAME_IS("nvnCommandBufferResetCounter") ||    /* Z-A: counters are not measured */
         /* Z-A: conditional rendering; everything renders (no occlusion-query predication yet) */
         NAME_IS("nvnCommandBufferSetRenderEnable") || NAME_IS("nvnCommandBufferSetRenderEnableConditional") ||
         NAME_IS("nvnCommandBufferSetComputeEnable") || NAME_IS("nvnCommandBufferSetComputeEnableConditional") ||
