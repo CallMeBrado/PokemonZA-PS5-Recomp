@@ -17,9 +17,18 @@ enum {
     GUEST_PAGE_SIZE = 0x1000,
 };
 
+enum { MAX_DECODERS = 32, FIRST_DECODER_ID = 2 };
+
+/* Z-A: single-stream decoder objects opened in the domain (OpenHardwareOpusDecoder / Ex). */
+typedef struct {
+    OpusDecoder *decoder;
+    uint32_t channels, rate;
+} Decoder;
+
 struct HznHwopusDomain {
     size_t refs;
     bool root_open;
+    Decoder decoders[MAX_DECODERS];
 };
 
 void hzn_hwopus_init(HznHwopus *manager, const HznHwopusConfig *config)
@@ -36,8 +45,11 @@ void hzn_hwopus_clone(HznHwopus *manager, const HznHwopus *source)
 
 void hzn_hwopus_close(HznHwopus *manager)
 {
-    if (manager->domain && --manager->domain->refs == 0)
+    if (manager->domain && --manager->domain->refs == 0) {
+        for (unsigned i = 0; i < MAX_DECODERS; ++i)
+            free(manager->domain->decoders[i].decoder);
         free(manager->domain);
+    }
     *manager = (HznHwopus){0};
 }
 
@@ -91,6 +103,71 @@ static HznHwopusReply control(HznHwopus *manager, uint8_t *tls, size_t size,
     return boundary(command);
 }
 
+static bool valid_rate(uint32_t rate)
+{
+    return rate == 8000 || rate == 12000 || rate == 16000 || rate == 24000 || rate == 48000;
+}
+
+/* OpenHardwareOpusDecoder (0: rate, channels, work size) and OpenHardwareOpusDecoderEx (4: rate, channels,
+ * large-frame flag padded to 16 bytes, work size). The guest's transfer memory is not used: the state lives here. */
+static HznHwopusReply open_decoder(HznHwopus *manager, uint8_t *tls, size_t size, const uint8_t *cmif)
+{
+    const uint32_t rate = hzn_cmif_read32(cmif + 16), channels = hzn_cmif_read32(cmif + 20);
+    if (!valid_rate(rate) || !channels || channels > 2)
+        return wrote(hzn_cmif_reply(tls, size, true, INVALID_COMBINATION, NULL));
+    HznHwopusDomain *domain = manager->domain;
+    unsigned slot = 0;
+    while (slot < MAX_DECODERS && domain->decoders[slot].decoder)
+        ++slot;
+    if (slot == MAX_DECODERS)
+        return wrote(hzn_cmif_reply(tls, size, true, OUT_OF_RESOURCE, NULL));
+    int error = 0;
+    OpusDecoder *decoder = opus_decoder_create((opus_int32)rate, (int)channels, &error);
+    if (!decoder || error != OPUS_OK) {
+        free(decoder);
+        return wrote(hzn_cmif_reply(tls, size, true, OUT_OF_RESOURCE, NULL));
+    }
+    domain->decoders[slot] = (Decoder){ .decoder = decoder, .channels = channels, .rate = rate };
+    const uint32_t id = FIRST_DECODER_ID + slot;
+    return wrote(hzn_cmif_reply(tls, size, true, 0, &id));
+}
+
+static uint32_t read_be32(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* IHardwareOpusDecoder decode calls on a domain object: 0 DecodeInterleavedOld, 4 ...WithPerfOld,
+ * 6 ...WithPerfAndResetOld, 8 DecodeInterleaved (reset flag). One packet (8-byte big-endian size/final-range
+ * header, then the Opus data) is decoded into interleaved 16-bit samples. */
+static HznHwopusReply decode(HznHwopus *manager, uint8_t *tls, size_t size, Decoder *object,
+                             const HznHipcRequest *request, const uint8_t *cmif, uint32_t command)
+{
+    if (command != 0 && command != 4 && command != 6 && command != 8)
+        return boundary(0x100 | command);
+    const HznGuestBuffer in = hzn_hipc_in(request, 0), out = hzn_hipc_out(request, 0);
+    if ((command == 6 || command == 8) && (cmif[16] & 1))
+        opus_decoder_ctl(object->decoder, OPUS_RESET_STATE);
+    struct { uint32_t consumed, samples; uint64_t perf; } result = {0};
+    const uint8_t *packet = in.size >= 8 && manager->config.read_guest
+        ? manager->config.read_guest(manager->config.opaque, in.address, in.size) : NULL;
+    int16_t *pcm = out.size && manager->config.write_guest
+        ? manager->config.write_guest(manager->config.opaque, out.address, out.size) : NULL;
+    if (!packet || !pcm)
+        return wrote(hzn_cmif_reply(tls, size, true, INVALID_ADDRESS, NULL));
+    const uint32_t bytes = read_be32(packet);
+    if (bytes > in.size - 8)
+        return wrote(hzn_cmif_reply(tls, size, true, INVALID_COMBINATION, NULL));
+    const int frames = opus_decode(object->decoder, packet + 8, (opus_int32)bytes, pcm,
+                                   (int)(out.size / (2u * object->channels)), 0);
+    if (frames < 0)
+        return wrote(hzn_cmif_reply(tls, size, true, INVALID_COMBINATION, NULL));
+    result.consumed = 8 + bytes;
+    result.samples = (uint32_t)frames;
+    result.perf = (uint64_t)frames * 1000000u / object->rate / 4u; /* microseconds, hardware-like */
+    return wrote(hzn_cmif_reply_data(tls, size, true, 0, &result, command == 0 ? 8u : 16u));
+}
+
 static HznHwopusReply work_size(HznHwopus *manager, uint8_t *tls, size_t size,
                                const HznCmifRequest *request, bool domain)
 {
@@ -126,6 +203,26 @@ HznHwopusReply hzn_hwopus_send_sync(HznHwopus *manager, uint8_t *tls, size_t siz
         memset(tls, 0, 8);
         return handled(0);
     }
+    if (manager->domain) {
+        HznHipcRequest hipc;
+        if (hzn_hipc_parse(tls, size, &hipc) && (hipc.type == 4 || hipc.type == 6) && hipc.raw_size >= 32) {
+            const uint32_t header = hzn_cmif_read32(hipc.raw), id = hzn_cmif_read32(hipc.raw + 4);
+            if (id >= FIRST_DECODER_ID && id < FIRST_DECODER_ID + MAX_DECODERS) {
+                Decoder *object = &manager->domain->decoders[id - FIRST_DECODER_ID];
+                if (!object->decoder)
+                    return wrote(hzn_cmif_reply(tls, size, true, INVALID_OBJECT, NULL));
+                if ((header & 0xff) == 2) {   /* close */
+                    opus_decoder_destroy(object->decoder);
+                    *object = (Decoder){0};
+                    return wrote(hzn_cmif_reply(tls, size, true, 0, NULL));
+                }
+                const uint8_t *cmif = hipc.raw + 16;
+                if ((header & 0xff) != 1 || hzn_cmif_read32(cmif) != HZN_SFCI)
+                    return handled(INVALID_COMBINATION);
+                return decode(manager, tls, size, object, &hipc, cmif, hzn_cmif_read32(cmif + 8));
+            }
+        }
+    }
     HznCmifRequest request;
     if (!hzn_cmif_parse(tls, size, &request))
         return handled(INVALID_COMBINATION);
@@ -160,6 +257,8 @@ HznHwopusReply hzn_hwopus_send_sync(HznHwopus *manager, uint8_t *tls, size_t siz
     if (hzn_cmif_read32(cmif) != HZN_SFCI)
         return handled(INVALID_COMBINATION);
     const uint32_t command = hzn_cmif_read32(cmif + 8);
+    if ((command == 0 || command == 4) && domain)
+        return open_decoder(manager, tls, size, cmif);
     if (command == 1 || command == 5 || command == 8) {
         /* Z-A: GetWorkBufferSize / Ex / ExEx for a single-stream decoder: sample rate and channel count in the raw
          * data (the Ex forms add flags the decoder size does not depend on). */

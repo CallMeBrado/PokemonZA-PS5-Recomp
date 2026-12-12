@@ -913,7 +913,7 @@ HznAppletReply hzn_applet_send_sync(HznApplet *applet, void *buffer, size_t size
             return svc_result(INVALID_COMBINATION);
         /* The Switch 2 SDK maps the public enabled value to wire mode 2. */
         const uint32_t mode = set ? hzn_cmif_read32(raw + 32) : 0;
-        if (mode != 0 && mode != 2)
+        if (mode > 2)   /* Z-A's Switch 1 SDK sends 1 (FastLoad) */
             return svc_result(INVALID_COMBINATION);
         HznAppletReply reply = reply_cmif(tls, size, true, 0, NULL);
         if (!reply.result)

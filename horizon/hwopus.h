@@ -12,6 +12,7 @@ typedef struct HznHwopusDomain HznHwopusDomain;
 typedef struct {
     void *opaque;
     const void *(*read_guest)(void *, uint64_t, size_t);
+    void *(*write_guest)(void *, uint64_t, size_t);
     uint32_t (*clone_session)(void *, const HznHwopus *);
 } HznHwopusConfig;
 

@@ -7818,7 +7818,8 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
             }
 #ifdef POKOPIA_HWOPUS
             if (type == SERVICE_HWOPUS) {
-                const HznHwopusConfig config = { .read_guest = read_guest, .clone_session = clone_hwopus_session };
+                const HznHwopusConfig config = { .read_guest = read_guest, .write_guest = write_guest,
+                                                 .clone_session = clone_hwopus_session };
                 hzn_hwopus_init(&slot->state.hwopus, &config);
             }
 #endif
