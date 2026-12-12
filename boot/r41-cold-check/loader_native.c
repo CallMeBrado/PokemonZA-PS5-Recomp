@@ -6843,13 +6843,10 @@ static void build_shared_fonts(void)
     if (!memory)
         return;
     shared_font.data = memory;
+    /* The SDK's font engine reads TrueType outlines only (the CFF .otf fonts left a null face), so every slot
+     * uses the PS5's TrueType CJK font, which also has Latin glyphs. */
     static const char *const files[6] = {
-        "SSTJpPro-Regular.otf",      /* 0 Standard (Latin + Japanese) */
-        "DFHEI5-SONY.ttf",           /* 1 Chinese Simplified */
-        "DFHEI5-SONY.ttf",           /* 2 Chinese Simplified extension */
-        "DFHEI5-SONY.ttf",           /* 3 Chinese Traditional */
-        "YoonGothicProSIE760.otf",   /* 4 Korean */
-        "SST-Roman.otf",             /* 5 Nintendo extended (no button icons) */
+        "DFHEI5-SONY.ttf", "DFHEI5-SONY.ttf", "DFHEI5-SONY.ttf", "DFHEI5-SONY.ttf", "DFHEI5-SONY.ttf", "DFHEI5-SONY.ttf",
     };
     uint32_t at = 0;
     for (unsigned i = 0; i < 6; ++i) {

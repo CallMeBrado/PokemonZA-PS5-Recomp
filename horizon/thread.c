@@ -940,6 +940,9 @@ bool hzn_thread_svc(HznThreads *threads, Ctx *ctx, uint32_t number)
             exit_worker(caller);
         }
         break;
+    case 0x10: /* GetCurrentProcessorNumber (Z-A): the calling thread's ideal core */
+        ctx->x[0] = caller && caller->affinity.ideal >= 0 ? (uint32_t)caller->affinity.ideal : 0;
+        break;
     case 0x0c: /* GetThreadPriority */
     case 0x25: /* GetThreadId */
         get_thread_info(threads, ctx, caller, number);
