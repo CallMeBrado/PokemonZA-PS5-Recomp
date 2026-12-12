@@ -2245,20 +2245,54 @@ static NvnFrontReplyKind program_operation(NvnFront *front, uint32_t offset, uin
         return NVN_FRONT_INVALID_GUEST;
     if (count > PROGRAM_MAX_STAGES)
         return NVN_FRONT_BOUNDARY;
-    const uint8_t *entries = read_guest(front, x[2], count * SHADER_ENTRY_BYTES);
+    /* Z-A: nvnProgramSetShadersExt (0x5E58A0) uses 0x18-byte entries starting with the same {data, control}. */
+    const size_t stride = offset == 0x5E58A0 ? 0x18 : SHADER_ENTRY_BYTES;
+    const uint8_t *entries = read_guest(front, x[2], count * stride);
     if (count && !entries)
         return NVN_FRONT_INVALID_GUEST;
+
+    /* Z-A: original-NVN programs (control version 1, Maxwell code after a 0x80-byte header) have no translated
+     * shaders yet: accept them as a cache miss, so their draws are skipped like any missing shader. */
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *control = read_guest(front, read64(entries + i * stride + 8), 8);
+        if (control && read32(control) == 0x98761234 && read32(control + 4) == 1) {
+            program->info.linked = false;
+            program->info.has_unavailable_shader = true;
+            static unsigned noted;
+            if (front->config.note && noted++ < 4)
+                front->config.note(front->config.backend_opaque, "Maxwell (NVN1) program, no translated shaders yet; stages",
+                                   count, (int32_t)read32(control + 0x14));
+            x[0] = 1;
+            return NVN_FRONT_HANDLED;
+        }
+    }
 
     NvnFrontShaderData shaders[PROGRAM_MAX_STAGES] = {0};
     for (uint32_t i = 0; i < count; ++i) {
         NvnFrontShaderData *shader = &shaders[i];
-        shader->code_address = read64(entries + i * SHADER_ENTRY_BYTES);
-        shader->control_address = read64(entries + i * SHADER_ENTRY_BYTES + 8);
+        shader->code_address = read64(entries + i * stride);
+        shader->control_address = read64(entries + i * stride + 8);
         shader->control = read_guest(front, shader->control_address, NVN_SHADER_CONTROL_PREFIX_BYTES);
         if (!shader->control || !shader->code_address)
             return NVN_FRONT_INVALID_GUEST;
-        if (!nvn_shader_control_info(shader->control, NVN_SHADER_CONTROL_PREFIX_BYTES, &shader->parsed))
+        if (!nvn_shader_control_info(shader->control, NVN_SHADER_CONTROL_PREFIX_BYTES, &shader->parsed)) {
+            if (front->config.note) {   /* Z-A bring-up: which control format the game's shaders use */
+                front->config.note(front->config.backend_opaque, "shader control magic", 0, (int32_t)read32(shader->control));
+                front->config.note(front->config.backend_opaque, "shader control version", 4, (int32_t)read32(shader->control + 4));
+                front->config.note(front->config.backend_opaque, "shader control length", 0x30, (int32_t)read32(shader->control + 0x30));
+                static int dumped;
+                if (dumped < 3) {
+                    const uint8_t *whole = read_guest(front, shader->control_address, 0x120);
+                    for (uint32_t w = 0; whole && w < 0x120; w += 4)
+                        front->config.note(front->config.backend_opaque, "shader control word", w, (int32_t)read32(whole + w));
+                    const uint8_t *code = read_guest(front, shader->code_address, 0x100);
+                    for (uint32_t w = 0; code && w < 0x100; w += 4)
+                        front->config.note(front->config.backend_opaque, "shader code word", w, (int32_t)read32(code + w));
+                    ++dumped;
+                }
+            }
             return NVN_FRONT_BOUNDARY;
+        }
 
         NvnFrontPoolHit hit;
         if (!nvn_front_resolve_pool(front, program->info.device, shader->code_address, shader->parsed.code_bytes, &hit))
@@ -2271,8 +2305,11 @@ static NvnFrontReplyKind program_operation(NvnFront *front, uint32_t offset, uin
     const NvnFrontProgramLinkResult result = front->config.program_link(front->config.backend_opaque,
         program->info.native, shaders, count);
     if (result != NVN_FRONT_PROGRAM_LINKED && result != NVN_FRONT_PROGRAM_FAILED &&
-        result != NVN_FRONT_PROGRAM_CACHE_MISS)
+        result != NVN_FRONT_PROGRAM_CACHE_MISS) {
+        if (front->config.note)
+            front->config.note(front->config.backend_opaque, "program link result", count, (int32_t)result);
         return NVN_FRONT_BOUNDARY;
+    }
     program->info.linked = result == NVN_FRONT_PROGRAM_LINKED && count;
     program->info.has_unavailable_shader = result == NVN_FRONT_PROGRAM_CACHE_MISS;
     /* A verified cache miss does not invalidate the guest's shader data. */
@@ -2355,6 +2392,7 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
     case PROGRAM_INITIALIZE: return initialize_program(front, x);
     case PROGRAM_FINALIZE:
     case PROGRAM_SET_SHADERS:
+    case 0x5E58A0:   /* nvnProgramSetShadersExt */
         return program_operation(front, offset, x);
     case TEXTURE_BUILDER_SET_DEVICE:
     case TEXTURE_BUILDER_DEFAULTS:
