@@ -12,6 +12,9 @@ extern "C" {
 
 #include "shader_cache.h"
 
+/* The port's device flag in a guest NVNcommandBuffer (0xa8 in NVN2's 0xc0-byte object; Z-A's object is 0xa0). */
+#define NVN_FRONT_CB_DEVICE_FLAG 0x98
+
 #define NVN_FRONT_DEFAULT_THUNK_BASE UINT64_C(0x7f00000000)
 #define NVN_FRONT_SDK_BOOTSTRAP UINT64_C(0x7500634240)
 #define NVN_FRONT_SDK_BOOTSTRAP_INTERNAL UINT64_C(0x75006342a0)

@@ -1047,12 +1047,12 @@ static NvnFrontReplyKind bind_compute_program(NvnReplay *replay, Recording *reco
     const bool control_mode = !command.recording_mode || command.recording_mode == 1 || command.recording_mode == 4;
     if (control_mode && command.recording_mode)
         note_skip("compute program bound in recording mode 1/4, charged 16 control bytes (inferred)");
-    if (encoder[0xa8] || !control_mode || !charge_recording(replay, recording, 0, 16)) {
+    if (encoder[NVN_FRONT_CB_DEVICE_FLAG] || !control_mode || !charge_recording(replay, recording, 0, 16)) {
         /* A pending memory request is the normal grow-and-retry path, not a decline. */
         if (nvn_replay_error_log && !replay->memory_request.function) {
             fprintf(nvn_replay_error_log, "bind compute program %#llx declined: inline=%u recording_mode=%u%s\n",
-                    (unsigned long long)address, encoder[0xa8], (unsigned)command.recording_mode,
-                    encoder[0xa8] || command.recording_mode ? "" : " (command memory charge failed)");
+                    (unsigned long long)address, encoder[NVN_FRONT_CB_DEVICE_FLAG], (unsigned)command.recording_mode,
+                    encoder[NVN_FRONT_CB_DEVICE_FLAG] || command.recording_mode ? "" : " (command memory charge failed)");
             fflush(nvn_replay_error_log);
         }
         return NVN_FRONT_BOUNDARY;
@@ -1133,7 +1133,7 @@ static NvnFrontReplyKind bind_texture(NvnReplay *replay, const uint64_t x[32])
        plus a command word when encoder flag 0x13 bit 3 is set.
        Compute uses an inline command or a control record. */
     const bool compute = stage == NVN_SHADER_COMPUTE;
-    const size_t command_bytes = compute ? (encoder[0xa8] ? 12 : 0) : (encoder[0x13] & 8 ? 20 : 16);
+    const size_t command_bytes = compute ? (encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 12 : 0) : (encoder[0x13] & 8 ? 20 : 16);
     if (!charge_recording(replay, r, command_bytes, compute && !command_bytes ? 16 : 0))
         return NVN_FRONT_BOUNDARY;
     r->textures[stage][slot] = x[3];
@@ -1155,7 +1155,7 @@ static NvnFrontReplyKind bind_image(NvnReplay *replay, const uint64_t x[32])
     if (!encoder)
         return NVN_FRONT_INVALID_GUEST;
     const bool compute = stage == NVN_SHADER_COMPUTE;
-    const size_t command_bytes = compute ? (encoder[0xa8] ? 12 : 0) : (encoder[0x13] & 8 ? 20 : 16);
+    const size_t command_bytes = compute ? (encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 12 : 0) : (encoder[0x13] & 8 ? 20 : 16);
     if (!charge_recording(replay, r, command_bytes, compute && !command_bytes ? 16 : 0))
         return NVN_FRONT_BOUNDARY;
     /* R73: compute images are bound for the general compute path. */
@@ -1177,7 +1177,7 @@ static NvnFrontReplyKind bind_compute_buffer(NvnReplay *replay, Recording *recor
         return NVN_FRONT_INVALID_GUEST;
     /* Both SDK compute binds reserve 20 inline command bytes or a
        24-byte control record. The native packets carry a 32-bit size. */
-    if (!charge_recording(replay, recording, encoder[0xa8] ? 20 : 0, encoder[0xa8] ? 0 : 24))
+    if (!charge_recording(replay, recording, encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 20 : 0, encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 0 : 24))
         return NVN_FRONT_BOUNDARY;
     BufferRange *slots = uniform ? recording->uniform[NVN_SHADER_COMPUTE] : recording->compute_storage;
     slots[slot] = (BufferRange){x[3], (size_t)x[4]};

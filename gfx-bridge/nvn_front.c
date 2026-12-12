@@ -107,7 +107,7 @@ enum {
     DEVICE_BYTES = 0x3000, DEVICE_BUILDER_BYTES = 0x18,
     POOL_BYTES = 0x100, POOL_BUILDER_BYTES = 0x40,
     BUFFER_BYTES = 0x30, BUFFER_BUILDER_FIELDS_BYTES = 0x28,
-    PROGRAM_BYTES = 0xa0, PROGRAM_DEVICE = 0x08, SHADER_ENTRY_BYTES = 0x10, PROGRAM_MAX_STAGES = 6,
+    PROGRAM_BYTES = 0x80 /* Z-A: NVNprogram 0x80 (NVN2 0xa0) */, PROGRAM_DEVICE = 0x08, SHADER_ENTRY_BYTES = 0x10, PROGRAM_MAX_STAGES = 6,
     TEXTURE_BYTES = 0x80, TEXTURE_BUILDER_BYTES = 0x80, TEXTURE_VIEW_BYTES = 0x10,
     DESCRIPTOR_POOL_BYTES = 0x20, DESCRIPTOR_BYTES = 0x20,
     TEXTURE_POOL_MAX_ENTRIES = 0x100000, SAMPLER_POOL_MAX_ENTRIES = 0x1000,
@@ -115,8 +115,11 @@ enum {
     VERTEX_ATTRIB_BYTES = 4, VERTEX_STREAM_BYTES = 8,
     COLOR_ATTACHMENTS = 8, MULTISAMPLE_BYTES = 0x18,
     SYNC_BYTES = 0x40, SYNC_INITIALIZED_BYTES = 0x20,
-    COMMAND_BUFFER_BYTES = 0xc0, COMMAND_BUFFER_INITIALIZED_BYTES = 0xb0,
-    QUEUE_BYTES = 0x3000, QUEUE_BUILDER_BYTES = 0x48,
+    /* Z-A: NVNcommandBuffer is 0xa0 bytes (NVN2: 0xc0, 0xb0 initialized); the device flag moves from 0xa8 to 0x98. */
+    COMMAND_BUFFER_BYTES = 0xa0, COMMAND_BUFFER_INITIALIZED_BYTES = 0xa0,
+    /* Z-A (SDK 19, the original NVN layout): NVNqueue 0x2000, NVNqueueBuilder 0x40 (NVN2: 0x3000 / 0x48). The
+     * builder is the port's own: priority at +0, flush threshold at +4, the rest as before (ray size unused). */
+    QUEUE_BYTES = 0x2000, QUEUE_BUILDER_BYTES = 0x40, QUEUE_BUILDER_SET_PRIORITY = 0x5e86c0,
 };
 
 /* NVN2 texture builder fields, including the packed layout nibbles at +0x54. */
@@ -1898,9 +1901,11 @@ static NvnFrontReplyKind queue_builder(NvnFront *front, uint32_t offset, uint64_
     case QUEUE_BUILDER_DEFAULTS:
         /* Native defaults preserve the device pointer at +8. */
         memset(builder + 16, 0, 25);
-        memset(builder + 44, 0, 24);
-        write32(builder + 68, 100);
+        memset(builder + 44, 0, 20);
+        write32(builder + 0, 100);   /* priority */
+        write32(builder + 4, 0);     /* flush threshold */
         break;
+    case QUEUE_BUILDER_SET_PRIORITY: write32(builder + 0, (uint32_t)x[1]); break;
     case QUEUE_BUILDER_SET_DEVICE: write64(builder + 8, x[1]); break;
     case QUEUE_BUILDER_SET_PRIMARY: write64(builder + 24, x[1]); break;
     case QUEUE_BUILDER_SET_FLAGS: write32(builder + 32, (uint32_t)x[1]); break;
@@ -1910,7 +1915,7 @@ static NvnFrontReplyKind queue_builder(NvnFront *front, uint32_t offset, uint64_
         break;
     default: {
         size_t index = (offset - QUEUE_BUILDER_SET_COMMAND) / 16u;
-        size_t field = offset == QUEUE_BUILDER_SET_FLUSH ? 64 : 44 + 4 * index;
+        size_t field = offset == QUEUE_BUILDER_SET_FLUSH ? 4 : 44 + 4 * index;
         write32(builder + field, (uint32_t)x[1]);
         builder[36 + index] = 1;
         break;
@@ -1969,8 +1974,8 @@ static NvnFrontReplyKind initialize_queue(NvnFront *front, uint64_t x[32])
         .queue_memory = read64(builder + 16), .flags = read32(builder + 32),
         .command_bytes = read32(builder + 44), .compute_bytes = read32(builder + 48),
         .control_bytes = read32(builder + 52), .ray_bytes = read32(builder + 56),
-        .queue_memory_bytes = read32(builder + 60), .flush_threshold = read32(builder + 64),
-        .priority = read32(builder + 68),
+        .queue_memory_bytes = read32(builder + 60), .flush_threshold = read32(builder + 4),
+        .priority = read32(builder + 0),
     };
     for (size_t i = 0; i < 5; ++i)
         if (builder[36 + i])
@@ -2065,14 +2070,14 @@ static NvnFrontReplyKind initialize_command_buffer(NvnFront *front, uint64_t x[3
     };
     *link = command;
 
-    /* NVN2 initializes 0xb0 bytes of the 0xc0-byte object. */
+    /* NVN2 initializes 0xb0 bytes of the 0xc0-byte object; Z-A's object is 0xa0. */
     const uint8_t device_command_flag = (uint8_t)((guest_device[0x1c48] & 1u) << 3);
     const uint8_t device_flag = (uint8_t)((read32(guest_device + 8) >> 18) & 1u);
     memset(object, 0, COMMAND_BUFFER_INITIALIZED_BYTES);
     object[0x13] = device_command_flag;
     object[0x14] = 1;
     object[0x15] = 1;
-    object[0xa8] = device_flag;
+    object[NVN_FRONT_CB_DEVICE_FLAG] = device_flag;
     write64(object + 0x70, x[1]);
     x[0] = 1;
     return NVN_FRONT_HANDLED;
@@ -2553,6 +2558,7 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
     case COMMAND_BUFFER_GET_CONTROL_FREE:
         return get_command_memory(front, offset, x);
     case QUEUE_BUILDER_DEFAULTS:
+    case QUEUE_BUILDER_SET_PRIORITY:
     case QUEUE_BUILDER_SET_DEVICE:
     case QUEUE_BUILDER_SET_FLAGS:
     case QUEUE_BUILDER_SET_COMMAND:
