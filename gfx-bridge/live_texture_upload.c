@@ -1119,8 +1119,20 @@ NvnFrontReplyKind pokopia_live_texture_upload_dispatch(PokopiaLiveTextureUpload 
     Storage storage;
     if (!texture || (!texture->backing.image && !texture->deferred) ||
         texture->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
-        !texture_storage(&info.create_info, texture->format, &storage))
+        !texture_storage(&info.create_info, texture->format, &storage)) {
+        if (upload->log)   /* Z-A bring-up: why a CPU texel call is refused */
+            fprintf(upload->log, "%s refused: native=%d image=%d deferred=%d aspects=%#x vkformat=%d nvn format=%#x "
+                    "%ux%ux%u target=%#x levels=%u flags=%#x\n", name, texture != NULL,
+                    texture && texture->backing.image, texture && texture->deferred, texture ? texture->aspects : 0,
+                    texture ? (int)texture->format : 0, info.create_info.config.format, info.create_info.config.width,
+                    info.create_info.config.height, info.create_info.config.depth, info.create_info.config.target,
+                    info.create_info.config.levels, info.create_info.config.flags);
+        /* Z-A: volumes deeper than one 16-slice block are not supported yet; their CPU writes are dropped (the
+         * contents stay as they were) instead of stopping the game. */
+        if (texture && info.create_info.config.target == TEXTURE_3D && !read)
+            return NVN_FRONT_HANDLED;
         return NVN_FRONT_BOUNDARY;
+    }
 
     const Region full = {.width = info.create_info.config.width, .height = info.create_info.config.height};
     const uint64_t address = info.create_info.storage_address;
