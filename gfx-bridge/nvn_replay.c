@@ -1244,7 +1244,8 @@ static NvnFrontReplyKind set_rectangle(NvnReplay *replay, const uint64_t x[32], 
     Recording *recording = *find_recording(replay, x[0]);
     if (!recording)
         return NVN_FRONT_INVALID_GUEST;
-    if (array && ((uint32_t)x[1] != 0 || (uint32_t)x[2] != 1))
+    /* Z-A sets several viewports/scissors at once; the port renders with one, so the first is used. */
+    if (array && ((uint32_t)x[1] != 0 || (uint32_t)x[2] == 0))
         return NVN_FRONT_BOUNDARY;
     if (viewport) {
         float next[4];
@@ -4057,9 +4058,34 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         return dispatch_hot_command(replay, x, HOT_BIND_UNIFORM);
     if (NAME_IS("nvnCommandBufferBindUniformBuffers"))
         return bind_buffers(replay, x, true, true);
-    if (NAME_IS("nvnCommandBufferBindStorageBuffer"))
-        return (uint32_t)x[1] == NVN_SHADER_COMPUTE ?
-            bind_compute_buffer(replay, *find_recording(replay, x[0]), x, false) : NVN_FRONT_BOUNDARY;
+    if (NAME_IS("nvnCommandBufferUpdateUniformBuffer")) {
+        /* Z-A: (buffer, buffer size, offset, update size, data). Applied to guest memory at record time, not in
+         * command order (a draw recorded earlier in the same buffer would see the new data). */
+        Recording *recording = *find_recording(replay, x[0]);
+        if (!recording || x[3] > x[2] || x[4] > x[2] - x[3])
+            return NVN_FRONT_INVALID_GUEST;
+        const void *data = x[4] ? replay->config.read_guest(replay->config.opaque, x[5], (size_t)x[4]) : NULL;
+        void *target = x[4] ? replay->config.write_guest(replay->config.opaque, x[1] + x[3], (size_t)x[4]) : NULL;
+        if (x[4] && (!data || !target))
+            return NVN_FRONT_INVALID_GUEST;
+        if (x[4])
+            memmove(target, data, (size_t)x[4]);
+        if (!charge_recording(replay, recording, 16 + (size_t)x[4], 0))
+            return NVN_FRONT_BOUNDARY;
+        return NVN_FRONT_HANDLED;
+    }
+    if (NAME_IS("nvnCommandBufferBindStorageBuffer") && (uint32_t)x[1] == NVN_SHADER_COMPUTE)
+        return bind_compute_buffer(replay, *find_recording(replay, x[0]), x, false);
+    if (NAME_IS("nvnCommandBufferBindStorageBuffer") || NAME_IS("nvnCommandBufferBindStorageBuffers")) {
+        /* Z-A: graphics-stage storage buffers are not bound yet (needed once its shaders are translated). */
+        Recording *recording = *find_recording(replay, x[0]);
+        if (!recording)
+            return NVN_FRONT_INVALID_GUEST;
+        if (!charge_recording(replay, recording, 16, 0))
+            return NVN_FRONT_BOUNDARY;
+        note_skip("graphics storage buffer binding ignored (not modelled yet)");
+        return NVN_FRONT_HANDLED;
+    }
     if (NAME_IS("nvnCommandBufferSetViewport"))
         return set_rectangle(replay, x, true, false);
     if (NAME_IS("nvnCommandBufferSetViewports"))
