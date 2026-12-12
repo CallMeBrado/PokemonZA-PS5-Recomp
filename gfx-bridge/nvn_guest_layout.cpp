@@ -44,7 +44,8 @@ static bool texture_builder(const NvnFrontTextureConfig *config, nxrt::nvn::Text
         ((shape & 0xf00u) || (shape & 0x00fu) > 5 || (volume && (shape & 0x0f0u) > 0x50u)))
         return false;
 
-    static constexpr nxrt::game::Info platform{.platform = nxrt::game::Platform::Switch2};
+    /* Z-A: NVN1 data (Maxwell GOB order and original-NVN layout rules) */
+    static constexpr nxrt::game::Info platform{.platform = nxrt::game::Platform::Switch1};
     static const bool platform_registered = [] {
         nxrt::game::set_current(&platform);
         return true;
