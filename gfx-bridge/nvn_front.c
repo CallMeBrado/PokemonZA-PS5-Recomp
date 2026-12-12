@@ -2557,6 +2557,19 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
     case COMMAND_BUFFER_GET_CONTROL_USED:
     case COMMAND_BUFFER_GET_CONTROL_FREE:
         return get_command_memory(front, offset, x);
+    case 0x5E85A0: { /* nvnQueueBuilderGetQueueMemorySize: command + compute + control, each 4 KiB-rounded */
+        const uint8_t *builder = read_guest(front, x[0], QUEUE_BUILDER_BYTES);
+        if (!builder)
+            return NVN_FRONT_INVALID_GUEST;
+        static const uint32_t defaults[3] = { 65536, 262144, 16384 };   /* NVN's default sizes */
+        uint64_t total = 0;
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t set = read32(builder + 44 + 4 * i);
+            total += ((uint64_t)(set ? set : defaults[i]) + 0xfff) & ~(uint64_t)0xfff;
+        }
+        x[0] = total;
+        return NVN_FRONT_HANDLED;
+    }
     case QUEUE_BUILDER_DEFAULTS:
     case QUEUE_BUILDER_SET_PRIORITY:
     case QUEUE_BUILDER_SET_DEVICE:

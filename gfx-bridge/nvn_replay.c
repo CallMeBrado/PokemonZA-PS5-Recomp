@@ -4084,6 +4084,7 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         NAME_IS("nvnCommandBufferInsertDebugMarkerStatic") || NAME_IS("nvnCommandBufferInsertDebugMarkerDynamic") ||
         NAME_IS("nvnCommandBufferPopDebugGroupGraphics") || NAME_IS("nvnCommandBufferPopDebugGroupCompute") ||
         NAME_IS("nvnCommandBufferSetTiledCacheTileSize") ||
+        NAME_IS("nvnCommandBufferSetDepthClamp") ||   /* Z-A: depth clamp is not replayed */
         NAME_IS("nvnCommandBufferBeginTransformFeedback") || NAME_IS("nvnCommandBufferEndTransformFeedback") ||
         NAME_IS("nvnCommandBufferBindTransformFeedbackBuffer") ||
         NAME_IS("nvnCommandBufferDrawTransformFeedback")) {
