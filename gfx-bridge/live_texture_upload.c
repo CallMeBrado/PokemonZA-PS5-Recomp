@@ -49,7 +49,7 @@ static bool texture_storage(const NvnFrontTextureCreateInfo *info, VkFormat form
     if ((!volume && !cube && !array && config->target != TEXTURE_2D) || !config->width || config->width > max_edge ||
         !config->height || config->height > max_edge || config->levels != 1 || !layers || !valid_depth ||
         ((cube || cube_array) && config->width != config->height) || (cube_array && layers % CUBE_FACES) ||
-        config->samples > 1 || config->packaged_layout || config->packaged_data ||
+        config->samples > 1 || config->packaged_data ||   /* Z-A: a packaged layout alone is fine */
         config->gl_texture_name || (config->flags & TEXTURE_SPARSE) || !info->storage_address ||
         !info->storage_size || info->storage_size > SIZE_MAX)
         return false;

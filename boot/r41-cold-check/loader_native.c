@@ -3699,6 +3699,10 @@ static NvnFrontTextureCreateResult create_nvn_texture(void *opaque, void *device
                 result, info->config.format, info->config.flags, info->config.width,
                 info->config.height, info->config.depth, info->config.target, info->config.levels,
                 info->storage_address, info->storage_size);
+        fprintf(probe_log, "  samples=%u stride=%u swizzle=%u,%u,%u,%u depth-stencil=%u packaged=%#" PRIx64 " layout=%#x gl=%u\n",
+                info->config.samples, info->config.stride, info->config.swizzle[0], info->config.swizzle[1],
+                info->config.swizzle[2], info->config.swizzle[3], info->config.depth_stencil_mode,
+                info->config.packaged_data, info->config.packaged_layout, info->config.gl_texture_name);
 #if !defined(_WIN32)
         static bool reported_device_oom;
         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !reported_device_oom) {

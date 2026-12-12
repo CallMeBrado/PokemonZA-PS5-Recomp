@@ -579,8 +579,10 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         (block_compressed && (volume || (config->flags & (TEXTURE_DISPLAY | TEXTURE_LINEAR)))) ||
         !valid_shape || !config->width || !config->height ||
         !config->levels || config->levels > max_levels ||
-        (config->levels > 1 && (volume || pitch_linear || depth || (config->flags & TEXTURE_DISPLAY))) ||
-        config->samples > 1 || config->packaged_layout ||
+        /* Z-A: mipmapped depth (a depth pyramid) is allowed. */
+        (config->levels > 1 && (volume || pitch_linear || (config->flags & TEXTURE_DISPLAY))) ||
+        /* Z-A sets a packaged layout without packaged data; only packaged data needs it. */
+        config->samples > 1 || (config->packaged_layout && config->packaged_data) ||
         config->packaged_data || config->gl_texture_name ||
         (pitch_linear ? (volume || depth || (config->stride &&
             (config->stride % NVN_GUEST_LINEAR_STRIDE_ALIGNMENT ||
