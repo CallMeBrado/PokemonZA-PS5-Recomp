@@ -5812,19 +5812,25 @@ static uint64_t replay_enqueue_item(int kind, void *object, const uint64_t *args
  * debug/missing, once each. */
 static void save_missing_shader(const NvnFrontShaderData *shader, const char *hash)
 {
-    static char saved[256][17];
+    static char saved[4096][17];
     static unsigned saved_count;
     for (unsigned i = 0; i < saved_count; ++i)
         if (!strcmp(saved[i], hash))
             return;
-    if (saved_count == 256 || !shader->code || !shader->control || strlen(hash) != 16)
+    if (saved_count == 4096 || !shader->code || !shader->control || strlen(hash) != 16)
         return;
     snprintf(saved[saved_count++], sizeof saved[0], "%s", hash);
     const uint8_t *control = shader->control;
     uint32_t control_bytes, program_bytes;
     memcpy(&control_bytes, control + 0x30, 4);
     memcpy(&program_bytes, control + 0x38, 4);
-    if (control_bytes < NVN_SHADER_CONTROL_PREFIX_BYTES || control_bytes > 0x10000)
+    uint32_t version;
+    memcpy(&version, control + 4, 4);
+    if (version == 1) {   /* Z-A: NVN1 compact control: size at +0xc; the program is the whole code block */
+        memcpy(&control_bytes, control + 0xc, 4);
+        program_bytes = shader->parsed.code_bytes;
+    }
+    if (control_bytes < (version == 1 ? 0x20u : NVN_SHADER_CONTROL_PREFIX_BYTES) || control_bytes > 0x10000)
         return;
     static const char *const stages[] = {"vertex", "fragment", "geometry", "tess_control", "tess_evaluation",
                                          "compute"};

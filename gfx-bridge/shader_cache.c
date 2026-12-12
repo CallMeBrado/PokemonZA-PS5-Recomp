@@ -51,6 +51,15 @@ bool nvn_shader_control_info(const void *control, size_t control_bytes, NvnShade
     if (!control || !out || control_bytes < NVN_SHADER_CONTROL_PREFIX_BYTES)
         return false;
     const uint8_t *data = control;
+    /* Z-A: compact original-NVN (Maxwell) control, version 1: +0xc control size, +0x14 code size (from the
+     * 0x12345678/9 code header). No stage or constant data here: the caller takes the stage from the code. */
+    if (read_le32(data) == 0x98761234 && read_le32(data + 4) == 1) {
+        const uint32_t code_bytes = read_le32(data + 0x14);
+        if (read_le32(data + 0xc) < 0x20 || code_bytes < 0x80 || code_bytes > MAX_SHADER_BYTES)
+            return false;
+        *out = (NvnShaderControl){code_bytes, 0, 0, NVN_SHADER_VERTEX};
+        return true;
+    }
     if (read_le32(data) != 0x98761234 || read_le32(data + 4) != 201 ||
         read_le32(data + 0x30) < NVN_SHADER_CONTROL_PREFIX_BYTES)
         return false;

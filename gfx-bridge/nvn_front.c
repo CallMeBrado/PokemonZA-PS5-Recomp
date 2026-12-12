@@ -2277,22 +2277,6 @@ static NvnFrontReplyKind program_operation(NvnFront *front, uint32_t offset, uin
     if (count && !entries)
         return NVN_FRONT_INVALID_GUEST;
 
-    /* Z-A: original-NVN programs (control version 1, Maxwell code after a 0x80-byte header) have no translated
-     * shaders yet: accept them as a cache miss, so their draws are skipped like any missing shader. */
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint8_t *control = read_guest(front, read64(entries + i * stride + 8), 8);
-        if (control && read32(control) == 0x98761234 && read32(control + 4) == 1) {
-            program->info.linked = false;
-            program->info.has_unavailable_shader = true;
-            static unsigned noted;
-            if (front->config.note && noted++ < 4)
-                front->config.note(front->config.backend_opaque, "Maxwell (NVN1) program, no translated shaders yet; stages",
-                                   count, (int32_t)read32(control + 0x14));
-            x[0] = 1;
-            return NVN_FRONT_HANDLED;
-        }
-    }
-
     NvnFrontShaderData shaders[PROGRAM_MAX_STAGES] = {0};
     for (uint32_t i = 0; i < count; ++i) {
         NvnFrontShaderData *shader = &shaders[i];
@@ -2320,12 +2304,59 @@ static NvnFrontReplyKind program_operation(NvnFront *front, uint32_t offset, uin
             return NVN_FRONT_BOUNDARY;
         }
 
+        if (read32(shader->control + 4) == 1) {
+            /* Z-A: the NVN1 compact control's +0x14 is the same for every shader, not the code size. The program
+             * ends with the branch-to-self after its last EXIT: scan the guest code for it (instruction slots
+             * only; every fourth 64-bit word is scheduling), up to 1 MiB. */
+            const uint8_t *head = read_guest(front, shader->code_address, 4);
+            if (!head)
+                return NVN_FRONT_INVALID_GUEST;
+            const uint32_t start = read32(head) == 0x12345679 ? 0x100 : 0x80;
+            uint32_t end = 0, chunk = 0;
+            for (chunk = 0; !end && chunk < (1u << 20); chunk += 0x100) {
+                const uint8_t *words = read_guest(front, shader->code_address + chunk, 0x100);
+                if (!words)
+                    break;
+                for (uint32_t off = chunk < start ? start - chunk : 0; off < 0x100; off += 8) {
+                    if ((((chunk + off) - start) & 31) == 0)
+                        continue;
+                    const uint64_t word = read64(words + off);
+                    if (word == UINT64_C(0xe2400fffff87000f) || word == UINT64_C(0xe2400fffff07000f)) {
+                        end = chunk + off + 8;
+                        break;
+                    }
+                }
+            }
+            if (!end) {
+                if (front->config.note)
+                {
+                    front->config.note(front->config.backend_opaque, "NVN1 program end not found; bytes scanned", chunk,
+                                       (int32_t)read32(head));
+                    for (uint32_t back = chunk >= 0x400 ? chunk - 0x400 : 0; back < chunk; back += 8) {
+                        const uint8_t *w = read_guest(front, shader->code_address + back, 8);
+                        if (w)
+                            front->config.note(front->config.backend_opaque, "NVN1 tail word", back, (int32_t)read32(w + 4));
+                    }
+                }
+                return NVN_FRONT_INVALID_GUEST;
+            }
+            shader->parsed.code_bytes = (end + 31) & ~31u;
+        }
         NvnFrontPoolHit hit;
         if (!nvn_front_resolve_pool(front, program->info.device, shader->code_address, shader->parsed.code_bytes, &hit))
             return NVN_FRONT_INVALID_GUEST;
         shader->code = read_guest(front, shader->code_address, shader->parsed.code_bytes);
         if (!shader->code)
             return NVN_FRONT_INVALID_GUEST;
+        if (read32(shader->control + 4) == 1) {
+            /* Z-A: NVN1 Maxwell code. Header 0x12345679 = compute; otherwise the SPH at +0x30 names the stage
+             * (bits 10..13: 0/1 vertex, 2 tessellation control, 3 tessellation evaluation, 4 geometry, 5 pixel). */
+            static const NvnShaderStage sph_stages[16] = {
+                NVN_SHADER_VERTEX, NVN_SHADER_VERTEX, NVN_SHADER_TESS_CONTROL, NVN_SHADER_TESS_EVAL,
+                NVN_SHADER_GEOMETRY, NVN_SHADER_FRAGMENT };
+            shader->parsed.stage = read32(shader->code) == 0x12345679 ? NVN_SHADER_COMPUTE
+                                 : sph_stages[(read32(shader->code + 0x30) >> 10) & 0xf];
+        }
     }
 
     const NvnFrontProgramLinkResult result = front->config.program_link(front->config.backend_opaque,
