@@ -2362,6 +2362,13 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
         return NVN_FRONT_HANDLED;
     case 0x5D6930: case 0x5D6950: case 0x5D6970: case 0x5D69A0: case 0x5D69B0: case 0x5D69E0:
         return NVN_FRONT_HANDLED;
+    case 0x5D68D0: { /* Z-A: nvnDeviceGetTimestampInNanoseconds(device, counter data): reports hold nanoseconds */
+        const uint8_t *report = read_guest(front, x[1], 16);
+        if (!report)
+            return NVN_FRONT_INVALID_GUEST;
+        x[0] = read64(report + 8);
+        return NVN_FRONT_HANDLED;
+    }
     case DEVICE_GET_INTEGER: return device_integer(front, x);
     case DEVICE_GET_IMAGE_HANDLE:
     case DEVICE_GET_SEPARATE_SAMPLER_HANDLE:
