@@ -1849,6 +1849,32 @@ static NvnFrontReplyKind multisample_state(NvnFront *front, uint32_t offset, uin
     return NVN_FRONT_HANDLED;
 }
 
+/* Z-A: texture view getters. Each returns whether the view selects that property and writes it out. */
+static NvnFrontReplyKind get_texture_view(NvnFront *front, uint32_t offset, uint64_t x[32])
+{
+    const uint8_t *view = read_guest(front, x[0], TEXTURE_VIEW_BYTES);
+    if (!view)
+        return NVN_FRONT_INVALID_GUEST;
+    uint32_t values[4] = {0};
+    unsigned count = 1, bit;
+    switch (offset) {
+    case 0x5EEB20: bit = 0; values[0] = view[4]; values[1] = view[5]; count = 2; break;            /* levels */
+    case 0x5EEB40: bit = 1; values[0] = read32(view) & 0xffffu; values[1] = read32(view) >> 16; count = 2; break;
+    case 0x5EEB60: bit = 2; values[0] = read32(view + 8); break;                                    /* format */
+    case 0x5EEB80: bit = 3; for (unsigned i = 0; i < 4; ++i) values[i] = view[12 + i]; count = 4; break;
+    case 0x5EEBB0: bit = 4; values[0] = view[7] >> 6; break;                                        /* depth/stencil */
+    default:       bit = 5; values[0] = view[6]; break;                                             /* target */
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        uint8_t *out = write_guest(front, x[1 + i], 4);
+        if (!out)
+            return NVN_FRONT_INVALID_GUEST;
+        write32(out, values[i]);
+    }
+    x[0] = (view[7] >> bit) & 1u;
+    return NVN_FRONT_HANDLED;
+}
+
 static NvnFrontReplyKind set_texture_view(NvnFront *front, uint32_t offset, const uint64_t x[32])
 {
     uint8_t *view = write_guest(front, x[0], TEXTURE_VIEW_BYTES);
@@ -2572,6 +2598,17 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
             break;
         default: x[0] = (uint32_t)texture->info.create_info.storage_size; break;
         }
+        return NVN_FRONT_HANDLED;
+    }
+    case 0x5EEB20: case 0x5EEB40: case 0x5EEB60: case 0x5EEB80: case 0x5EEBB0: case 0x5EEBD0:
+        return get_texture_view(front, offset, x);
+    case 0x5EC110:   /* nvnSamplerCompare: NVN_TRUE when the two samplers are identical */
+    case 0x5EEBF0: { /* nvnTextureViewCompare */
+        const size_t bytes = offset == 0x5EC110 ? SAMPLER_BYTES : TEXTURE_VIEW_BYTES;
+        const uint8_t *a = read_guest(front, x[0], bytes), *b = read_guest(front, x[1], bytes);
+        if (!a || !b)
+            return NVN_FRONT_INVALID_GUEST;
+        x[0] = memcmp(a, b, bytes) == 0;
         return NVN_FRONT_HANDLED;
     }
     case TEXTURE_VIEW_SET_DEFAULTS:

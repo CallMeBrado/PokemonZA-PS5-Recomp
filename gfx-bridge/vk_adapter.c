@@ -569,7 +569,8 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
     /* SetSize2D leaves a cube's depth field at one. Cube arrays count faces. */
     const bool valid_cube = config->width == config->height &&
         (cube_array ? config->depth % CUBE_FACES == 0 : (config->depth == 1 || config->depth == CUBE_FACES));
-    const bool valid_shape = layered ? (!depth && !pitch_linear && config->depth &&
+    /* Z-A: depth arrays (shadow cascades) and depth cubes are allowed. */
+    const bool valid_shape = layered ? (!pitch_linear && config->depth &&
         !(config->flags & TEXTURE_DISPLAY) && (!cube_compatible || valid_cube)) :
         volume ? (!depth && config->depth && !(config->flags & TEXTURE_DISPLAY)) :
         (config->target == TEXTURE_2D && config->depth == 1);
