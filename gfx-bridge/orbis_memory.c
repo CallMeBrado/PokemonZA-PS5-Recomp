@@ -16,6 +16,32 @@
 #include <sys/user.h>
 #include <unistd.h>
 
+/* SDK and RADV variants may omit one or both diagnostics. Use the
+ * installed SDK's stats layout, including any fields added by newer SDKs. */
+#if __has_include(<ps5platform/heap.h>)
+#include <ps5platform/heap.h>
+extern void ps5_heap_stats(struct ps5_heap_stats *) __attribute__((weak));
+#endif
+extern void radv_ps5_winsys_heap_usage(uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
+
+static void report_native_allocations(FILE *log)
+{
+#if __has_include(<ps5platform/heap.h>)
+    if (ps5_heap_stats) {
+        struct ps5_heap_stats heap = {0};
+        ps5_heap_stats(&heap);
+        fprintf(log, "; host_mapped_bytes=%zu host_peak_bytes=%zu libc_fallbacks=%llu",
+            heap.mapped_bytes, heap.peak_bytes, heap.libc_fallbacks);
+    }
+#endif
+    /* Driver-owned BOs overlap the Vulkan ledger. Imported guest memory is excluded. */
+    if (radv_ps5_winsys_heap_usage) {
+        uint64_t pool, available, driver;
+        radv_ps5_winsys_heap_usage(&pool, &available, &driver);
+        fprintf(log, "; driver_bo_bytes=%" PRIu64, driver);
+    }
+}
+
 uint64_t pokopia_orbis_process_rss_bytes(void)
 {
     const pid_t pid = getpid();
@@ -268,6 +294,9 @@ void pokopia_orbis_memory_census(FILE *log, const char *phase)
     fprintf(log, "; flexible query=0x%08" PRIx32, (uint32_t)flexible_result);
     if (flexible_result == 0)
         fprintf(log, " available=%zu bytes", flexible_available);
+#if defined(__PROSPERO__)
+    report_native_allocations(log);
+#endif
     fputc('\n', log);
 #ifdef POKOPIA_ORBIS_MEMORY_TRACE
     report_free_extents(log, direct_total);
