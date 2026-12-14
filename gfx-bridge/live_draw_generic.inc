@@ -2145,21 +2145,28 @@ static VkResult generic_record(const PokopiaVkAdapter *adapter, const DrawFuncti
         const bool exposure = pokopia_exposure_fallback > 0.0f && state.storage_view && /* debug override only */
             (state.format == VK_FORMAT_R32_SFLOAT || state.format == VK_FORMAT_R16_SFLOAT) &&
             state.extent.width * state.extent.height <= 4;
-        if ((state.layout == VK_IMAGE_LAYOUT_UNDEFINED || exposure) && state.aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
-            /* R62: nothing has written this texture yet (its producer, often a
-             * compute pass, is still skipped). Give it a neutral value instead of
-             * stale memory: 1.0 for single-channel float images (exposure,
-             * luminance, occlusion), 0 for everything else. R61's final tonemap
-             * pass read an unwritten R32_SFLOAT exposure texture. */
+        const bool color = state.aspects == VK_IMAGE_ASPECT_COLOR_BIT;
+        const bool depth = (state.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+        if ((color && exposure) || ((color || depth) && state.layout == VK_IMAGE_LAYOUT_UNDEFINED)) {
             generic_barrier(fn, command, &state, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-            const bool unit = state.format == VK_FORMAT_R32_SFLOAT || state.format == VK_FORMAT_R16_SFLOAT;
-            const float fill = exposure ? pokopia_exposure_fallback : unit ? 1.0f : 0.0f;
-            const VkClearColorValue value = {.float32 = {fill, fill, fill, fill}};
-            const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS,
+            const VkImageSubresourceRange range = {state.aspects, 0, VK_REMAINING_MIP_LEVELS,
                                                    0, VK_REMAINING_ARRAY_LAYERS};
-            fn->CmdClearColorImage(command, state.backing.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                   &value, 1, &range);
+            if (depth) {
+                /* A skipped depth downsample can leave a sampled image unwritten.
+                 * Match the game's reversed-Z far plane and clear stencil when present. */
+                const VkClearDepthStencilValue value = {0.0f, 0};
+                fn->CmdClearDepthStencilImage(command, state.backing.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                              &value, 1, &range);
+            } else {
+                /* Unwritten single-channel float images (exposure, luminance, occlusion)
+                 * need a unit value. Other color inputs default to zero. */
+                const bool unit = state.format == VK_FORMAT_R32_SFLOAT || state.format == VK_FORMAT_R16_SFLOAT;
+                const float fill = exposure ? pokopia_exposure_fallback : unit ? 1.0f : 0.0f;
+                const VkClearColorValue value = {.float32 = {fill, fill, fill, fill}};
+                fn->CmdClearColorImage(command, state.backing.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       &value, 1, &range);
+            }
             state.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             state.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
             state.access = VK_ACCESS_TRANSFER_WRITE_BIT;
