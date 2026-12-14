@@ -4951,9 +4951,22 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
                 COMPUTE_SKIP("general compute: storage buffer slot out of range");
             const BufferRange range = uniform ? record->uniforms[slot] : record->ssbo[slot];
             const PokopiaLiveDrawSpan span = draw_span(config, device, range);
-            if (!span.data)
+            if (!span.data) {
+                if (execute && (tracing || replay_diagnostic(DIAG_UNIFORM, hash, 16 + slot + 16 * uniform))) {
+                    FILE *log = tracing ? nvn_replay_trace_log : nvn_replay_error_log;
+                    fprintf(log, "NVN indirect buffer miss hash=%s c0=%#x %s%u groups=%ux%ux%u",
+                            hash, word, uniform ? "u" : "s", slot, record->groups[0], record->groups[1], record->groups[2]);
+                    for (unsigned j = 0; j < UNIFORM_BUFFERS; ++j)
+                        if (record->uniforms[j].address)
+                            fprintf(log, " u%u=%zu", j, record->uniforms[j].size);
+                    for (unsigned j = 0; j < COMPUTE_STORAGE_SLOTS; ++j)
+                        if (record->ssbo[j].address)
+                            fprintf(log, " s%u=%zu", j, record->ssbo[j].size);
+                    fputc('\n', log);
+                }
                 COMPUTE_SKIP(uniform ? "general compute: uniform as storage not bound" :
                                        "general compute: storage buffer not bound");
+            }
             void *writeback = NULL;
             if (!uniform) {
                 writeback = config->write_guest(config->opaque, range.address, range.size);
