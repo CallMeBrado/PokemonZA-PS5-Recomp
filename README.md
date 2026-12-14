@@ -32,11 +32,20 @@ To return to the original timing, choose **30 fps** (the default).
 Uncapped mode can change gameplay speed.
 
 For Switch 2 Edition update 393216, the Windows builder verifies the timing
-function before compiling a modified copy. At the 60 fps cap the game uses
-its 16,666,667 ns step in place of the normal 33,333,334 ns step. This keeps
-the same amount of simulated time per second when the game meets its target.
-The host clock, pauses and slower timing modes are unchanged. Sustained
-frame drops can still slow gameplay.
+function before compiling a modified copy. At the 60 fps cap each update
+uses the elapsed time reported by the game. It normally advances by the
+game's 16,666,667 ns step. Once a full extra display period accumulates,
+it uses the original 33,333,334 ns step for one update. The clock selector
+runs once before the game distributes time to its active channels.
+
+This keeps average movement speed close to the 30 fps baseline between
+30 and 60 fps. The different step sizes can still produce uneven motion.
+A pause, a clock change or a stall of three periods resets the remainder.
+Sustained rendering below 30 fps can still slow gameplay. The 30 fps cap
+and the game's slower modes keep their original behavior.
+
+Run `python3 -B ps5/build/test_za_timing.py` on a host with a C++20 compiler
+to check the selector across frame rates and stalls without game files.
 
 ## Station measurements
 
@@ -77,10 +86,35 @@ plaza with the updated pack restored the sky, tower and street trees. The
 renderer now uses the shared render area for the city's full-resolution
 color buffers and half-resolution depth buffer.
 
-In a stationary 20.04-second plaza sample with frame generation enabled,
-the PS5 rendered 866 frames (43.21 fps) and generated 866 additional frames.
-There were no failed draws or skipped replays in that sample. This area
-remains below the native 60 fps target.
+The PS5 replay from the station now shows the narrator, billboard, sky,
+tower and trees after the broadcast without reloading the city save.
+The renderer retains compact command lists recorded in large loading
+bursts and the following 4,096 handles within its existing byte budget.
+The single-image narration overlay now supplies valid 2D descriptors for
+its two inactive inputs. All 60 sampled overlay draws completed. The
+opening camera pan uses a neutral cube for a 16x16 BC4 placeholder.
+The broadcast particle variant's disabled depth branch passed the host
+tests. Its effect still needs a separate on-console check.
+
+### Native city measurements
+
+The following PS5 runs used 1920 × 1080 with the 60 fps cap and frame
+generation off. Neither timed interval included screenshots or loading.
+
+| View | Real frames | Time | Average FPS | Five-second range |
+| --- | ---: | ---: | ---: | ---: |
+| Plaza, stationary after loading the city save | 2,706 | 60.118 s | 45.01 | 44.64–45.86 |
+| Four pairs of camera turns after the station exit | 1,035 | 25.055 s | 41.31 | 40.16–42.32 |
+
+The city remains below 60 fps. One frame in the turn test took 60.8 ms.
+The replay log reported 3,452 references to unavailable command lists
+during that sample. The number counts calls, including repeated references
+to the same list. Some geometry or effects may still be missing.
+
+From the plaza spawn, a 1.05-second backward input ended near the same
+position at the 30 and 60 fps caps. The companion prompt appeared at
+different times, and the same 1.30-second camera input ended at different
+angles. These checks do not establish identical battle or physics timing.
 
 The station exit glow now uses an opacity of one for the missing vertex
 component. The texture still controls the fade. The arch, wall and posters
