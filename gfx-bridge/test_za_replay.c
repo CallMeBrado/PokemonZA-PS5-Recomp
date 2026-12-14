@@ -298,6 +298,29 @@ static void test_particle_mesh(void)
     assert(expand_particle_mesh(&d, &out, &data) && !data);
 }
 
+static void test_scene_lists(void)
+{
+    NvnReplay *replay = calloc(1, sizeof *replay);
+    assert(replay);
+    replay->next_handle = LEGACY_LIST_END - 8192;
+    assert(!mark_scene_lists(replay)); /* bootstrap */
+    replay->next_handle += 512;
+    assert(!mark_scene_lists(replay)); /* ordinary frame */
+    RecordedList first = {.handle = replay->next_handle, .count = 10, .bytes = 4096};
+    RecordedList empty = {.handle = first.handle + 8, .bytes = 100};
+    RecordedList large = {.handle = first.handle + 16, .count = 10, .bytes = 4097};
+    RecordedList last = {.handle = EXTENDED_LIST_BASE, .count = 1, .bytes = 256};
+    *handle_bucket(replay, first.handle) = &first;
+    *handle_bucket(replay, empty.handle) = &empty;
+    *handle_bucket(replay, large.handle) = &large;
+    *handle_bucket(replay, last.handle) = &last;
+    replay->next_handle = EXTENDED_LIST_BASE + 512;
+    assert(mark_scene_lists(replay) == 2);
+    assert(first.scene_list && last.scene_list && !empty.scene_list && !large.scene_list);
+    assert(!mark_scene_lists(replay));
+    free(replay);
+}
+
 static void test_delayed_second_call(void)
 {
     uint8_t first = OP_PASS_DEPTH;
@@ -398,6 +421,7 @@ int main(void)
 {
     test_storage_outputs();
     test_compute_submit();
+    test_scene_lists();
     test_delayed_second_call();
     test_particle_depth();
     test_particle_mesh();

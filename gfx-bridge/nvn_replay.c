@@ -281,7 +281,8 @@ typedef struct RecordedList {
     uint64_t last_use;
     /* R65: owned stream handed over from the recording. */
     uint8_t *operations;
-    unsigned uses; /* references from other command lists */
+    uint16_t uses; /* references from other command lists, saturates at two */
+    bool scene_list; /* recorded during a large burst between queue submits */
     unsigned pinned; /* R76: executing; never evicted or freed meanwhile */
     size_t capacity, used; /* allocated and initialized operation bytes */
 } RecordedList;
@@ -459,6 +460,7 @@ struct NvnReplay {
      * submitted first once they hold more than LIST_CACHE_BYTES. */
     size_t list_bytes, list_count;
     uint64_t bootstrap_end; /* handles that predate the first submit */
+    uint64_t submit_begin;
     uint64_t use_clock;
     RecordedList *tail;    /* Z-A: oldest end of the chain (lists are added at the head) */
     /* Z-A: render targets, viewport and scissor last bound on the device. The game records draws in secondary
@@ -584,6 +586,30 @@ static void remove_list(NvnReplay *replay, RecordedList **link)
     free(list);
 }
 
+/* The city exit builds thousands of secondary lists between two submits.
+ * Their first use can be millions of handles later, after the broadcast.
+ * Mark only compact records in those bursts, independently of frame age.
+ * This runs under the recording lock, before the batch is handed off. */
+static size_t mark_scene_lists(NvnReplay *replay)
+{
+    const uint64_t begin = replay->submit_begin;
+    replay->submit_begin = replay->next_handle;
+    if (!begin || handle_sequence(replay->next_handle) - handle_sequence(begin) < 1024)
+        return 0;
+    size_t marked = 0;
+    for (uint64_t h = begin; h < replay->next_handle; ) {
+        RecordedList *list = find_list(replay, h);
+        if (list && list->count && list->bytes <= 4096) {
+            list->scene_list = true;
+            ++marked;
+        }
+        h += 8;
+        if (h == LEGACY_LIST_END)
+            h = EXTENDED_LIST_BASE;
+    }
+    return marked;
+}
+
 /* A camera turn can call the same per-object list again well after
  * its first frame. At the station the second call of a depth-state
  * batch or a uniform + draw pair can be 160k-260k recordings later.
@@ -613,17 +639,23 @@ static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
      * while a scene loads. They are used by many more lists than the one-off
      * frame batches. Give them a bounded second chance on budget trims only. */
     size_t reserve = keep_bytes == SIZE_MAX ? 0 : keep_bytes / 3;
+    /* Give loaded scenery an independent allowance within the same cache.
+     * The allocator's emergency trim ignores both allowances. */
+    size_t scene_reserve = keep_bytes == SIZE_MAX ? 0 : keep_bytes / 4;
     size_t moved = 0;
     while (replay->tail && replay->list_count > LIST_CACHE_KEEP &&
            (replay->list_count > keep_count || replay->list_bytes > keep_bytes) && moved < replay->list_count) {
         RecordedList *list = replay->tail;
         const uint64_t idle = replay->use_clock - list->last_use;
-        const bool reuse = list->handle && list->bytes <= reserve &&
+        const bool scene = list->handle && list->scene_list && list->bytes <= scene_reserve;
+        if (scene)
+            scene_reserve -= list->bytes;
+        const bool reuse = !scene && list->handle && list->bytes <= reserve &&
             (list->handle < replay->bootstrap_end || retain_small_list(list, replay->next_handle) ||
              (list->uses >= 2 && idle < (UINT64_C(1) << 23)));
         if (reuse)
             reserve -= list->bytes;
-        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < age || reuse) {
+        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < age || scene || reuse) {
             if (list == replay->lists)
                 break;
             /* unlink from the tail, relink at the head */
@@ -5912,6 +5944,11 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint64_t que
         return NVN_FRONT_BOUNDARY;
     if (!replay->bootstrap_end)
         replay->bootstrap_end = replay->next_handle;
+    const uint64_t begin = replay->submit_begin;
+    const size_t marked = mark_scene_lists(replay);
+    if (marked && nvn_replay_error_log)
+        fprintf(nvn_replay_error_log, "Scene lists begin=%#llx end=%#llx marked=%zu\n",
+                (unsigned long long)begin, (unsigned long long)replay->next_handle, marked);
     const uint64_t submit_start = replay_now_ns();
     NvnFrontReplyKind result = NVN_FRONT_INVALID_GUEST;
     /* Validate every handle and pool before making any GPU writes. */
