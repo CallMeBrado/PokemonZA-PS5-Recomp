@@ -633,12 +633,14 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         .usage = view_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
     };
-    /* Preserve the default sampled 3D view. Only request the optional
-     * layered colour view for the single-level grading volume. */
+    /* Keep a 3D sampler and expose 2D slices to the layered vertex
+     * shader for the grading LUT and the six-slice R16F volume. */
     const bool lut = volume && config->flags == TEXTURE_COMPRESSIBLE && config->levels == 1 &&
         config->width == 32 && config->height == 32 && config->depth == 32 &&
         format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    bool volume_attachment = lut && adapter->layered_volume_rendering;
+    const bool six_slices = volume && config->levels == 1 && config->width == 64 && config->height == 64 &&
+        config->depth == 6 && format == VK_FORMAT_R16_SFLOAT;
+    bool volume_attachment = (lut || six_slices) && adapter->layered_volume_rendering;
     if (volume_attachment) {
         image.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
         image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -742,9 +744,9 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
             result = extra;
         }
     }
-    if (lut && adapter->log)
-        fprintf(adapter->log, "NVN LUT volume attachment layers=%u enabled=%u\n",
-                opened.volume_layers, (unsigned)adapter->layered_volume_rendering);
+    if ((lut || six_slices) && adapter->log)
+        fprintf(adapter->log, "NVN %s volume attachment layers=%u enabled=%u\n",
+                lut ? "LUT" : "R16F", opened.volume_layers, (unsigned)adapter->layered_volume_rendering);
     if (result == VK_SUCCESS && sampled_alias) {
         result = open_view(create_view, device, opened.backing.image, sample_type, sample_alias_format, sampled,
                            VK_IMAGE_USAGE_SAMPLED_BIT, &opened.sample_alias_view);
