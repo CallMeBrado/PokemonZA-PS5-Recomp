@@ -8649,6 +8649,13 @@ static int enter_rtld(void)
  * multi-GiB process. Log the signal instead and exit at once. The sparse
  * heap installs its fault handler later and chains here for faults it
  * cannot recover, so its page-in path is unchanged. */
+#if defined(__PROSPERO__)
+/* Keep the first native fault independently of stdio. A fault on a worker
+ * holding a stream lock can otherwise leave no diagnostic at all. */
+static int fault_fd = -1;
+static atomic_flag fault_written = ATOMIC_FLAG_INIT;
+#endif
+
 static void fatal_signal(int signal, siginfo_t *info, void *context)
 {
     if (memscan_guarded && (signal == SIGSEGV || signal == SIGBUS)) {
@@ -8658,6 +8665,19 @@ static void fatal_signal(int signal, siginfo_t *info, void *context)
     (void)context;
     char line[160];
     const bool close_request = signal == SIGTERM || signal == SIGINT || signal == SIGHUP;
+#if defined(__PROSPERO__)
+    if (!close_request && fault_fd >= 0 && !atomic_flag_test_and_set_explicit(&fault_written, memory_order_relaxed)) {
+        const ucontext_t *uc = context;
+        /* Eight little-endian words. The anchor resolves addresses against this build. */
+        const uint64_t words[8] = {
+            UINT64_C(0x314c554146415a), (uint64_t)signal, info ? (uint64_t)info->si_code : 0,
+            info ? (uintptr_t)info->si_addr : 0, uc ? (uint64_t)uc->uc_mcontext.mc_rip : 0,
+            uc ? (uint64_t)uc->uc_mcontext.mc_rsp : 0, uc ? (uint64_t)uc->uc_mcontext.mc_rbp : 0,
+            (uintptr_t)&fatal_signal,
+        };
+        (void)!write(fault_fd, words, sizeof words);
+    }
+#endif
     const int bytes = snprintf(line, sizeof line, "%s signal=%d code=%d address=%#" PRIx64 " - exiting without a crash dump\n",
         close_request ? "Close requested" : "Fatal", signal, info ? info->si_code : 0,
         info ? (uint64_t)(uintptr_t)info->si_addr : 0);
@@ -8783,6 +8803,11 @@ int pokopia_guest_probe(FILE *log)
 {
     probe_log = log ? log : stdout;
 #ifndef _WIN32
+#if defined(__PROSPERO__)
+    /* One file per process lifetime, left open until process teardown. */
+    FILE *fault_record = fopen("/data/pokemon-za/ps5-fault.bin", "wb");
+    fault_fd = fault_record ? fileno(fault_record) : -1;
+#endif
     install_fatal_handlers();
 #endif
 #if defined(POKOPIA_GFX) && !defined(_WIN32) && !defined(__PROSPERO__)
