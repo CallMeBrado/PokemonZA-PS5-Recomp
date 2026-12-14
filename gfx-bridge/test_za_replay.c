@@ -40,6 +40,18 @@ static void test_draw_encoding(void)
     assert(unpack_draw(&decoded, (const uint8_t *)packed, n));
     assert(!memcmp(&draw, &decoded, sizeof draw));
     assert(!unpack_draw(&decoded, (const uint8_t *)packed, n - 8));
+    uint8_t unaligned[sizeof packed + 1];
+    memcpy(unaligned + 1, packed, n);
+    assert(packed_generic_draw(unaligned + 1, n));
+    assert(!packed_generic_draw(unaligned + 1, n - 8));
+    assert(!packed_generic_draw(unaligned + 1, n + 8));
+    if (DRAW_WORDS % 64) {
+        packed[DRAW_MASKS] |= UINT64_C(1) << 63;
+        assert(!packed_generic_draw((const uint8_t *)packed, n + 8));
+    }
+    draw.generic = false; /* index_size still occupies the same word */
+    size_t ordinary = pack_draw(&draw, packed);
+    assert(!packed_generic_draw((const uint8_t *)packed, ordinary));
     /* Exercise each mask bit, including the last partial vector, and
      * preserve raw patterns that would compare equal as floats. */
     memset(&draw, 0, sizeof draw);
@@ -51,6 +63,11 @@ static void test_draw_encoding(void)
         assert(packed[1 + i / 64] == (UINT64_C(1) << (i % 64)));
         assert(unpack_draw(&decoded, (const uint8_t *)packed, size));
         assert(!memcmp(&draw, &decoded, sizeof draw));
+        assert(!packed_generic_draw((const uint8_t *)packed, size));
+        draw.generic = true;
+        size = pack_draw(&draw, packed);
+        assert(packed_generic_draw((const uint8_t *)packed, size));
+        draw.generic = false;
         memset((uint8_t *)&draw + i * 8, 0, 8);
     }
     memset(&draw, 0xff, sizeof draw);

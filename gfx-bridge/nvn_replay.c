@@ -897,6 +897,32 @@ static size_t pack_draw(const Draw *draw, uint64_t *out)
     return n * 8;
 }
 
+/* Generic draws need no object lookups in the submit check. Validate all
+ * mask bits and the exact payload length, then locate just the generic
+ * byte. A non-generic record still takes the normal full check. */
+static bool packed_generic_draw(const uint8_t *data, size_t size)
+{
+    const size_t field = offsetof(Draw, generic);
+    const size_t word = field / 8;
+    const uint64_t bit = UINT64_C(1) << (word % 64);
+    size_t words = DRAW_MASKS + 1, index = 0;
+    if (size < words * 8 || size >= sizeof(Draw) || (size & 7))
+        return false;
+    for (size_t i = 0; i < DRAW_MASKS; ++i) {
+        uint64_t mask;
+        memcpy(&mask, data + 8 * (1 + i), 8);
+        if (i == DRAW_MASKS - 1 && (mask & ~(UINT64_MAX >> (DRAW_MASKS * 64 - DRAW_WORDS))))
+            return false;
+        if (i == word / 64) {
+            if (!(mask & bit))
+                return false;
+            index = words + __builtin_popcountll(mask & (bit - 1));
+        }
+        words += __builtin_popcountll(mask);
+    }
+    return size == words * 8 && data[index * 8 + field % 8] == 1;
+}
+
 static bool unpack_draw(Draw *draw, const uint8_t *data, size_t size)
 {
     size_t pos = 8 * (DRAW_MASKS + 1);
@@ -5882,12 +5908,17 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
         const uint8_t *data = next_payload(list, &offset, &kind, &payload);
         if (!data)
             return NVN_FRONT_BOUNDARY;
-        Draw decoded;
-        if (kind == OP_PACKED_DRAW) {
-            if (!unpack_draw(&decoded, data, payload))
+        Draw resolved;
+        const bool packed = kind == OP_PACKED_DRAW;
+        if (packed) {
+            if (!execute && packed_generic_draw(data, payload)) {
+                ++nvn_replay_op_calls[OP_DRAW][0];
+                continue;
+            }
+            if (!unpack_draw(&resolved, data, payload))
                 return NVN_FRONT_BOUNDARY;
-            data = (const uint8_t *)&decoded;
-            payload = sizeof decoded;
+            data = (const uint8_t *)&resolved;
+            payload = sizeof resolved;
             kind = OP_DRAW;
         }
         if (kind == OP_TEXTURE_HANDLE) {
@@ -5924,8 +5955,8 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
         const uint64_t op_start = timed ? replay_now_ns() : 0;
         NvnFrontReplyKind result;
         if (draw && execute) {
-            Draw resolved;
-            memcpy(&resolved, data, sizeof resolved);
+            if (!packed)
+                memcpy(&resolved, data, sizeof resolved);
             bind_pass(pass, &resolved);
             apply_texture_bindings(pass, NVN_SHADER_VERTEX, resolved.vertex_textures, GENERIC_VERTEX_TEXTURES);
             apply_texture_bindings(pass, NVN_SHADER_FRAGMENT, resolved.fragment_textures, TEXTURE_SLOTS);
