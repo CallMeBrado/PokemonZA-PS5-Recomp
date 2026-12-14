@@ -81,6 +81,17 @@ ZA_FRAME_STEP = r"""
 struct ZaFrameStep {
     int64_t remainder = 0;
     uint64_t owner = 0;
+    uint64_t last_counter = 0;
+
+    // The game's workload estimate can cover overlapping frames. Measure
+    // consecutive updates on the same monotonic counter instead. Subtract
+    // before converting, and discard long gaps before multiplying.
+    uint32_t update(uint64_t clock, uint32_t mode, uint64_t counter, uint32_t hz, bool native60) {
+        const uint64_t delta = counter - last_counter;
+        const uint64_t elapsed = last_counter && delta < hz ? delta * 1000000000ULL / hz : 0;
+        last_counter = native60 && mode == 1 ? counter : 0;
+        return choose(clock, mode, elapsed, native60);
+    }
 
     uint32_t choose(uint64_t clock, uint32_t mode, uint64_t elapsed, bool native60) {
         // One 59.94 Hz refresh or two 119.88 Hz refreshes. The original
@@ -128,8 +139,11 @@ def prepare_za_timing(source, folder):
     step = """
   {
     static ZaFrameStep za_step;
-    c->x[20] = za_step.choose(c->x[19], (uint32_t)c->x[20], rd64(c->x[21] + 8),
-                              pokopia_frame_limit_bits() == 0x42700000u);
+    const bool native60 = pokopia_frame_limit_bits() == 0x42700000u;
+    // CNTPCT and CNTFRQ are backed by the PS5 process counter in boot_budget.c.
+    const uint64_t counter = native60 ? guest_mrs(c, 0xdf01) : 0;
+    const uint32_t hz = native60 ? (uint32_t)guest_mrs(c, 0xdf00) : 0;
+    c->x[20] = za_step.update(c->x[19], (uint32_t)c->x[20], counter, hz, native60);
   }
  """
     data = (text[:start] + decl + ZA_FRAME_STEP + text[start:entry] + step + text[entry:]).encode()

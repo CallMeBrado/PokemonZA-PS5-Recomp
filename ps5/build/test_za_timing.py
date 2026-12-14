@@ -31,6 +31,32 @@ int main() {
             assert(std::abs(total - simulated) < tick);
         }
     }
+    // The city reported ~25 ms of work every 16.68 ms at 60 fps. Simulated
+    // time must follow the process counter even when two frames overlap.
+    for (uint32_t hz : {31250000u, 19200000u}) {
+        ZaFrameStep city;
+        uint64_t start = 100000000000000ULL;
+        uint64_t now = start;
+        assert(city.update(1, 1, now, hz, true) == 0);
+        int64_t total = 0, simulated = 0;
+        for (int i = 0; i < 3600; ++i) {
+            // Stable, then alternate two and three 119.88 Hz refreshes.
+            total += tick + (i >= 1800 && i % 2 ? tick / 2 : 0);
+            now = start + total * hz / 1000000000ULL;
+            unsigned mode = city.update(1, 1, now, hz, true);
+            if (i < 1800) assert(mode == 0);
+            simulated += tick * (1 + mode);
+            assert(std::abs(total - simulated) < tick + 10000);
+        }
+        assert(city.update(1, 1, 0, 0, false) == 1);
+        assert(city.update(1, 1, now, hz, true) == 0);
+        assert(city.update(1, 1, now - 10, hz, true) == 0);
+        assert(city.update(1, 1, now + hz * 3, hz, true) == 0);
+        assert(city.update(1, 1, now, 0, true) == 0);
+        assert(city.update(1, 3, now, hz, true) == 3);
+        assert(city.update(1, 1, now + hz / 30, hz, true) == 0);
+        assert(city.remainder == 0);
+    }
     ZaFrameStep step;
     step.choose(1, 1, tick, true);
     // A short frame and a late one cancel, including at 119.88 Hz.
