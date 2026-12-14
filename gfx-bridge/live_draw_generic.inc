@@ -425,6 +425,10 @@ typedef struct {
 } GenericSlot;
 static GenericSlot generic_slots[GENERIC_SLOTS];
 static unsigned generic_scene_batches;
+/* debug/flags bit 13 opts into a single 96-draw window, starting at the
+ * first particle pipeline. Default replay never waits here. */
+static unsigned generic_scene_steps;
+static bool generic_scene_stepped;
 
 /* R89: GPU time spent on draw batches (the union of their start-end spans). */
 static VkQueryPool generic_queries;
@@ -1826,6 +1830,10 @@ static void generic_scene_probe(FILE *log, const PokopiaGenericDraw *d, const Ge
     if (!minimum)
         return;
     ++traces;
+    if (!generic_scene_stepped && (pokopia_debug_flags & (1u << 13))) {
+        generic_scene_steps = 96;
+        generic_scene_stepped = true;
+    }
     generic_scene_batches = 3; /* this batch and the next two, including cached draws */
     int64_t low = d->first_vertex, high = low + d->vertex_count - 1;
     const char *scan = "linear";
@@ -2580,6 +2588,17 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
         if (draw->depth_target)
             draw->depth_target->render_serial = serial;
         *completed_render_serial = serial;
+        if (generic_scene_steps && adapter->log) {
+            --generic_scene_steps;
+            generic_scene_batches = 1;
+            fprintf(adapter->log, "Scene step serial=%llu vs=%s fs=%s vertices=%u instances=%u size=%ux%u\n",
+                    (unsigned long long)serial, draw->vertex_shader.hash ? draw->vertex_shader.hash : "-",
+                    draw->fragment_shader.hash ? draw->fragment_shader.hash : "-",
+                    draw->index_count ? draw->index_count : draw->vertex_count, draw->instance_count,
+                    draw->extent.width, draw->extent.height);
+            fflush(adapter->log);
+            result = generic_batch_submit(true);
+        }
     }
     ++pokopia_generic_draw_calls;
     if (timed)
