@@ -4361,7 +4361,7 @@ extern FILE *nvn_replay_error_log;
 
 /* Z-A: nvnCommandBufferCallCommands / CopyCommands (command buffer, count, handles): the listed recordings'
  * operations are appended to this recording, in order. */
-static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32])
+static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32], bool copy)
 {
     Recording *recording = *find_recording(replay, x[0]);
     const uint32_t count = (uint32_t)x[1];
@@ -4370,6 +4370,34 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32])
     const uint8_t *handles = count ? replay->config.read_guest(replay->config.opaque, x[2], count * 8u) : NULL;
     if (count && !handles)
         return NVN_FRONT_INVALID_GUEST;
+    if (!count)
+        return NVN_FRONT_HANDLED;
+    /* CallCommands references existing command segments. The host flattens
+     * the operations for replay, but the handle array is not guest command
+     * memory. Close a pending segment before copying anything: a memory
+     * callback re-enters this function and must never duplicate operations. */
+    if (copy) {
+        if (!charge_recording(replay, recording, 8 + 8u * count, 0)) {
+            nvn_replay_boundary_reason = "CopyCommands: command space unavailable";
+            return NVN_FRONT_BOUNDARY;
+        }
+    } else if (recording->command_segment) {
+        if (!charge_memory(replay, recording->encoder, 0, 32)) {
+            nvn_replay_boundary_reason = "CallCommands: cannot close command segment";
+            return NVN_FRONT_BOUNDARY;
+        }
+        recording->command_segment = false;
+    }
+    /* Growing a recording can evict cached lists. Retain the whole batch
+     * before the first append, including duplicate references. */
+    RecordedList *local[256];
+    RecordedList **batch = count <= 256 ? local : malloc(count * sizeof *batch);
+    if (!batch) {
+        nvn_replay_boundary_reason = "CallCommands: cannot allocate input batch";
+        return NVN_FRONT_BOUNDARY;
+    }
+    size_t retained = 0;
+    bool complete = true;
     for (uint32_t h = 0; h < count; ++h) {
         uint64_t handle;
         memcpy(&handle, handles + h * 8u, sizeof handle);
@@ -4380,21 +4408,38 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32])
             note_skip("CallCommands: unknown or evicted command handle skipped");
             continue;
         }
+        batch[retained++] = list;
+        __atomic_add_fetch(&list->pinned, 1, __ATOMIC_RELAXED);
+    }
+    for (size_t h = 0; complete && h < retained; ++h) {
+        const RecordedList *list = batch[h];
         size_t offset = 0;
         for (size_t i = 0; i < list->count; ++i) {
             const OperationKind kind = (OperationKind)list->operations[offset];
             const size_t payload = operation_payload_size(kind);
-            if (!payload)
-                return NVN_FRONT_BOUNDARY;
+            if (!payload) {
+                complete = false;
+                nvn_replay_boundary_reason = "CallCommands: invalid operation kind";
+                break;
+            }
             const size_t data_offset = operation_data_offset(offset, kind);
             Operation operation;
             operation.kind = kind;
             memcpy(&operation.data, list->operations + data_offset, payload);
             offset = data_offset + payload;
-            if (!append_operation(replay, recording, &operation))
-                return NVN_FRONT_BOUNDARY;
+            if (!append_operation(replay, recording, &operation)) {
+                complete = false;
+                nvn_replay_boundary_reason = "CallCommands: host operation buffer allocation failed";
+                break;
+            }
         }
     }
+    for (size_t h = 0; h < retained; ++h)
+        __atomic_sub_fetch(&batch[h]->pinned, 1, __ATOMIC_RELEASE);
+    if (batch != local)
+        free(batch);
+    if (!complete)
+        return NVN_FRONT_BOUNDARY;
     {   /* Z-A bring-up: how much CallCommands copies */
         static uint64_t calls, copied_ops, window_start;
         ++calls;
@@ -4414,7 +4459,7 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32])
             window_start = now;
         }
     }
-    return charge_recording(replay, recording, 8 + 8u * count, 0) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
+    return NVN_FRONT_HANDLED;
 }
 
 static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const RecordedList *list, bool execute)
@@ -4865,7 +4910,7 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
     if (NAME_IS("nvnCommandBufferEndRecording"))
         return end_recording(replay, x);
     if (NAME_IS("nvnCommandBufferCallCommands") || NAME_IS("nvnCommandBufferCopyCommands"))
-        return call_commands(replay, x);
+        return call_commands(replay, x, NAME_IS("nvnCommandBufferCopyCommands"));
     if (NAME_IS("nvnDeviceFinalizeCommandHandle")) {
         if (!x[1])
             return NVN_FRONT_INVALID_GUEST;
