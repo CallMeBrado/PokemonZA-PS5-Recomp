@@ -190,6 +190,14 @@ unsigned hzn_hid_vibration_sends;
 uint32_t hzn_hid_vibration_last_handle;
 float hzn_hid_vibration_last_amplitude;
 
+static bool local_vibration_device(uint32_t handle)
+{
+    /* hzn_hid_publish mirrors the local pad to both FullKey and Handheld.
+     * Z-A uses the latter for both motors in battle. */
+    const uint32_t id = (handle >> 8) & 0xff;
+    return id == 0 || id == 0x20;
+}
+
 static HznHidReply apply_vibration_values(HznHidState *state, const HznHidConfig *config,
                                           uint8_t *tls, size_t size, uint32_t command,
                                           const uint32_t *handles, const HznHidVibrationValue *values,
@@ -210,7 +218,7 @@ static HznHidReply apply_vibration_values(HznHidState *state, const HznHidConfig
             HznHidVibrationDevice *device = &state->vibration_devices[slot];
             if (device->handle == handle) {
                 device->value = values[i];
-                local_changed |= (handle & 0xff00) == 0;
+                local_changed |= local_vibration_device(handle);
                 break;
             }
         }
@@ -220,7 +228,7 @@ static HznHidReply apply_vibration_values(HznHidState *state, const HznHidConfig
         float low = 0, high = 0;
         for (size_t slot = 0; slot < state->vibration_device_count; ++slot) {
             const HznHidVibrationDevice *device = &state->vibration_devices[slot];
-            if (device->handle & 0xff00)
+            if (!local_vibration_device(device->handle))
                 continue;
             if (device->value.amplitude_low > low)
                 low = device->value.amplitude_low;

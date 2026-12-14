@@ -63,5 +63,15 @@ int main(void)
     assert(writes == 3 && low == 0.50f && high == 0.25f);
     assert(!send_single(&hid, 0x10004, off, 0x51, 16, &rc).result && !rc);
     assert(writes == 4 && !low && !high);
+
+    /* These are the two handles used in the first trainer battle. */
+    hid.vibration_devices[0].handle = 0x2004;
+    hid.vibration_devices[1].handle = 0x12004;
+    assert(!send_single(&hid, 0x2004, a, 0x51, 16, &rc).result && !rc);
+    assert(!send_single(&hid, 0x12004, b, 0x51, 16, &rc).result && !rc);
+    assert(writes == 6 && low == 0.50f && high == 0.75f);
+    assert(!send_single(&hid, 0x2004, off, 0x51, 16, &rc).result && !rc);
+    assert(!send_single(&hid, 0x12004, off, 0x51, 16, &rc).result && !rc);
+    assert(writes == 8 && !low && !high);
     puts("Single-device vibration, motor mixing and malformed requests passed");
 }
