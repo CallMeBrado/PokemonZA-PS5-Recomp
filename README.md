@@ -23,17 +23,47 @@ profile ran the opening through Prism Tower and into the daytime train scene.
 The station test used the regular save profile. The repository excludes the
 game, translated shaders, pipeline cache and saves.
 
-The default target is 30 fps (29.97 on the tested 119.88 Hz output). The
-renderer caches Vulkan pipelines locally in `/data/pokemon-za/graphics-v1.cache`
+## Native 60 fps on PS5
+
+Hold the DualSense touchpad for one second to open Port settings. Set
+**Frame rate cap** to **60 fps** and **Frame generation** to **Off**.
+To return to the original timing, choose **30 fps** (the default).
+Uncapped mode can change gameplay speed.
+
+For Switch 2 Edition update 393216, the Windows builder verifies the timing
+function before compiling a modified copy. At the 60 fps cap the game uses
+its 16,666,667 ns step in place of the normal 33,333,334 ns step. This keeps
+the same amount of simulated time per second when the game meets its target.
+The host clock, pauses and slower timing modes are unchanged. Sustained
+frame drops can still slow gameplay.
+
+## Station measurements
+
+The renderer caches Vulkan pipelines locally in `/data/pokemon-za/graphics-v1.cache`
 and checks device and driver compatibility before loading the file.
 
-With the restored geometry, 16 cycles of back-and-forth movement and camera
+**60 fps.** Four rounds of movement and camera turns at Gare de Lumiose
+produced 5,959 rendered frames and zero generated frames in 100.181 seconds
+(59.48 fps). Five-second samples ranged from 58.38 to 60.51 fps. Ten frame
+intervals exceeded 33.4 ms and the longest was 39.3 ms. No draws failed or
+were skipped during the measurement. The PS5 rendered at 1920×1080 with
+FSR 1 upscaling to 3840×2160 on a 119.88 Hz display. This run used a warm
+pipeline cache and excluded loading and screenshots.
+
+On the same save, matching 1.2-second stick inputs produced nearly identical
+walking and camera-turn endpoints at 30 and 60 fps. There was a small
+difference in camera angle after turning back. These tests cover the station
+tutorial. Battle timing, cutscenes and physics elsewhere remain unverified at 60 fps.
+
+**30 fps.** With the restored geometry, 16 cycles of back-and-forth movement and camera
 turns on PS5 produced 5,710 presentations in 190.532 seconds (29.969 fps).
 Five-second windows ranged from 29.89 to 30.05 fps. Five frame intervals
 exceeded 50 ms and the longest was 57.3 ms. The timed run used a warm
 pipeline cache and excluded loading and screenshot capture. The log showed
 no missing command lists, unsupported shaders, failed draws or skipped draw
 replays during that interval.
+
+## Other checks and limitations
 
 Both Prism Tower particle simulations ran on PS5. A separate 15-second sample
 after the effects appeared averaged 29.97 fps. A scene transition later in
