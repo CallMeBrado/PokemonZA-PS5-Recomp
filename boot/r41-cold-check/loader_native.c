@@ -1966,6 +1966,18 @@ static void kernel_unlock(void)
                                                                  memory_order_relaxed, memory_order_relaxed)) {}
 #endif
     pokopia_host_unlock();
+#if defined(__PROSPERO__)
+    /* Attribute long holds only after dropping the lock. */
+    if (held >= UINT64_C(8000000) && probe_log) {
+        static atomic_uint logged;
+        if (atomic_fetch_add_explicit(&logged, 1, memory_order_relaxed) < 128) {
+            int svc = stat_thread ? atomic_load_explicit(&stat_thread->in_svc, memory_order_relaxed) : 0;
+            fprintf(probe_log, "Long kernel hold t=%.3f ms=%.2f tid=%" PRIu64 " svc=%#x call=%s\n",
+                    pokopia_boot_monotonic_ns() * 1e-9, held * 1e-6, lock_owner_tag(),
+                    svc ? (unsigned)(svc - 1) : 0, stat_call_name ? stat_call_name : "-");
+        }
+    }
+#endif
 }
 
 static unsigned gfx_release_all(void);
@@ -3651,8 +3663,16 @@ static void wake_note_wait(uint64_t key, uint64_t started, uint64_t now)
 }
 #endif
 
+static int compare_frame_intervals(const void *a, const void *b)
+{
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
 static void report_load_stats(void)
 {
+    static uint64_t intervals[1024];
+    static unsigned samples;
     static uint64_t window_start, fsp_bytes_seen, presents;
     /* Frame times: hitches a 5 s average hides (one 100 ms frame costs only ~0.5 fps of the window's mean). */
     static uint64_t last_frame, frame_max, over33, over50, over100;
@@ -3660,6 +3680,9 @@ static void report_load_stats(void)
     ++presents;
     if (last_frame) {
         const uint64_t frame = now - last_frame;
+        if (samples < sizeof intervals / sizeof intervals[0])
+            intervals[samples] = frame;
+        ++samples;
         frame_max = frame > frame_max ? frame : frame_max;
         over33 += frame > UINT64_C(33400000);
         over50 += frame > UINT64_C(50000000);
@@ -3695,6 +3718,13 @@ static void report_load_stats(void)
     fputc('\n', probe_log);
     fprintf(probe_log, "Frame times max_ms=%.1f over33ms=%" PRIu64 " over50ms=%" PRIu64 " over100ms=%" PRIu64 "\n",
             frame_max * ms, over33, over50, over100);
+    if (samples && samples <= sizeof intervals / sizeof intervals[0]) {
+        qsort(intervals, samples, sizeof intervals[0], compare_frame_intervals);
+        fprintf(probe_log, "Frame intervals n=%u median_ms=%.2f p95_ms=%.2f p99_ms=%.2f\n", samples,
+                intervals[(samples - 1) / 2] * ms, intervals[(95 * samples - 1) / 100] * ms,
+                intervals[(99 * samples - 1) / 100] * ms);
+    }
+    samples = 0;
     frame_max = over33 = over50 = over100 = 0;
 #if defined(__PROSPERO__)
     {

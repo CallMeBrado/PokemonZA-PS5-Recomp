@@ -1891,6 +1891,13 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
             return NVN_FRONT_BOUNDARY;
         r->unsupported_multisample = state.enabled || state.alpha_to_coverage ||
                                      state.samples > 1 || state.raster_samples > 1;
+        if (r->unsupported_multisample) {
+            char note[128];
+            snprintf(note, sizeof note, "multisample enabled=%u alpha=%u samples=%u raster=%u",
+                     (unsigned)state.enabled, (unsigned)state.alpha_to_coverage,
+                     (unsigned)state.samples, (unsigned)state.raster_samples);
+            note_skip(note);
+        }
     } else if (NAME_IS("nvnCommandBufferBindBlendState")) {
         NvnFrontBlendInfo state;
         if (!r || !nvn_front_read_blend(front, x[1], &state))
@@ -3384,11 +3391,11 @@ static PokopiaLiveDrawSpan fragment_handle_table(const Draw *record, uint64_t ta
 /* Only write through an explicitly registered image of the right shape. A
  * sampled view, a different mip or a subset of array layers is not equivalent. */
 /* Rate limit per issue, shader and slot, so early menu draws cannot hide a later scene. */
-enum { DIAG_IMAGE, DIAG_TEXTURE, DIAG_BLEND, DIAG_UNIFORM };
+enum { DIAG_IMAGE, DIAG_TEXTURE, DIAG_BLEND, DIAG_UNIFORM, DIAG_ATTACHMENT, DIAG_COUNT };
 static bool replay_diagnostic(unsigned type, const char *hash, unsigned slot)
 {
-    static struct { char hash[20]; unsigned slot; } seen[4][32];
-    static unsigned counts[4];
+    static struct { char hash[20]; unsigned slot; } seen[DIAG_COUNT][32];
+    static unsigned counts[DIAG_COUNT];
     if (!nvn_replay_error_log || !hash || counts[type] >= 32)
         return false;
     for (unsigned i = 0; i < counts[type]; ++i)
@@ -3920,8 +3927,24 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     while (first < slots && !(first ? record->more_targets[first - 1] : record->target))
         ++first;
     const bool has_color = first < slots;
-    if (!has_color && !record->depth_target && !record->feedback[0].address)
+    if (!has_color && !record->depth_target && !record->feedback[0].address) {
+        if (execute && (tracing || nvn_replay_error_log)) {
+            PokopiaVkProgramStage stage[2] = {0};
+            for (unsigned i = 0; i < 2; ++i) {
+                NvnFrontProgramInfo program;
+                if (record->program[i] && get_program(config->front, device, record->program[i], &program))
+                    pokopia_vk_program_stage(program.native, i, &stage[i]);
+            }
+            if (tracing || replay_diagnostic(DIAG_ATTACHMENT, stage[1].hash, record->state.instance_count))
+                fprintf(tracing ? nvn_replay_trace_log : nvn_replay_error_log,
+                        "NVN missing attachment vs=%s fs=%s vp=%gx%g n=%u indices=%u instances=%u first=%u\n",
+                        stage[0].hash ? stage[0].hash : "-", stage[1].hash ? stage[1].hash : "-",
+                        (double)record->state.viewport.width, (double)record->state.viewport.height,
+                        record->state.vertex_count, record->state.index_count, record->state.instance_count,
+                        record->state.first_instance);
+        }
         GENERIC_SKIP("general draw: no usable attachment in current pass");
+    }
     if (has_color && record->unsupported_color)
         GENERIC_SKIP("general draw: logic op or alpha test enabled");
     if (has_color && !record->program[NVN_SHADER_FRAGMENT])
