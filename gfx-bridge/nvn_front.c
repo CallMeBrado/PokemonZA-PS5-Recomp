@@ -2872,6 +2872,9 @@ static bool pure_offset(uint32_t offset)
     case MULTISAMPLE_SET_DITHER: case MULTISAMPLE_SET_SAMPLES: case MULTISAMPLE_SET_RASTER_SAMPLES:
     case MULTISAMPLE_GET_ENABLE: case MULTISAMPLE_GET_ALPHA: case MULTISAMPLE_GET_DITHER:
     case MULTISAMPLE_GET_SAMPLES: case MULTISAMPLE_GET_RASTER_SAMPLES:
+    /* Optional coverage/sample-location settings return fixed defaults. */
+    case 0x5EC990: case 0x5EC9F0: case 0x5ECA20: case 0x5EC9C0: case 0x5ECB20: case 0x5ECA50: case 0x5ECAF0:
+    case 0x5EC9B0: case 0x5ECA10: case 0x5ECA40: case 0x5EC9E0: case 0x5ECA70: case 0x5ECB10:
         return true;
     default:
         return false;
