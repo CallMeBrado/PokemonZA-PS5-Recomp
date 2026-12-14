@@ -4252,7 +4252,8 @@ static bool execute_nvn_draw_generic(void *opaque, const PokopiaGenericDraw *dra
             continue;
         result = pokopia_live_texture_prepare_sample(&texture_upload, sample->guest_info);
         if (result == VK_SUCCESS && sample->binding == 129 && sample->texture == sample->guest_info->native &&
-            draw->fragment_shader.hash && !strcmp(draw->fragment_shader.hash, "5a8f1fe62a695f77"))
+            draw->fragment_shader.hash && (!strcmp(draw->fragment_shader.hash, "5a8f1fe62a695f77") ||
+                                           !strcmp(draw->fragment_shader.hash, "04f10c14cdf29cfe")))
             result = pokopia_live_texture_prepare_identity_lut(&texture_upload, sample->guest_info);
     }
     const uint64_t prepare_end = timed ? stat_now_ns() : 0;
