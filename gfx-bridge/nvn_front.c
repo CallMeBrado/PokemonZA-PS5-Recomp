@@ -184,7 +184,7 @@ typedef struct Pool {
     struct Pool *next;
     uint64_t address;
     NvnFrontPoolConfig config;
-    size_t texture_uses;
+    size_t references; /* address list, buffers and textures */
 } Pool;
 
 typedef struct {
@@ -194,7 +194,7 @@ typedef struct {
 
 typedef struct Buffer {
     struct Buffer *next;
-    const Pool *pool;
+    Pool *pool;
     uint64_t address, offset, size;
 } Buffer;
 
@@ -255,7 +255,6 @@ struct NvnFront {
     PoolIndexEntry *pool_index;
     size_t pool_index_count, pool_index_capacity;
     bool pool_index_disabled;
-    Buffer *buffers;
     Texture *textures;
     Sampler *samplers;
     DescriptorPool *descriptor_pools;
@@ -270,7 +269,7 @@ struct NvnFront {
      * program list: ~14% of the render thread's host time while turning. */
     Program *program_buckets[4096];
     uint64_t program_misses[512]; /* R76: addresses known not to be programs (+1) */
-    Buffer *buffer_cache[8192]; /* R74: same for buffers */
+    Buffer *buffer_buckets[16384];
     Texture *texture_buckets[16384]; /* R80 */
     Texture *pending_destroy; /* R80: released during a shared call; destroyed later */
 };
@@ -330,13 +329,6 @@ static Pool **find_pool(Pool **list, uint64_t address)
     return list;
 }
 
-static Buffer **find_buffer(Buffer **list, uint64_t address)
-{
-    while (*list && (*list)->address != address)
-        list = &(*list)->next;
-    return list;
-}
-
 static __attribute__((unused)) Texture **find_texture(Texture **list, uint64_t address)
 {
     while (*list && (*list)->address != address)
@@ -382,25 +374,21 @@ static size_t cache_slot(uint64_t address, size_t slots)
     return (size_t)(((address >> 3) * UINT64_C(0x9e3779b97f4a7c15)) >> 40) & (slots - 1);
 }
 
-static Buffer *lookup_buffer(NvnFront *front, uint64_t address)
+/* Creation and finalization are frequent during camera turns. Index
+ * all live buffers, including collisions, to keep those paths bounded
+ * by a bucket and make concurrent lookups read-only. */
+static Buffer **find_buffer(NvnFront *front, uint64_t address)
 {
-    Buffer **slot = &front->buffer_cache[cache_slot(address, sizeof front->buffer_cache / sizeof *slot)];
-    /* R79: recording threads and the replay worker look up concurrently; the
-     * slot is read once so a racing fill cannot swap it after the check. */
-    Buffer *hit = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    if (hit && hit->address == address)
-        return hit;
-    Buffer *buffer = *find_buffer(&front->buffers, address);
-    if (buffer)
-        *slot = buffer;
-    return buffer;
+    const size_t count = sizeof front->buffer_buckets / sizeof front->buffer_buckets[0];
+    Buffer **link = &front->buffer_buckets[cache_slot(address, count)];
+    while (*link && (*link)->address != address)
+        link = &(*link)->next;
+    return link;
 }
 
-static void forget_buffer(NvnFront *front, uint64_t address)
+static Buffer *lookup_buffer(NvnFront *front, uint64_t address)
 {
-    Buffer **slot = &front->buffer_cache[cache_slot(address, sizeof front->buffer_cache / sizeof *slot)];
-    if (*slot && (*slot)->address == address)
-        *slot = NULL;
+    return *find_buffer(front, address);
 }
 
 static Texture *lookup_texture(NvnFront *front, uint64_t address)
@@ -809,7 +797,7 @@ static NvnFrontReplyKind initialize_pool(NvnFront *front, uint64_t x[32])
     /* Guest bytes remain the canonical CPU backing. Replay resolves the guest
      * buffer address to the pool and stages only ranges that it consumes. */
     config.flags = normalize_pool_flags(config.flags);
-    *pool = (Pool){ .next = front->pools, .address = x[0], .config = config };
+    *pool = (Pool){ .next = front->pools, .address = x[0], .config = config, .references = 1 };
     memset(object, 0, POOL_BYTES);
     front->pools = pool;
     index_pool(front, pool);
@@ -817,11 +805,20 @@ static NvnFrontReplyKind initialize_pool(NvnFront *front, uint64_t x[32])
     return NVN_FRONT_HANDLED;
 }
 
+/* Finalization unlinks the guest address immediately. If Z-A recycles
+ * that address while old objects remain live, they retain the original
+ * backing record until the last buffer or deferred texture goes away. */
+static void release_pool(Pool *pool)
+{
+    if (!--pool->references)
+        free(pool);
+}
+
 static void remove_pool(Pool **link)
 {
     Pool *pool = *link;
     *link = pool->next;
-    free(pool);
+    release_pool(pool);
 }
 
 static NvnFrontReplyKind sync_pool_range(const NvnFront *front, const NvnFrontPoolConfig *pool,
@@ -844,24 +841,10 @@ static NvnFrontReplyKind pool_operation(NvnFront *front, uint32_t offset, uint64
         return NVN_FRONT_INVALID_GUEST;
     switch (offset) {
     case POOL_FINALIZE: {
-        /* Z-A finalizes pools that textures, buffers or descriptor pools still name (NVN leaves those objects
-         * unusable). Such a pool leaves the lookups but its record is kept, so the objects pointing at it stay
-         * valid; a pool with no users is freed as before. */
-        bool referenced = pool->texture_uses != 0;
-        for (const DescriptorPool *descriptors = front->descriptor_pools; !referenced && descriptors;
-             descriptors = descriptors->next)
-            referenced = descriptors->info.memory_pool == x[0];
-        for (const Buffer *buffer = front->buffers; !referenced && buffer; buffer = buffer->next)
-            referenced = buffer->pool == pool;
-        for (unsigned i = 0; !referenced && i < COMMAND_BUCKETS; ++i)
-            for (const CommandBuffer *c = front->command_buffers[i]; !referenced && c; c = c->next)
-                referenced = c->info.command_pool == x[0];
+        /* Only buffers and textures retain a Pool pointer. Descriptor
+         * pools and encoders keep the guest address by value. */
         unindex_pool(front, pool);
-        if (referenced) {
-            *link = pool->next;   /* unlinked, not freed */
-        } else {
-            remove_pool(link);
-        }
+        remove_pool(link);
         break;
     }
     case POOL_MAP:
@@ -922,7 +905,7 @@ static NvnFrontReplyKind initialize_buffer(NvnFront *front, uint64_t x[32])
     const uint64_t pool_address = read64(builder + BUFFER_POOL);
     const uint64_t offset = read64(builder + BUFFER_OFFSET);
     const uint64_t size = read64(builder + BUFFER_SIZE);
-    const Pool *pool = *find_pool(&front->pools, pool_address);
+    Pool *pool = *find_pool(&front->pools, pool_address);
     if (!pool || device != pool->config.device)
         return NVN_FRONT_INVALID_GUEST;
     if (offset > pool->config.size || size > pool->config.size - offset) {
@@ -933,7 +916,7 @@ static NvnFrontReplyKind initialize_buffer(NvnFront *front, uint64_t x[32])
     if (size && x[0] < storage + size && storage < x[0] + BUFFER_BYTES)
         return NVN_FRONT_INVALID_GUEST;
 
-    Buffer **link = find_buffer(&front->buffers, x[0]);
+    Buffer **link = find_buffer(front, x[0]);
     Buffer *buffer = *link;
     if (!buffer) {
         buffer = calloc(1, sizeof *buffer);
@@ -944,6 +927,9 @@ static NvnFrontReplyKind initialize_buffer(NvnFront *front, uint64_t x[32])
         *link = buffer;
     }
     buffer->address = x[0];
+    ++pool->references;
+    if (buffer->pool)
+        release_pool(buffer->pool);
     buffer->pool = pool;
     buffer->offset = offset;
     buffer->size = size;
@@ -961,6 +947,7 @@ static void remove_buffer(Buffer **link)
 {
     Buffer *buffer = *link;
     *link = buffer->next;
+    release_pool(buffer->pool);
     free(buffer);
 }
 
@@ -978,10 +965,9 @@ static NvnFrontReplyKind buffer_operation(NvnFront *front, uint32_t offset, uint
     if (nvn_front_lock_free)
         return NVN_FRONT_BOUNDARY; /* redone under the lock */
     if (offset == BUFFER_FINALIZE) {
-        Buffer **link = find_buffer(&front->buffers, x[0]);
+        Buffer **link = find_buffer(front, x[0]);
         if (!*link)
             return NVN_FRONT_INVALID_GUEST;
-        forget_buffer(front, x[0]);
         remove_buffer(link);
         uint8_t *object = write_guest(front, x[0], BUFFER_BYTES);
         if (object)
@@ -1144,7 +1130,7 @@ static void release_texture(NvnFront *front, Texture *texture)
         front->pending_destroy = texture;
         return;
     }
-    --texture->pool->texture_uses;
+    release_pool(texture->pool);
     front->config.texture_destroy(front->config.backend_opaque, texture->info.native);
     free(texture);
 }
@@ -1154,7 +1140,7 @@ static void destroy_pending_textures(NvnFront *front)
     while (front->pending_destroy) {
         Texture *texture = front->pending_destroy;
         front->pending_destroy = texture->pending_next;
-        --texture->pool->texture_uses;
+        release_pool(texture->pool);
         front->config.texture_destroy(front->config.backend_opaque, texture->info.native);
         free(texture);
     }
@@ -1210,7 +1196,7 @@ static NvnFrontReplyKind initialize_texture(NvnFront *front, uint64_t x[32])
     }
 
     /* Reinitialization replaces the live object only after the new backing is accepted. */
-    ++pool->texture_uses;
+    ++pool->references;
     *texture = (Texture){ .pool = pool, .references = 1, .address = x[0], .info = info };
     if (old) {
         unlink_texture(front, old);
@@ -3265,10 +3251,12 @@ void nvn_front_destroy(NvnFront *front)
         finalize(front, &front->syncs, front->config.sync_destroy);
     while (front->samplers)
         remove_sampler(&front->samplers);
-    while (front->buffers)
-        remove_buffer(&front->buffers);
+    for (size_t i = 0; i < sizeof front->buffer_buckets / sizeof front->buffer_buckets[0]; ++i)
+        while (front->buffer_buckets[i])
+            remove_buffer(&front->buffer_buckets[i]);
     while (front->descriptor_pools)
         remove_descriptor_pool(front, &front->descriptor_pools);
+    destroy_pending_textures(front);
     free(front->pool_index);
     while (front->pools)
         remove_pool(&front->pools);
