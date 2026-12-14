@@ -649,12 +649,10 @@ bool pokopia_vk_program_require_stage(const PokopiaVkProgram *program, NvnShader
     return false;
 }
 
-/* Z-A's fullscreen triangle exports location 0.xy. The deferred pass
- * divides by location 0.w, which the translated vertex shader leaves
- * undefined. Supply the missing homogeneous coordinate before returning.
- * Only accept the simple, single-return vec4 output used by this shader.
- * The original fragment stage then handles lighting, shadows and fog. */
-static uint32_t *spirv_screen_w(const uint32_t *src, size_t count, size_t *new_count)
+/* Z-A's deferred pass divides by location 0.w, and the station glow
+ * multiplies opacity by 4.w. Both translated vertex shaders leave that
+ * component undefined. Supply one only when W is unwritten. */
+static uint32_t *spirv_default_w(const uint32_t *src, size_t count, unsigned location, size_t *new_count)
 {
     enum { TYPE_INT = 21, TYPE_FLOAT = 22, TYPE_VECTOR = 23, TYPE_POINTER = 32,
            CONSTANT = 43, VARIABLE = 59, STORE = 62, ACCESS = 65, DECORATE = 71,
@@ -663,13 +661,13 @@ static uint32_t *spirv_screen_w(const uint32_t *src, size_t count, size_t *new_c
         return NULL;
     uint32_t loc = 0, f32 = 0, i32 = 0, vec4 = 0, scalar_ptr = 0, vector_ptr = 0;
     uint32_t output = 0, one = 0, three = 0;
-    size_t end = 0;
+    size_t end = 0, entry = 0;
     for (size_t i = 5; i < count;) {
         const uint32_t *w = src + i;
         const uint32_t n = w[0] >> 16, op = w[0] & 0xffffu;
         if (!n || n > count - i)
             return NULL;
-        if (op == DECORATE && n == 4 && w[2] == LOCATION && !w[3])
+        if (op == DECORATE && n == 4 && w[2] == LOCATION && w[3] == location)
             loc = w[1];
         if (op == TYPE_FLOAT && n == 3 && w[2] == 32)
             f32 = w[1];
@@ -691,13 +689,21 @@ static uint32_t *spirv_screen_w(const uint32_t *src, size_t count, size_t *new_c
         if (output && ((op == ACCESS && n >= 5 && w[3] == output && w[4] == three) ||
                        (op == STORE && n >= 3 && w[1] == output)))
             return NULL;
+        /* The particle shader has early returns. Initialize in the entry
+         * block after the function-local variable declarations. */
+        if (op == 248 && n == 2 && !entry) /* OpLabel */
+            entry = i + n;
+        else if (i == entry && op == VARIABLE)
+            entry += n;
         if (op == RETURN) {
-            if (end || n != 1)
+            if ((!location && end) || n != 1)
                 return NULL;
             end = i;
         }
         i += n;
     }
+    if (location && end)
+        end = entry;
     if (!end || !output || !scalar_ptr || !one || !three)
         return NULL;
     const uint32_t id = src[3];
@@ -771,16 +777,18 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
             guarded_count = count;
         }
     }
-    if (stage == NVN_SHADER_VERTEX && !strcmp(linked->hash, "66765f6f1c05da6b")) {
+    const bool particle_w = !strcmp(linked->hash, "3ce33b8eeb056ddc");
+    if (stage == NVN_SHADER_VERTEX && (particle_w || !strcmp(linked->hash, "66765f6f1c05da6b"))) {
         size_t count;
-        uint32_t *fixed = spirv_screen_w(guarded ? guarded : cached.words,
-                                         guarded ? guarded_count : cached.word_count, &count);
+        uint32_t *fixed = spirv_default_w(guarded ? guarded : cached.words,
+                                         guarded ? guarded_count : cached.word_count, particle_w ? 4 : 0, &count);
         if (fixed) {
             free(guarded);
             guarded = fixed;
             guarded_count = count;
             if (program->log)
-                fputs("Z-A fullscreen vertex output W initialized for deferred lighting\n", program->log);
+                fputs(particle_w ? "Z-A particle vertex opacity initialized\n" :
+                                   "Z-A fullscreen vertex output W initialized for deferred lighting\n", program->log);
         }
     }
     const VkShaderModuleCreateInfo create_info = {

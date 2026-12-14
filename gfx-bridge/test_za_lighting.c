@@ -110,16 +110,30 @@ int main(void)
     };
     const size_t n = sizeof words / sizeof words[0];
     size_t count = 0;
-    assert(!spirv_screen_w(words, n - 2, &count));
-    uint32_t *out = spirv_screen_w(words, n, &count);
+    assert(!spirv_default_w(words, n - 2, 0, &count));
+    uint32_t *out = spirv_default_w(words, n, 0, &count);
     assert(out && count == n + 8 && out[3] == 21);
     const uint32_t tail[] = {0x50041, 9, 20, 15, 12, 0x3003e, 20, 14, 0x100fd, 0x10038};
     assert(!memcmp(out + n - 2, tail, sizeof tail));
-    assert(!spirv_screen_w(out, count, &count));
+    assert(!spirv_default_w(out, count, 0, &count));
+    free(out);
+    /* Particle inputs can share the output location. Write W after
+     * function-local declarations and before either exit path. */
+    uint32_t particle[80];
+    memcpy(particle, words, (n - 2) * 4);
+    particle[8] = 4;
+    const uint32_t body[] = {0x200f8, 17, 0x4003b, 8, 18, 7, 0x100fd, 0x200f8, 19, 0x100fd, 0x10038};
+    memcpy(particle + n - 2, body, sizeof body);
+    const size_t pn = n - 2 + sizeof body / sizeof *body;
+    assert(!spirv_default_w(particle, pn, 0, &count));
+    out = spirv_default_w(particle, pn, 4, &count);
+    assert(out && count == pn + 8);
+    assert(!memcmp(out + n - 2 + 6, tail, 8 * sizeof *tail));
+    assert(!spirv_default_w(out, count, 4, &count));
     free(out);
     words[8] = 1; /* location 1 */
-    assert(!spirv_screen_w(words, n, &count));
+    assert(!spirv_default_w(words, n, 0, &count));
     words[5] = 0; /* zero-length instruction */
-    assert(!spirv_screen_w(words, n, &count));
-    puts("Z-A visibility, instance base and homogeneous screen coordinate passed");
+    assert(!spirv_default_w(words, n, 0, &count));
+    puts("Z-A visibility, instance base screen W and particle opacity passed");
 }
