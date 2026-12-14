@@ -1375,7 +1375,8 @@ static VkResult generic_upload(const PokopiaVkAdapter *adapter, const DrawFuncti
         work->index_offset += place;
     const VkBufferCreateInfo buffer_info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = create_bytes, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     };
     VkResult result = VK_SUCCESS;
     if (generic_shared.buffer) {
@@ -2864,14 +2865,24 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
         generic_guest_import(adapter, &fn);
     bool storage_direct = c->storage_count > 0;
     const size_t storage_align = limits->minStorageBufferOffsetAlignment ? (size_t)limits->minStorageBufferOffsetAlignment : 16;
+    /* Maxwell may expose read-only uniforms through storage descriptors.
+     * Snapshot those with the regular uniforms. Only writable outputs need
+     * guest memory imports to keep a dispatch in the GPU batch. */
     for (uint32_t i = 0; i < c->storage_count && storage_direct; ++i)
-        /* Keep uniform inputs isolated from shader writes, even on an imported heap. */
-        storage_direct = c->storage[i].writeback &&
-                         generic_guest_bind(c->storage[i].writeback, c->storage[i].bytes, storage_align, false,
-                                            &direct_buffers[i], &direct_offsets[i]);
+        if (c->storage[i].writeback)
+            storage_direct = generic_guest_bind(c->storage[i].writeback, c->storage[i].bytes, storage_align, false,
+                                                &direct_buffers[i], &direct_offsets[i]);
     if (storage_direct) {
-        /* These descriptors refer to the imported windows, not the batch arena. */
+        /* Pack just the snapshots. Leave the original full layout intact
+         * until all writable ranges have passed the import checks. */
         bytes = offsets[1 + c->uniform_count];
+        for (uint32_t i = 0; i < c->storage_count; ++i) {
+            if (c->storage[i].writeback)
+                continue;
+            const unsigned k = 1 + c->uniform_count + i;
+            offsets[k] = generic_align(bytes, storage_align);
+            bytes = offsets[k] + sizes[k];
+        }
     } else if (c->storage_count) {
         /* The fallback reads guest bytes on the CPU before copying them to the arena. */
         const VkResult waited = generic_batch_submit(true);
@@ -2885,7 +2896,8 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
         const size_t arena_align = uniform_align > 256 ? uniform_align : 256;
         const VkDeviceSize first = generic_align(SUPPORT_BUFFER_BYTES, arena_align);
         const VkDeviceSize at = generic_align((size_t)generic_batch.arena_used, arena_align);
-        if (!generic_shared.buffer || generic_shared.device != device || first + at + bytes > half ||
+        if (!generic_shared.buffer || !generic_shared.coherent || generic_shared.device != device ||
+            (half * generic_slot + first + at) % storage_align || first + at + bytes > half ||
             generic_slots[generic_slot].compute_count >= COMPUTE_PER_BATCH || !generic_sync_procs(adapter)) {
             slot_resources = false;
         } else {
@@ -2978,8 +2990,8 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
                 memcpy(mapped + offsets[1 + i], c->uniforms[i].data.data,
                        c->uniforms[i].data.bytes < sizes[1 + i] ? c->uniforms[i].data.bytes : sizes[1 + i]);
         }
-        for (uint32_t i = 0; i < c->storage_count && !storage_direct; ++i)
-            if (c->storage[i].bytes)
+        for (uint32_t i = 0; i < c->storage_count; ++i)
+            if ((!storage_direct || !c->storage[i].writeback) && c->storage[i].bytes)
                 memcpy(mapped + offsets[1 + c->uniform_count + i], c->storage[i].data, c->storage[i].bytes);
     }
 
@@ -3110,8 +3122,9 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
         for (uint32_t i = 0; i < range_count; ++i)
             buffers[i] = (VkDescriptorBufferInfo){arena, offsets[i], sizes[i]};
         for (uint32_t i = 0; i < c->storage_count && storage_direct; ++i)
-            buffers[1 + c->uniform_count + i] = (VkDescriptorBufferInfo){direct_buffers[i], direct_offsets[i],
-                                                                        c->storage[i].bytes};
+            if (c->storage[i].writeback)
+                buffers[1 + c->uniform_count + i] = (VkDescriptorBufferInfo){
+                    direct_buffers[i], direct_offsets[i], c->storage[i].bytes};
         for (uint32_t i = 0; i <= c->uniform_count; ++i)
             writes[count++] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0], .dstBinding = uniform_bindings[i].binding,
