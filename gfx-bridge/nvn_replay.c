@@ -129,16 +129,23 @@ typedef struct {
 } PassTargets;
 
 typedef struct {
+    BufferRange range;
+    uint32_t stage, slot;
+} UniformBinding;
+
+typedef struct {
     PassTargets targets;
     float viewport[4], depth_range[2];
     int32_t scissor[4];
     bool targets_set, viewport_set, depth_range_set, scissor_set;
     unsigned draws, bound, rebound, with_depth;
+    BufferRange uniforms[NVN_SHADER_COMPUTE + 1][UNIFORM_BUFFERS];
+    uint32_t uniform_mask[NVN_SHADER_COMPUTE + 1];
 } PassState;
 
 typedef enum {
     OP_COPY, OP_CLEAR, OP_DEPTH_CLEAR, OP_DRAW, OP_DISPATCH, OP_SYNC, OP_TIMESTAMP, OP_COPY_TEXTURE,
-    OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE, OP_PACKED_DRAW,
+    OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE, OP_UNIFORM, OP_PACKED_DRAW,
 } OperationKind;
 
 typedef struct {
@@ -154,6 +161,7 @@ typedef struct {
         TextureCopy copy_texture;
         TextureBufferCopy copy_to_buffer;
         PassTargets targets;
+        UniformBinding binding;
         float viewport[4], depth_range[2];
         int32_t scissor[4];
     } data;
@@ -286,6 +294,7 @@ static size_t operation_payload_size(OperationKind kind)
         [OP_VIEWPORT] = sizeof(float[4]),
         [OP_SCISSOR] = sizeof(int32_t[4]),
         [OP_DEPTH_RANGE] = sizeof(float[2]),
+        [OP_UNIFORM] = sizeof(UniformBinding),
     };
     return (unsigned)kind < sizeof sizes / sizeof sizes[0] ? sizes[kind] : 0;
 }
@@ -1478,6 +1487,30 @@ static NvnFrontReplyKind bind_image(NvnReplay *replay, const uint64_t x[32])
     return NVN_FRONT_HANDLED;
 }
 
+/* Record explicit unbinds as well. A secondary list may be reused with
+ * several sets of constants. Only a missing setter can use the snapshot.
+ * Treat an array as one transaction if a memory callback requests a retry. */
+static bool record_uniform_ranges(NvnReplay *replay, Recording *r, unsigned stage, unsigned first,
+                                  const BufferRange *ranges, unsigned count, size_t commands, size_t controls)
+{
+    const size_t used = r->used, entries = r->count, last = r->last_size;
+    Operation op = {.kind = OP_UNIFORM};
+    op.data.binding.stage = stage;
+    for (unsigned i = 0; i < count; ++i) {
+        op.data.binding.slot = first + i;
+        op.data.binding.range = ranges[i];
+        if (!append_operation(replay, r, &op))
+            goto rollback;
+    }
+    if (charge_recording(replay, r, commands, controls))
+        return true;
+rollback:
+    r->used = used;
+    r->count = entries;
+    r->last_size = last;
+    return false;
+}
+
 static NvnFrontReplyKind bind_compute_buffer(NvnReplay *replay, Recording *recording,
                                             const uint64_t x[32], bool uniform)
 {
@@ -1489,7 +1522,11 @@ static NvnFrontReplyKind bind_compute_buffer(NvnReplay *replay, Recording *recor
         return NVN_FRONT_INVALID_GUEST;
     /* Both SDK compute binds reserve 20 inline command bytes or a
        24-byte control record. The native packets carry a 32-bit size. */
-    if (!charge_recording(replay, recording, encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 20 : 0, encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 0 : 24))
+    const BufferRange range = {x[3], (size_t)x[4]};
+    const size_t cmd = encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 20 : 0;
+    const size_t ctl = cmd ? 0 : 24;
+    if (uniform ? !record_uniform_ranges(replay, recording, NVN_SHADER_COMPUTE, slot, &range, 1, cmd, ctl) :
+                  !charge_recording(replay, recording, cmd, ctl))
         return NVN_FRONT_BOUNDARY;
     BufferRange *slots = uniform ? recording->uniform[NVN_SHADER_COMPUTE] : recording->compute_storage;
     slots[slot] = (BufferRange){x[3], (size_t)x[4]};
@@ -1579,9 +1616,11 @@ static NvnFrontReplyKind bind_buffers(NvnReplay *replay, const uint64_t x[32], b
         if (args[2] > SIZE_MAX)
             return NVN_FRONT_INVALID_GUEST;
         const size_t bytes = uniform ? (args[2] ? 20 : 12) : 24;
-        if (!charge_recording(replay, recording, bytes, 0))
+        const BufferRange range = {args[1], (size_t)args[2]};
+        if (uniform ? !record_uniform_ranges(replay, recording, stage, first, &range, 1, bytes, 0) :
+                      !charge_recording(replay, recording, bytes, 0))
             return NVN_FRONT_BOUNDARY;
-        bindings[first] = (BufferRange){args[1], (size_t)args[2]};
+        bindings[first] = range;
         if (uniform)
             replay->inherit.uniform[stage][first] = bindings[first];
         return NVN_FRONT_HANDLED;
@@ -1589,7 +1628,7 @@ static NvnFrontReplyKind bind_buffers(NvnReplay *replay, const uint64_t x[32], b
     const uint8_t *ranges = replay->config.read_guest(replay->config.opaque, args[2], count * 16u);
     if (!ranges)
         return NVN_FRONT_INVALID_GUEST;
-    BufferRange pending[VERTEX_BUFFERS];
+    BufferRange pending[VERTEX_BUFFERS > UNIFORM_BUFFERS ? VERTEX_BUFFERS : UNIFORM_BUFFERS];
     for (uint32_t i = 0; i < count; ++i) {
         uint64_t address, size;
         memcpy(&address, ranges + i * 16u, sizeof address);
@@ -1598,7 +1637,8 @@ static NvnFrontReplyKind bind_buffers(NvnReplay *replay, const uint64_t x[32], b
             return NVN_FRONT_INVALID_GUEST;
         pending[i] = (BufferRange){address, (size_t)size};
     }
-    if (!charge_recording(replay, recording, 8 + (uniform ? 8 : 16) * count, 0))
+    if (uniform ? !record_uniform_ranges(replay, recording, stage, first, pending, count, 8 + 8 * count, 0) :
+                  !charge_recording(replay, recording, 8 + 16 * count, 0))
         return NVN_FRONT_BOUNDARY;
     memcpy(bindings + first, pending, count * sizeof pending[0]);
     if (uniform)
@@ -3818,8 +3858,12 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                     if (cb - 3 >= GENERIC_UNIFORM_SLOTS || draw.uniform_count >= POKOPIA_GENERIC_UNIFORMS)
                         GENERIC_SKIP("general draw: uniform slot out of range");
                     const PokopiaLiveDrawSpan span = draw_span(config, device, record->uniforms[stage][cb - 3]);
-                    if (!span.data)
+                    if (!span.data) {
+                        TRACE("uniform miss vs=%s fs=%s stage=%u slot=%u bytes=%zu\n", stages[0].hash,
+                              stage_count == 2 ? stages[1].hash : "-", (unsigned)stage, (unsigned)cb - 3,
+                              record->uniforms[stage][cb - 3].size);
                         GENERIC_SKIP("general draw: uniform buffer not bound");
+                    }
                     vertex_uniform[draw.uniform_count] = stage == NVN_SHADER_VERTEX;
                     draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){item->binding, span};
                 }
@@ -3888,8 +3932,12 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                     if (cb - 3 >= GENERIC_UNIFORM_SLOTS || draw.uniform_count >= POKOPIA_GENERIC_UNIFORMS)
                         GENERIC_SKIP("general draw: uniform slot out of range");
                     const PokopiaLiveDrawSpan span = draw_span(config, device, record->uniforms[stage][cb - 3]);
-                    if (!span.data)
+                    if (!span.data) {
+                        TRACE("uniform miss vs=%s fs=%s stage=%u slot=%u bytes=%zu\n", stages[0].hash,
+                              stage_count == 2 ? stages[1].hash : "-", (unsigned)stage, (unsigned)cb - 3,
+                              record->uniforms[stage][cb - 3].size);
                         GENERIC_SKIP("general draw: uniform buffer not bound");
+                    }
                     vertex_uniform[draw.uniform_count] = stage == NVN_SHADER_VERTEX;
                     draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){binding, span};
                 }
@@ -5208,6 +5256,17 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             payload = sizeof decoded;
             kind = OP_DRAW;
         }
+        if (kind == OP_UNIFORM) {
+            UniformBinding b;
+            memcpy(&b, data, sizeof b);
+            if (b.stage > NVN_SHADER_COMPUTE || b.slot >= UNIFORM_BUFFERS)
+                return NVN_FRONT_BOUNDARY;
+            if (execute) {
+                pass->uniforms[b.stage][b.slot] = b.range;
+                pass->uniform_mask[b.stage] |= 1u << b.slot;
+            }
+            continue;
+        }
         if (kind >= OP_TARGETS && kind <= OP_DEPTH_RANGE) {
             if (execute)
                 update_pass(pass, kind, data);
@@ -5224,6 +5283,12 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             Draw resolved;
             memcpy(&resolved, data, sizeof resolved);
             bind_pass(pass, &resolved);
+            for (unsigned stage = 0; stage < 2; ++stage)
+                for (uint32_t m = pass->uniform_mask[stage]; m; m &= m - 1) {
+                    const unsigned slot = __builtin_ctz(m);
+                    if (slot < GENERIC_UNIFORM_SLOTS)
+                        resolved.uniforms[stage][slot] = pass->uniforms[stage][slot];
+                }
             result = run_draw(replay, device, &resolved, true);
         } else if (draw && (flags & (1u << 21))) {
             result = run_draw(replay, device, (const Draw *)data, execute);
@@ -5231,6 +5296,11 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             Operation operation;
             operation.kind = kind;
             memcpy(&operation.data, data, payload);
+            if (execute && kind == OP_DISPATCH && operation.data.dispatch.generic)
+                for (uint32_t m = pass->uniform_mask[NVN_SHADER_COMPUTE]; m; m &= m - 1) {
+                    const unsigned slot = __builtin_ctz(m);
+                    operation.data.dispatch.uniforms[slot] = pass->uniforms[NVN_SHADER_COMPUTE][slot];
+                }
             result = run_operation(replay, device, &operation, execute);
         }
         if (timed)
