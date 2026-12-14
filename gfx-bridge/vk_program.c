@@ -309,6 +309,102 @@ done:
     return result;
 }
 
+/* The translated visibility kernels can evaluate one atomic reservation
+ * twice. The first result goes to a temporary, then the expression is
+ * repeated for its signed bitcast. That doubles indirect counts and leaves
+ * holes in the compacted instance list. Check both expression trees in the
+ * same block, including their external inputs, before reusing the result. */
+static bool same_reservation(const uint32_t *a, const uint32_t *b, size_t words)
+{
+    uint32_t left[10], right[10];
+    unsigned ids = 0;
+    for (size_t i = 0; i < words;) {
+        const unsigned n = a[i] >> 16;
+        if (n < 4 || n > words - i || ids >= 10 || a[i] != b[i] || a[i + 1] != b[i + 1])
+            return false;
+        switch (a[i]) {
+        case 0x4003d: /* Load */
+        case 0x50080: /* IAdd */
+        case 0x500c2: /* ShiftRightLogical */
+        case 0x500c4: /* ShiftLeftLogical */
+        case 0x60041: /* AccessChain */
+        case 0x50153: /* GroupNonUniformBallot */
+        case 0x50051: /* CompositeExtract */
+        case 0x4007c: /* Bitcast */
+        case 0x400cd: /* BitCount */
+            break;
+        case 0x700ea: /* AtomicIAdd */
+            if (i + n != words)
+                return false;
+            break;
+        default:
+            return false;
+        }
+        for (unsigned j = 3; j < n; ++j) {
+            uint32_t operand = a[i + j];
+            if (!(a[i] == 0x50051 && j == 4)) { /* component is a literal */
+                for (unsigned k = 0; k < ids; ++k)
+                    if (left[k] == operand) {
+                        operand = right[k];
+                        break;
+                    }
+            }
+            if (operand != b[i + j])
+                return false;
+        }
+        left[ids] = a[i + 2];
+        right[ids++] = b[i + 2];
+        i += n;
+    }
+    return true;
+}
+
+static uint32_t *spirv_visibility(const uint32_t *src, size_t count, unsigned expected)
+{
+    if (!src || count < 5 || src[0] != 0x07230203u || !expected)
+        return NULL;
+    uint32_t *out = NULL;
+    size_t first = 0, history[20] = {0}, index = 0, previous = 0;
+    unsigned fixes = 0;
+    for (size_t i = 5; i < count;) {
+        const size_t n = src[i] >> 16;
+        if (!n || n > count - i)
+            goto reject;
+        if (src[i] == 0x700ea) {
+            /* Store of the first reservation, then 5-9 pure instructions
+             * recomputing the address and increment, then the second add. */
+            if (first && index - previous >= 7 && index - previous <= 11 &&
+                src[first + 7] == 0x3003e && src[first + 9] == src[first + 2] &&
+                count - i >= 11 && src[i + 7] == 0x4007c && src[i + 10] == src[i + 2]) {
+                const size_t steps = index - previous - 2;
+                const size_t start = history[(previous - steps) % 20];
+                if (previous >= steps && first - start == i - (first + 10) &&
+                    same_reservation(src + start, src + first + 10, i - first - 3)) {
+                    if (!out) {
+                        out = malloc(count * sizeof *out);
+                        if (!out)
+                            return NULL;
+                        memcpy(out, src, count * sizeof *out);
+                    }
+                    out[i] = 0x40053; /* OpCopyObject and three OpNops */
+                    out[i + 3] = src[first + 2];
+                    out[i + 4] = out[i + 5] = out[i + 6] = 0x10000;
+                    ++fixes;
+                }
+            }
+            first = i;
+            previous = index;
+        }
+        history[index++ % 20] = i;
+        i += n;
+    }
+    if (fixes == expected)
+        return out;
+reject:
+    free(out);
+    return NULL;
+}
+
 /* Maxwell instance IDs arrive as InstanceIndex - BaseInstance + c0[0x644].
  * The last addend is firstInstance, which is GPU-written for indirect draws.
  * Use Vulkan's BaseInstance for it. Only change the exact SSA chain and
@@ -610,6 +706,19 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
         fprintf(program->log, "NVN SPIR-V patched key=%s stage=%u words %zu -> %zu\n", linked->hash, (unsigned)stage,
                 cached.word_count, guarded_count);
         fflush(program->log);
+    }
+    if (stage == NVN_SHADER_COMPUTE) {
+        const unsigned pairs = !strcmp(linked->hash, "3003b4e9a2f98ebd") ? 6 :
+            (!strcmp(linked->hash, "5b01aa100b64f5f1") || !strcmp(linked->hash, "5c32e6da7958e4b8")) ? 7 : 0;
+        const size_t count = guarded ? guarded_count : cached.word_count;
+        uint32_t *fixed = spirv_visibility(guarded ? guarded : cached.words, count, pairs);
+        if (fixed) {
+            free(guarded);
+            guarded = fixed;
+            guarded_count = count;
+            if (program->log)
+                fprintf(program->log, "Z-A visibility %s reused %u atomic reservations\n", linked->hash, pairs);
+        }
     }
     if (stage == NVN_SHADER_VERTEX) {
         const size_t count = guarded ? guarded_count : cached.word_count;

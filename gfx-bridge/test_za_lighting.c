@@ -31,8 +31,41 @@ static void test_instance_base(void)
     assert(!spirv_instance_base(w, n));
 }
 
+static void test_visibility(void)
+{
+    uint32_t w[] = {
+        0x07230203, 0x10300, 0, 32, 0,
+        0x4003d, 1, 10, 2, 0x4007c, 3, 11, 10,
+        0x500c4, 3, 12, 11, 4, 0x500c2, 3, 13, 12, 5,
+        0x60041, 6, 14, 7, 8, 13, 0x700ea, 3, 15, 14, 9, 8, 9,
+        0x3003e, 16, 15,
+        0x4003d, 1, 20, 2, 0x4007c, 3, 21, 20,
+        0x500c4, 3, 22, 21, 4, 0x500c2, 3, 23, 22, 5,
+        0x60041, 6, 24, 7, 8, 23, 0x700ea, 3, 25, 24, 9, 8, 9,
+        0x4007c, 1, 26, 25,
+    };
+    const size_t n = sizeof w / sizeof *w;
+    uint32_t *out = spirv_visibility(w, n, 1);
+    const uint32_t patch[] = {0x40053, 3, 25, 15, 0x10000, 0x10000, 0x10000};
+    assert(out && !memcmp(out, w, (n - 11) * sizeof *w));
+    assert(!memcmp(out + n - 11, patch, sizeof patch));
+    assert(!spirv_visibility(out, n, 1));
+    free(out);
+    assert(!spirv_visibility(w, n, 2));
+    assert(!spirv_visibility(w, n - 1, 1));
+    w[n - 5] = 8; /* different increment */
+    assert(!spirv_visibility(w, n, 1));
+    w[n - 5] = 9;
+    w[n - 14] = 2; /* different storage buffer */
+    assert(!spirv_visibility(w, n, 1));
+    w[n - 14] = 7;
+    w[5] = 0;
+    assert(!spirv_visibility(w, n, 1));
+}
+
 int main(void)
 {
+    test_visibility();
     test_instance_base();
     /* Minimal instruction stream for the pass. Deliberately shuffled IDs
      * verify that the patch resolves types and storage. */
@@ -62,5 +95,5 @@ int main(void)
     assert(!spirv_screen_w(words, n, &count));
     words[5] = 0; /* zero-length instruction */
     assert(!spirv_screen_w(words, n, &count));
-    puts("Z-A homogeneous screen coordinate passed");
+    puts("Z-A visibility, instance base and homogeneous screen coordinate passed");
 }
