@@ -7,8 +7,33 @@
 #include <assert.h>
 #include "vk_program.c"
 
+static void test_instance_base(void)
+{
+    uint32_t w[] = {
+        0x07230203, 0x10300, 0, 32, 0,
+        0x40047, 1, 11, 43, 0x40047, 2, 11, 4425,
+        0x40047, 3, 34, 0, 0x40047, 3, 33, 1,
+        0x4002b, 4, 5, 0, 0x4002b, 4, 6, 100, 0x4002b, 4, 7, 1,
+        0x4003d, 4, 8, 1, 0x4003d, 4, 9, 2, 0x50082, 4, 10, 8, 9,
+        0x70041, 11, 12, 3, 5, 6, 7, 0x4003d, 13, 14, 12,
+        0x4007c, 4, 15, 14, 0x50080, 4, 16, 10, 15,
+    };
+    const size_t n = sizeof w / sizeof *w;
+    uint32_t *out = spirv_instance_base(w, n);
+    assert(out && out[n - 1] == 9 && !memcmp(w, out, sizeof w - 4));
+    assert(!spirv_instance_base(out, n));
+    free(out);
+    assert(!spirv_instance_base(w, n - 1));
+    w[28] = 99;
+    assert(!spirv_instance_base(w, n));
+    w[28] = 100;
+    w[n - 2] = 8;
+    assert(!spirv_instance_base(w, n));
+}
+
 int main(void)
 {
+    test_instance_base();
     /* Minimal instruction stream for the pass. Deliberately shuffled IDs
      * verify that the patch resolves types and storage. */
     uint32_t words[] = {

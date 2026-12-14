@@ -309,6 +309,60 @@ done:
     return result;
 }
 
+/* Maxwell instance IDs arrive as InstanceIndex - BaseInstance + c0[0x644].
+ * The last addend is firstInstance, which is GPU-written for indirect draws.
+ * Use Vulkan's BaseInstance for it. Only change the exact SSA chain and
+ * driver constant address, leaving genuine relative instance IDs alone. */
+static uint32_t *spirv_instance_base(const uint32_t *src, size_t count)
+{
+    if (count < 5 || src[0] != 0x07230203 || count > SIZE_MAX / sizeof *src)
+        return NULL;
+    uint32_t instance = 0, base = 0;
+    size_t found = 0;
+    for (size_t i = 5; i < count;) {
+        const uint32_t *p = src + i;
+        const size_t n = p[0] >> 16;
+        if (!n || n > count - i)
+            return NULL;
+        if (p[0] == 0x40047 && p[2] == 11) { /* OpDecorate BuiltIn */
+            if (p[3] == 43)
+                instance = p[1];
+            if (p[3] == 4425)
+                base = p[1];
+        }
+        if (instance && base && count - i >= 33 &&
+            p[0] == 0x4003d && p[3] == instance && p[4] == 0x4003d && p[7] == base && p[5] == p[1] &&
+            p[8] == 0x50082 && p[9] == p[1] && p[11] == p[2] && p[12] == p[6] && /* ISub */
+            p[13] == 0x70041 && p[20] == 0x4003d && p[23] == p[15] && /* AccessChain, Load */
+            p[24] == 0x4007c && p[25] == p[1] && p[27] == p[22] && /* Bitcast */
+            p[28] == 0x50080 && p[29] == p[1] && p[31] == p[10] && p[32] == p[26]) { /* IAdd */
+            bool set = false, binding = false, member = false, vector = false, lane = false;
+            for (size_t j = 5; j < i; j += src[j] >> 16) {
+                const uint32_t *q = src + j;
+                if (q[0] == 0x40047 && q[1] == p[16]) {
+                    set |= q[2] == 34 && q[3] == 0;
+                    binding |= q[2] == 33 && q[3] == 1;
+                } else if (q[0] == 0x4002b) { /* OpConstant */
+                    member |= q[2] == p[17] && q[3] == 0;
+                    vector |= q[2] == p[18] && q[3] == 100;
+                    lane |= q[2] == p[19] && q[3] == 1;
+                }
+            }
+            if (set && binding && member && vector && lane)
+                found = i;
+        }
+        i += n;
+    }
+    if (!found)
+        return NULL;
+    uint32_t *out = malloc(count * sizeof *out);
+    if (out) {
+        memcpy(out, src, count * sizeof *out);
+        out[found + 32] = src[found + 6];
+    }
+    return out;
+}
+
 /* R95: shaders that get the fmz rewrite (found with debug/skip, see nvn_replay.c). */
 static bool shader_wants_fmz(const char *hash)
 {
@@ -556,6 +610,15 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
         fprintf(program->log, "NVN SPIR-V patched key=%s stage=%u words %zu -> %zu\n", linked->hash, (unsigned)stage,
                 cached.word_count, guarded_count);
         fflush(program->log);
+    }
+    if (stage == NVN_SHADER_VERTEX) {
+        const size_t count = guarded ? guarded_count : cached.word_count;
+        uint32_t *fixed = spirv_instance_base(guarded ? guarded : cached.words, count);
+        if (fixed) {
+            free(guarded);
+            guarded = fixed;
+            guarded_count = count;
+        }
     }
     if (stage == NVN_SHADER_VERTEX && !strcmp(linked->hash, "66765f6f1c05da6b")) {
         size_t count;
