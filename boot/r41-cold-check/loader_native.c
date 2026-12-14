@@ -5666,7 +5666,10 @@ static void replay_execute_yield(void *opaque)
     /* R78: every 48 operations at most (16: 23 fps, 48: 24-25, 128: 21); yielding after each one made the
      * lock hand-offs the worker's biggest cost once the game ran alongside. */
     static _Thread_local unsigned since_yield;
-    if (++since_yield < 48 || !gfx_depth || !atomic_load_explicit(&gfx_waiters, memory_order_relaxed))
+    /* Inline submit still owns the recording lock. Giving up graphics
+     * here lets a second thread acquire graphics and wait for recording
+     * while this thread waits to reacquire graphics. Only yield unlocked. */
+    if (rec_depth || ++since_yield < 48 || !gfx_depth || !atomic_load_explicit(&gfx_waiters, memory_order_relaxed))
         return;
     since_yield = 0;
     const unsigned before = atomic_load_explicit(&gfx_waiters, memory_order_relaxed);
