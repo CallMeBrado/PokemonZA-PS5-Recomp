@@ -134,7 +134,7 @@ typedef struct {
 
 typedef enum {
     OP_COPY, OP_CLEAR, OP_DEPTH_CLEAR, OP_DRAW, OP_DISPATCH, OP_SYNC, OP_TIMESTAMP, OP_COPY_TEXTURE,
-    OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE,
+    OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE, OP_PACKED_DRAW,
 } OperationKind;
 
 typedef struct {
@@ -222,7 +222,7 @@ typedef struct RecordedList {
     /* R65: owned stream handed over from the recording. */
     uint8_t *operations;
     unsigned pinned; /* R76: executing; never evicted or freed meanwhile */
-    size_t capacity; /* R78: bytes allocated for operations */
+    size_t capacity, used; /* allocated and initialized operation bytes */
 } RecordedList;
 
 /* R78: operation streams are recycled. Each recording grew its stream from
@@ -284,7 +284,7 @@ static size_t operation_payload_size(OperationKind kind)
     return (unsigned)kind < sizeof sizes / sizeof sizes[0] ? sizes[kind] : 0;
 }
 
-_Static_assert(OP_DEPTH_RANGE <= UINT8_MAX, "recorded operation kind must fit in one byte");
+_Static_assert(OP_PACKED_DRAW <= UINT8_MAX, "recorded operation kind must fit in one byte");
 
 /* Only draws need aligned payloads. The replay reads those directly and keeps
  * the smaller command types packed. malloc and realloc align the stream base. */
@@ -665,12 +665,83 @@ static bool resolve_copy(NvnReplay *replay, uint64_t device, Copy copy, const vo
 
 static void evict_lists_for_heap(NvnReplay *replay);
 
-static bool append_operation(NvnReplay *replay, Recording *recording, const Operation *operation)
+/* A full Draw includes space for every NVN binding, most of which is zero.
+ * Reusable secondary lists were evicted before their first call during scene
+ * loading. Encode a mask per 64 words and copy the compact record directly
+ * when flattening command lists. Keep dense records in their native form. */
+enum { DRAW_WORDS = sizeof(Draw) / 8, DRAW_MASKS = (DRAW_WORDS + 63) / 64 };
+_Static_assert(sizeof(Draw) % 8 == 0, "draw is an integral number of words");
+
+static size_t pack_draw(const Draw *draw, uint64_t *out)
 {
-    const size_t payload = operation_payload_size(operation->kind);
+    size_t n = DRAW_MASKS + 1;
+    memset(out + 1, 0, DRAW_MASKS * 8);
+    for (size_t i = 0; i < DRAW_WORDS; ++i) {
+        uint64_t word;
+        memcpy(&word, (const uint8_t *)draw + i * 8, 8);
+        if (word) {
+            if (n >= DRAW_WORDS - 1)
+                return 0;
+            out[1 + i / 64] |= UINT64_C(1) << (i % 64);
+            out[n++] = word;
+        }
+    }
+    out[0] = n * 8;
+    return n * 8;
+}
+
+static bool unpack_draw(Draw *draw, const uint8_t *data, size_t size)
+{
+    size_t pos = 8 * (DRAW_MASKS + 1);
+    if (size < pos || size >= sizeof *draw || (size & 7))
+        return false;
+    memset(draw, 0, sizeof *draw);
+    for (size_t i = 0; i < DRAW_MASKS; ++i) {
+        uint64_t mask;
+        memcpy(&mask, data + 8 * (1 + i), 8);
+        while (mask) {
+            const size_t j = i * 64 + __builtin_ctzll(mask);
+            if (j >= DRAW_WORDS || pos >= size)
+                return false;
+            memcpy((uint8_t *)draw + 8 * j, data + pos, 8);
+            pos += 8;
+            mask &= mask - 1;
+        }
+    }
+    return pos == size;
+}
+
+static const uint8_t *next_payload(const RecordedList *list, size_t *offset, OperationKind *kind, size_t *payload)
+{
+    if (*offset >= list->used)
+        return NULL;
+    *kind = (OperationKind)list->operations[*offset];
+    size_t start = operation_data_offset(*offset, *kind);
+    if (start > list->used)
+        return NULL;
+    const uint8_t *data = list->operations + start;
+    if (*kind == OP_PACKED_DRAW) {
+        uint64_t bytes;
+        if (list->used - start < 8)
+            return NULL;
+        memcpy(&bytes, data, 8);
+        if (bytes < (DRAW_MASKS + 1) * 8 || bytes >= sizeof(Draw) || (bytes & 7))
+            return NULL;
+        *payload = (size_t)bytes;
+    } else {
+        *payload = operation_payload_size(*kind);
+    }
+    if (!*payload || *payload > list->used - start)
+        return NULL;
+    *offset = start + *payload;
+    return data;
+}
+
+static bool append_payload(NvnReplay *replay, Recording *recording, OperationKind kind, const void *data, size_t payload)
+{
     if (!payload)
         return false;
-    const size_t data_offset = operation_data_offset(recording->used, operation->kind);
+    const size_t data_offset = operation_data_offset(recording->used, kind);
     const size_t need = data_offset - recording->used + payload;
     if (!recording->stream) {
         size_t pooled = 0;
@@ -702,13 +773,23 @@ static bool append_operation(NvnReplay *replay, Recording *recording, const Oper
         recording->stream = stream;
         recording->capacity = capacity;
     }
-    recording->stream[recording->used] = (uint8_t)operation->kind;
-    const void *data = operation->kind == OP_DRAW ? (const void *)&operation->data.draw : &operation->data;
+    recording->stream[recording->used] = (uint8_t)kind;
     memcpy(recording->stream + data_offset, data, payload);
     recording->used += need;
     recording->last_size = need;
     ++recording->count;
     return true;
+}
+
+static bool append_operation(NvnReplay *replay, Recording *recording, const Operation *operation)
+{
+    if (operation->kind == OP_DRAW) {
+        uint64_t packed[DRAW_WORDS];
+        const size_t n = pack_draw(&operation->data.draw, packed);
+        if (n)
+            return append_payload(replay, recording, OP_PACKED_DRAW, packed, n);
+    }
+    return append_payload(replay, recording, operation->kind, &operation->data, operation_payload_size(operation->kind));
 }
 
 static bool charge_recording(NvnReplay *replay, Recording *recording, size_t command_bytes, size_t control_bytes)
@@ -4638,7 +4719,7 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     }
     *list = (RecordedList){ .next = replay->lists, .device = recording->device,
         .handle = replay->next_handle, .count = recording->count, .bytes = bytes,
-        .last_use = ++replay->use_clock, .operations = operations, .capacity = capacity };
+        .last_use = ++replay->use_clock, .operations = operations, .capacity = capacity, .used = recording->used };
     replay->list_bytes += bytes;
     ++replay->list_count;
     nvn_replay_cached_list_bytes = replay->list_bytes;
@@ -4777,19 +4858,15 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32], 
         const RecordedList *list = batch[h];
         size_t offset = 0;
         for (size_t i = 0; i < list->count; ++i) {
-            const OperationKind kind = (OperationKind)list->operations[offset];
-            const size_t payload = operation_payload_size(kind);
-            if (!payload) {
+            OperationKind kind;
+            size_t payload;
+            const uint8_t *data = next_payload(list, &offset, &kind, &payload);
+            if (!data) {
                 complete = false;
-                nvn_replay_boundary_reason = "CallCommands: invalid operation kind";
+                nvn_replay_boundary_reason = "CallCommands: invalid operation stream";
                 break;
             }
-            const size_t data_offset = operation_data_offset(offset, kind);
-            Operation operation;
-            operation.kind = kind;
-            memcpy(&operation.data, list->operations + data_offset, payload);
-            offset = data_offset + payload;
-            if (!append_operation(replay, recording, &operation)) {
+            if (!append_payload(replay, recording, kind, data, payload)) {
                 complete = false;
                 nvn_replay_boundary_reason = "CallCommands: host operation buffer allocation failed";
                 break;
@@ -4897,13 +4974,19 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
     size_t offset = 0;
     const bool execute = pass != NULL;
     for (size_t i = 0; i < list->count; ++i) {
-        const OperationKind kind = (OperationKind)list->operations[offset];
-        const size_t payload = operation_payload_size(kind);
-        if (!payload)
+        OperationKind kind;
+        size_t payload;
+        const uint8_t *data = next_payload(list, &offset, &kind, &payload);
+        if (!data)
             return NVN_FRONT_BOUNDARY;
-        const size_t data_offset = operation_data_offset(offset, kind);
-        const uint8_t *data = list->operations + data_offset;
-        offset = data_offset + payload;
+        Draw decoded;
+        if (kind == OP_PACKED_DRAW) {
+            if (!unpack_draw(&decoded, data, payload))
+                return NVN_FRONT_BOUNDARY;
+            data = (const uint8_t *)&decoded;
+            payload = sizeof decoded;
+            kind = OP_DRAW;
+        }
         if (kind >= OP_TARGETS && kind <= OP_DEPTH_RANGE) {
             if (execute)
                 update_pass(pass, kind, data);
