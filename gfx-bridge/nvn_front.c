@@ -243,7 +243,6 @@ typedef struct CommandBuffer {
 
 typedef struct Program {
     struct Program *next;
-    struct Program *bucket_next; /* R94: chain in NvnFront.program_buckets */
     uint64_t address;
     NvnFrontProgramInfo info;
 } Program;
@@ -259,7 +258,6 @@ struct NvnFront {
     Sampler *samplers;
     DescriptorPool *descriptor_pools;
     CommandBuffer *command_buffers[COMMAND_BUCKETS];
-    Program *programs;
     /* R69: address-indexed caches in front of the texture and program lists.
      * Lookups walked lists of thousands of textures; a node leaves its slot
      * when it is unlinked. */
@@ -267,7 +265,7 @@ struct NvnFront {
     Program *program_cache[16384];
     /* R94: every program by address hash. A cache miss walked the whole
      * program list: ~14% of the render thread's host time while turning. */
-    Program *program_buckets[4096];
+    Program *program_buckets[4096]; /* exclusive ownership, including link and finalize */
     uint64_t program_misses[512]; /* R76: addresses known not to be programs (+1) */
     Buffer *buffer_buckets[16384];
     Texture *texture_buckets[16384]; /* R80 */
@@ -362,13 +360,6 @@ static CommandBuffer **find_command_buffer(NvnFront *front, uint64_t address)
     return list;
 }
 
-static Program **find_program(Program **list, uint64_t address)
-{
-    while (*list && (*list)->address != address)
-        list = &(*list)->next;
-    return list;
-}
-
 static size_t cache_slot(uint64_t address, size_t slots)
 {
     return (size_t)(((address >> 3) * UINT64_C(0x9e3779b97f4a7c15)) >> 40) & (slots - 1);
@@ -436,6 +427,15 @@ static void forget_texture(NvnFront *front, const Texture *texture)
         *slot = NULL;
 }
 
+static Program **find_program(NvnFront *front, uint64_t address)
+{
+    const size_t count = sizeof front->program_buckets / sizeof *front->program_buckets;
+    Program **link = &front->program_buckets[cache_slot(address, count)];
+    while (*link && (*link)->address != address)
+        link = &(*link)->next;
+    return link;
+}
+
 static Program *lookup_program(NvnFront *front, uint64_t address)
 {
     Program **slot = &front->program_cache[cache_slot(address, sizeof front->program_cache / sizeof *slot)];
@@ -443,15 +443,13 @@ static Program *lookup_program(NvnFront *front, uint64_t address)
     if (hit && hit->address == address)
         return hit;
     uint64_t *miss = &front->program_misses[cache_slot(address, sizeof front->program_misses / sizeof *miss)];
-    if (*miss == address + 1)
+    if (__atomic_load_n(miss, __ATOMIC_RELAXED) == address + 1)
         return NULL;
-    Program *program = front->program_buckets[cache_slot(address, 4096)];
-    while (program && program->address != address)
-        program = program->bucket_next;
+    Program *program = *find_program(front, address);
     if (program)
-        *slot = program;
+        __atomic_store_n(slot, program, __ATOMIC_RELAXED);
     else
-        *miss = address + 1; /* R76: failed lookups walked the whole program list each time */
+        __atomic_store_n(miss, address + 1, __ATOMIC_RELAXED);
     return program;
 }
 
@@ -2206,12 +2204,6 @@ static void remove_program(NvnFront *front, Program **link)
 {
     Program *program = *link;
     *link = program->next;
-    for (Program **bucket = &front->program_buckets[cache_slot(program->address, 4096)]; *bucket;
-         bucket = &(*bucket)->bucket_next)
-        if (*bucket == program) {
-            *bucket = program->bucket_next;
-            break;
-        }
     forget_program(front, program);
     front->config.program_destroy(front->config.backend_opaque, program->info.native);
     free(program);
@@ -2234,17 +2226,14 @@ static NvnFrontReplyKind initialize_program(NvnFront *front, uint64_t x[32])
         return NVN_FRONT_HANDLED;
     }
 
-    Program **link = find_program(&front->programs, x[0]);
+    Program **link = find_program(front, x[0]);
     if (*link)
         remove_program(front, link);
     program->address = x[0];
     program->info.device = x[1];
     program->next = *link;
     *link = program;
-    Program **bucket = &front->program_buckets[cache_slot(program->address, 4096)];
-    program->bucket_next = *bucket;
-    *bucket = program;
-    memset(front->program_misses, 0, sizeof front->program_misses);
+    front->program_misses[cache_slot(program->address, sizeof front->program_misses / sizeof *front->program_misses)] = 0;
     /* The backend tracks the device's program list independently of the SDK. */
     memset(object, 0, PROGRAM_BYTES);
     write64(object + PROGRAM_DEVICE, x[1]);
@@ -2254,7 +2243,7 @@ static NvnFrontReplyKind initialize_program(NvnFront *front, uint64_t x[32])
 
 static NvnFrontReplyKind program_operation(NvnFront *front, uint32_t offset, uint64_t x[32])
 {
-    Program **link = find_program(&front->programs, x[0]);
+    Program **link = find_program(front, x[0]);
     Program *program = *link;
     if (!program)
         return NVN_FRONT_INVALID_GUEST;
@@ -2767,9 +2756,10 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
             for (const CommandBuffer *c = front->command_buffers[i]; c; c = c->next)
                 if (c->info.device == x[0])
                     return NVN_FRONT_INVALID_GUEST;
-        for (const Program *program = front->programs; program; program = program->next)
-            if (program->info.device == x[0])
-                return NVN_FRONT_INVALID_GUEST;
+        for (size_t i = 0; i < sizeof front->program_buckets / sizeof *front->program_buckets; ++i)
+            for (const Program *program = front->program_buckets[i]; program; program = program->next)
+                if (program->info.device == x[0])
+                    return NVN_FRONT_INVALID_GUEST;
         for (const Sampler *sampler = front->samplers; sampler; sampler = sampler->next)
             if (sampler->device == x[0])
                 return NVN_FRONT_INVALID_GUEST;
@@ -3252,8 +3242,9 @@ void nvn_front_destroy(NvnFront *front)
     for (unsigned i = 0; i < COMMAND_BUCKETS; ++i)
         while (front->command_buffers[i])
             remove_command_buffer(front, &front->command_buffers[i]);
-    while (front->programs)
-        remove_program(front, &front->programs);
+    for (size_t i = 0; i < sizeof front->program_buckets / sizeof *front->program_buckets; ++i)
+        while (front->program_buckets[i])
+            remove_program(front, &front->program_buckets[i]);
     while (front->textures)
         remove_texture(front, front->textures);
     while (front->queues)
