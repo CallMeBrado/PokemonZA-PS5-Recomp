@@ -1510,6 +1510,40 @@ static void wait_work_tick(unsigned count)
 
 static void memscan_poll(void);
 static bool memscan_copy(void *destination, uint64_t address, size_t size);
+/* Passive samples for gaps in a frame trace. Never signal a blocked
+ * guest thread or take any of its locks. Sample at most every 8 ms. */
+static void trace_frame_gap(void)
+{
+    static uint64_t last, changed, next;
+    const uint64_t frame = atomic_load_explicit(&timeline_presents, memory_order_relaxed);
+    const uint64_t now = stat_now_ns();
+    if (last != frame || !changed) {
+        last = frame;
+        changed = now;
+        next = now + 42000000;
+        return;
+    }
+    if (!frame || now < next || now - changed > 250000000)
+        return;
+    next = now + 8000000;
+    frame_trace("gap-locks", now, atomic_load(&gfx_owner_id), atomic_load(&rec_owner_id));
+    frame_trace("gap-kernel", now, atomic_load(&kernel_owner_id), now - changed);
+    const unsigned count = atomic_load_explicit(&stat_thread_count, memory_order_acquire);
+    for (unsigned i = 0; i < count && i < STAT_THREADS; ++i) {
+        const StatThread *t = &stat_threads[i];
+        const uint64_t tid = atomic_load_explicit(&t->id, memory_order_relaxed);
+        const int svc = atomic_load_explicit(&t->in_svc, memory_order_relaxed);
+        if (svc) {
+            if (tid == 1 || (tid >= 14 && tid <= 20))
+                frame_trace("gap-svc", now, tid, svc - 1);
+        } else if (atomic_load_explicit(&t->in_host, memory_order_relaxed)) {
+            frame_trace("gap-op", now, tid, atomic_load_explicit(&t->op_addr, memory_order_relaxed));
+        } else {
+            frame_trace("gap-running", now, tid, 0);
+        }
+    }
+}
+
 static void *prof_main(void *unused)
 {
     (void)unused;
@@ -1517,6 +1551,8 @@ static void *prof_main(void *unused)
     for (;;) {
         nanosleep(&(struct timespec){.tv_nsec = PROF_PERIOD_US * 1000L}, NULL);
         ++ticks;
+        if ((pokopia_debug_flags & POKOPIA_DEBUG_FRAME_TRACE) && frame_trace_active())
+            trace_frame_gap();
         if (ticks % 16 == 0)
             hzn_hid_ps4_refresh(); /* R96: keep rumble alive (the PS5 drops unrepeated values) */
         if (0 && native_pad >= 0) { /* Pokopia's text slots; Z-A has none at these addresses */
