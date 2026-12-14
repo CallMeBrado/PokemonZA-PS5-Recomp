@@ -240,6 +240,23 @@ static void test_device_modes(NvnFront *front, Probe *probe, uint64_t loader, ui
     assert(!nvn_front_get_device_modes(front, SECOND_DEVICE, &modes));
 }
 
+/* Z-A finalizes pools before their last user. Old records must stay
+ * destructible, while a lookup at the same address finds only the new pool. */
+static void test_reuse_live_pool(NvnFront *front)
+{
+    NvnFrontPoolConfig before, after;
+    uint64_t regs[32] = { POOL };
+    assert(nvn_front_get_pool(front, POOL, &before));
+    assert(nvn_front_dispatch(front, 0x75005e2680ULL, regs).kind == NVN_FRONT_HANDLED);
+    assert(!nvn_front_get_pool(front, POOL, &after));
+    regs[0] = POOL;
+    assert(nvn_front_dispatch(front, 0x75005e2680ULL, regs).kind == NVN_FRONT_INVALID_GUEST);
+    assert(invoke(front, 0x75005e24a0ULL, POOL, POOL_BUILDER, 0) == 1);
+    assert(nvn_front_get_pool(front, POOL, &after));
+    assert(after.device == before.device && after.storage == before.storage &&
+           after.flags == before.flags && after.size == before.size);
+}
+
 static void test_texture_builder(NvnFront *front, Probe *probe, uint64_t loader)
 {
     const uint64_t set_device = get_proc(front, probe, loader, DEVICE, "nvnTextureBuilderSetDevice");
@@ -345,8 +362,7 @@ static void test_texture_builder(NvnFront *front, Probe *probe, uint64_t loader)
     assert(info.native == &probe->texture[1] && info.create_info.config.offset == 0x800);
     assert(probe->texture_destroys == 1 && probe->textures == 2);
 
-    regs[0] = POOL;
-    assert(nvn_front_dispatch(front, 0x75005e2680ULL, regs).kind == NVN_FRONT_INVALID_GUEST);
+    test_reuse_live_pool(front);
     const uint64_t finalize = get_proc(front, probe, loader, DEVICE, "nvnTextureFinalize");
     invoke(front, finalize, TEXTURE, 0, 0);
     assert(!nvn_front_get_texture(front, TEXTURE, &info));
@@ -639,7 +655,7 @@ static void test_command_buffer(NvnFront *front, Probe *probe, uint64_t loader)
     memset(control, 0x6b, 0x100);
     uint64_t regs[32] = { COMMAND_BUFFER, 0 };
     assert(nvn_front_dispatch(front, initialize, regs).kind == NVN_FRONT_INVALID_GUEST);
-    regs[0] = BASE + sizeof probe->memory - 0xbf;
+    regs[0] = BASE + sizeof probe->memory - 0x9f;
     regs[1] = DEVICE;
     assert(nvn_front_dispatch(front, initialize, regs).kind == NVN_FRONT_INVALID_GUEST);
     assert(!probe->command_calls);
@@ -660,7 +676,7 @@ static void test_command_buffer(NvnFront *front, Probe *probe, uint64_t loader)
     uint64_t guest_device;
     memcpy(&guest_device, object + 0x70, sizeof guest_device);
     assert(guest_device == DEVICE && object[0x14] == 1 && object[0x15] == 1);
-    assert(!object[0xaf] && object[0xb0] == 0x5a && object[0xc0] == 0x5a);
+    assert(!object[0x9f] && object[0xa0] == 0x5a && object[0xb0] == 0x5a && object[0xc0] == 0x5a);
 
     invoke(front, 0x75005c4970ULL, COMMAND_BUFFER, callback, 0);
     invoke(front, 0x75005c4980ULL, COMMAND_BUFFER, callback_data, 0);
@@ -720,8 +736,7 @@ static void test_command_buffer(NvnFront *front, Probe *probe, uint64_t loader)
     regs[1] = CONTROL_MEMORY;
     regs[2] = 15;
     assert(nvn_front_dispatch(front, 0x75005c4bb0ULL, regs).kind == NVN_FRONT_INVALID_GUEST);
-    regs[0] = POOL;
-    assert(nvn_front_dispatch(front, 0x75005e2680ULL, regs).kind == NVN_FRONT_INVALID_GUEST);
+    test_reuse_live_pool(front);
     regs[0] = COMMAND_BUFFER;
     NvnFrontReply result = nvn_front_dispatch(front, 0x75005c4d20ULL, regs);
     assert(result.kind == NVN_FRONT_BOUNDARY && !strcmp(result.name, "nvnCommandBufferBeginRecording"));
@@ -801,7 +816,7 @@ static void test_program(NvnFront *front, Probe *probe, uint64_t loader)
     assert(info.device == DEVICE && info.native == &probe->program[0] && !info.linked);
     uint64_t device;
     memcpy(&device, object + 8, sizeof device);
-    assert(device == DEVICE && !object[0] && !object[0x9f] && object[0xa0] == 0xa5);
+    assert(device == DEVICE && !object[0] && !object[0x7f] && object[0x80] == 0xa5 && object[0xa0] == 0xa5);
 
     const uint64_t entry[] = { QUEUE_MEMORY + 0x800, SHADER_CONTROL };
     uint32_t control[NVN_SHADER_CONTROL_PREFIX_BYTES / 4] = {0};
@@ -887,8 +902,7 @@ static void test_buffer(NvnFront *front, Probe *probe, uint64_t loader)
     assert(nvn_front_dispatch(front, set_storage, regs).kind == NVN_FRONT_HANDLED);
     assert(invoke(front, initialize, BUFFER, BUFFER_BUILDER, 0) == 0);
     assert(invoke(front, 0x75005c3640ULL, BUFFER, 0, 0) == 0x200);
-    invalid[0] = POOL;
-    assert(nvn_front_dispatch(front, 0x75005e2680ULL, invalid).kind == NVN_FRONT_INVALID_GUEST);
+    test_reuse_live_pool(front);
     invoke(front, 0x75005c3590ULL, BUFFER, 0, 0);
     invalid[0] = BUFFER;
     assert(nvn_front_dispatch(front, 0x75005c35d0ULL, invalid).kind == NVN_FRONT_INVALID_GUEST);
@@ -1062,8 +1076,7 @@ static void test_descriptor_pools(NvnFront *front, Probe *probe, uint64_t loader
 
     test_texture_descriptors(front, probe);
     test_sampler_descriptors(front, probe);
-    regs[0] = POOL;
-    assert(nvn_front_dispatch(front, 0x75005e2680ULL, regs).kind == NVN_FRONT_INVALID_GUEST);
+    test_reuse_live_pool(front);
     invoke(front, 0x75005f0270ULL, TEXTURE_POOL, 0, 0);
     invoke(front, 0x75005ebfe0ULL, SAMPLER_POOL, 0, 0);
     assert(!nvn_front_get_descriptor_pool(front, TEXTURE_POOL, false, &info));
@@ -1323,6 +1336,6 @@ int main(void)
     result = nvn_front_dispatch(front, device_init, regs);
     assert(result.kind == NVN_FRONT_BOUNDARY && regs[0] == DEVICE);
     nvn_front_destroy(front);
-    puts("PASS Pokopia NVN2 front: device, queue, pool, buffer, texture, sync, command-buffer and shader-program setup");
+    puts("PASS Z-A NVN front: device, queue, pool, buffer, texture, sync, command-buffer and shader-program setup");
     return 0;
 }
