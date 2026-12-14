@@ -417,13 +417,14 @@ typedef struct {
     GenericWork works[GENERIC_BATCH];
     uint32_t retire_count;
     uint64_t id;
-    bool pending;
+    bool pending, scene_marker;
     /* R78: image-only compute dispatches recorded into the batch */
     VkDescriptorPool compute_pool;
     uint32_t compute_count;
     bool timed; /* R89: GPU timestamps at the batch's start and end */
 } GenericSlot;
 static GenericSlot generic_slots[GENERIC_SLOTS];
+static unsigned generic_scene_batches;
 
 /* R89: GPU time spent on draw batches (the union of their start-end spans). */
 static VkQueryPool generic_queries;
@@ -734,6 +735,10 @@ static void generic_slot_retire(GenericSlot *slot)
                                                 UINT64_C(10000000000));
     pokopia_generic_phase_ns[5] += draw_now_ns() - start;
     slot->pending = false;
+    if (slot->scene_marker && adapter->log) {
+        fprintf(adapter->log, "Scene batch id=%llu fence=%d\n", (unsigned long long)slot->id, (int)waited);
+        fflush(adapter->log);
+    }
     if (waited != VK_SUCCESS) {
         if (adapter->log) {
             fprintf(adapter->log, "Batch fence error=%d serial=%llu\n", (int)waited,
@@ -785,6 +790,14 @@ static VkResult generic_batch_submit(bool wait)
                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
                     .pCommandBuffers = &generic_batch.command,
                 };
+                slot->scene_marker = generic_scene_batches && adapter->log;
+                if (slot->scene_marker) {
+                    --generic_scene_batches;
+                    fprintf(adapter->log, "Scene batch id=%llu serial=%llu count=%u submitting\n",
+                            (unsigned long long)pokopia_vk_batch_id, (unsigned long long)adapter->render_serial,
+                            generic_batch.count);
+                    fflush(adapter->log);
+                }
                 const uint64_t submit_start = draw_now_ns();
                 result = generic_queue_submit(adapter->queue, 1, &submit, slot->fence);
                 if (result != VK_SUCCESS && adapter->log) {
@@ -794,6 +807,11 @@ static VkResult generic_batch_submit(bool wait)
                 }
                 pokopia_generic_submit_ns += draw_now_ns() - submit_start; /* R90 */
                 ++pokopia_generic_submits;
+                if (slot->scene_marker) {
+                    fprintf(adapter->log, "Scene batch id=%llu submit=%d\n", (unsigned long long)pokopia_vk_batch_id,
+                            (int)result);
+                    fflush(adapter->log);
+                }
                 submitted = result == VK_SUCCESS;
             }
         }
@@ -1788,6 +1806,74 @@ static void generic_key(const PokopiaGenericDraw *draw, GenericKey *key)
     }
 }
 
+/* Trace the first uses of the scene pipelines without changing draws or adding GPU waits.
+ * The byte minima are the highest static reads of VS cb9 (binding 10). The ff54 shader
+ * also reads it dynamically, so a sufficient static range cannot prove every access safe. */
+static void generic_scene_probe(FILE *log, const PokopiaGenericDraw *d, const GenericWork *work, unsigned build)
+{
+    static const struct { const char *vs; uint32_t cb9; } watched[] = {
+        {"b455f089537132ea", 1852}, {"cc6064080407c149", 1544}, {"69d54358e2205f03", 1852},
+        {"972813ea03201cf3", 1852}, {"fc191c469c5461a8", 1852}, {"ff54628e27b83d6b", 1852},
+        {"413eefe35b70764f", 1852}, {"583233278c8fd69a", 1852},
+    };
+    static unsigned traces;
+    if (!d->vertex_shader.hash || traces >= 16)
+        return;
+    uint32_t minimum = 0;
+    for (unsigned i = 0; i < sizeof watched / sizeof *watched; ++i)
+        if (!strcmp(d->vertex_shader.hash, watched[i].vs))
+            minimum = watched[i].cb9;
+    if (!minimum)
+        return;
+    ++traces;
+    generic_scene_batches = 3; /* this batch and the next two, including cached draws */
+    int64_t low = d->first_vertex, high = low + d->vertex_count - 1;
+    const char *scan = "linear";
+    if (d->index_count) {
+        const size_t width = d->index_type == VK_INDEX_TYPE_UINT16 ? 2 :
+                             d->index_type == VK_INDEX_TYPE_UINT32 ? 4 : 0;
+        low = INT64_MAX;
+        high = INT64_MIN;
+        if (!width || !d->indices.data || (uint64_t)d->first_index + d->index_count > d->indices.bytes / width)
+            scan = "invalid";
+        else if (d->index_count > 65536)
+            scan = "capped";
+        else {
+            scan = "indexed";
+            const uint8_t *p = (const uint8_t *)d->indices.data + (size_t)d->first_index * width;
+            for (unsigned i = 0; i < d->index_count; ++i, p += width) {
+                uint32_t raw = 0;
+                memcpy(&raw, p, width);
+                const int64_t v = (int64_t)raw + d->base_vertex;
+                if (v < low) low = v;
+                if (v > high) high = v;
+            }
+        }
+    }
+    fprintf(log, "Scene resources n=%u id=%llu scan=%s count=%u", build, (unsigned long long)pokopia_vk_batch_id,
+            scan, d->index_count ? d->index_count : d->vertex_count);
+    if (low <= high)
+        fprintf(log, " vertices=%lld..%lld", (long long)low, (long long)high);
+    for (unsigned i = 0; i < d->binding_count; ++i) {
+        const VkVertexInputBindingDescription b = d->bindings[i];
+        const bool instance = b.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+        const int64_t last = instance ? (int64_t)d->first_instance + (d->instance_count ? d->instance_count : 1) - 1 : high;
+        const bool outside = (instance || low <= high) && ((!instance && low < 0) ||
+                             (b.stride && (uint64_t)last > (d->streams[i].bytes ? d->streams[i].bytes - 1 : 0) / b.stride));
+        fprintf(log, " vb%u=%zu/%u%s", b.binding, d->streams[i].bytes, b.stride, outside ? "!start" : "");
+    }
+    uint32_t cb9 = 0;
+    for (unsigned i = 0; i < d->uniform_count; ++i) {
+        if (d->uniforms[i].binding == 10)
+            cb9 = work->uniform_bytes[i];
+        fprintf(log, " b%u=%u%s", d->uniforms[i].binding, work->uniform_bytes[i], work->uniform_buffers[i] ? "d" : "");
+    }
+    for (unsigned i = 0; i < d->texture_count; ++i)
+        if (d->textures[i].texture)
+            fprintf(log, " t%u=f%d", d->textures[i].binding, (int)d->textures[i].texture->format);
+    fprintf(log, " cb9min=%u%s\n", minimum, cb9 < minimum ? "!short" : "");
+}
+
 static VkResult generic_pipeline(PokopiaVkAdapter *adapter, const DrawFunctions *fn, const PokopiaGenericDraw *draw,
                                  GenericWork *work)
 {
@@ -1900,6 +1986,7 @@ static VkResult generic_pipeline(PokopiaVkAdapter *adapter, const DrawFunctions 
                 draw->fragment_shader.hash ? draw->fragment_shader.hash : "-",
                 draw->extent.width, draw->extent.height, key.color_count, (int)depth_format,
                 draw->texture_count, draw->attribute_count);
+        generic_scene_probe(log, draw, work, build);
         fflush(log);
     }
     VkResult result = fn->CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, NULL, &work->pipeline);
