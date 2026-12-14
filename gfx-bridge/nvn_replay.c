@@ -179,7 +179,7 @@ typedef struct Recording {
 } Recording;
 
 typedef struct RecordedList {
-    struct RecordedList *next;
+    struct RecordedList *next, *hash_next;
     struct RecordedList **pprev; /* Z-A: the link pointing here, for O(1) removal */
     uint64_t device, handle;
     size_t count;
@@ -275,6 +275,13 @@ typedef struct {
     HotReplayCommand command;
 } ReplayDispatchEntry;
 
+/* Keep the original handle range, then continue outside the 39-bit guest
+ * address space. These are opaque 64-bit tokens, never guest pointers. */
+#define FIRST_LIST_HANDLE UINT64_C(0x7f10000000)
+#define LEGACY_LIST_END   UINT64_C(0x7f20000000)
+#define EXTENDED_LIST_BASE UINT64_C(0x8000000000)
+enum { LIST_BUCKETS = 1u << 18 };
+
 struct NvnReplay {
     ReplayDispatchEntry dispatch_cache[256];
     NvnReplayConfig config;
@@ -289,11 +296,6 @@ struct NvnReplay {
      * submitted first once they hold more than LIST_CACHE_BYTES. */
     size_t list_bytes, list_count;
     uint64_t use_clock;
-    /* Z-A: lists by handle ((handle - first handle) / 8). The game keeps ~150k lists and looks them up for
-     * every CallCommands; the linear chain walk made recording take ~1.7 s a frame. */
-    RecordedList **by_handle;
-    size_t by_handle_size;
-    RecordedList *no_list; /* always NULL: find_list's answer for an unknown handle */
     RecordedList *tail;    /* Z-A: oldest end of the chain (lists are added at the head) */
     /* Z-A: render targets, viewport and scissor last bound on the device. The game records draws in secondary
      * command buffers that bind none of them and calls those from a buffer that has; a draw recorded without
@@ -312,6 +314,9 @@ struct NvnReplay {
         BufferRange uniform[NVN_SHADER_COMPUTE][UNIFORM_BUFFERS];   /* graphics stages */
         uint64_t texture_pool, sampler_pool, textures[NVN_SHADER_COMPUTE][TEXTURE_SLOTS];
     } inherit;
+    /* Only live handles occupy chains. The 2 MiB index stays fixed across
+     * evictions even when a session issues tens of millions of handles. */
+    RecordedList *by_handle[LIST_BUCKETS];
 };
 
 enum { LIST_CACHE_BYTES = 128u * 1024 * 1024, LIST_CACHE_KEEP = 64 };   /* Z-A: 12 MiB evicted lists before CallCommands */
@@ -327,7 +332,7 @@ NvnReplay *nvn_replay_create(const NvnReplayConfig *config)
     NvnReplay *replay = calloc(1, sizeof *replay);
     if (replay) {
         replay->config = *config;
-        replay->next_handle = UINT64_C(0x7f10000000);
+        replay->next_handle = FIRST_LIST_HANDLE;
     }
     return replay;
 }
@@ -340,27 +345,35 @@ static void remove_recording(Recording **link)
     free(recording);
 }
 
-enum { FIRST_LIST_HANDLE = 0x7f10000000 };
-
-static RecordedList **handle_slot(NvnReplay *replay, uint64_t handle, bool grow)
+static bool issued_list_handle(const NvnReplay *replay, uint64_t handle)
 {
-    if (handle < FIRST_LIST_HANDLE || (handle & 7))
-        return NULL;
-    const uint64_t index = (handle - FIRST_LIST_HANDLE) >> 3;
-    if (index >= replay->by_handle_size) {
-        if (!grow || index > (UINT64_C(1) << 28))
-            return NULL;
-        size_t size = replay->by_handle_size ? replay->by_handle_size : 65536;
-        while (size <= index)
-            size *= 2;
-        RecordedList **grown = realloc(replay->by_handle, size * sizeof *grown);
-        if (!grown)
-            return NULL;
-        memset(grown + replay->by_handle_size, 0, (size - replay->by_handle_size) * sizeof *grown);
-        replay->by_handle = grown;
-        replay->by_handle_size = size;
-    }
-    return &replay->by_handle[index];
+    return !(handle & 7) && handle < replay->next_handle &&
+           ((handle >= FIRST_LIST_HANDLE && handle < LEGACY_LIST_END) || handle >= EXTENDED_LIST_BASE);
+}
+
+static RecordedList **handle_bucket(NvnReplay *replay, uint64_t handle)
+{
+    return &replay->by_handle[(handle >> 3) & (LIST_BUCKETS - 1)];
+}
+
+static RecordedList *find_list(NvnReplay *replay, uint64_t handle)
+{
+    RecordedList *list = *handle_bucket(replay, handle);
+    while (list && list->handle != handle)
+        list = list->hash_next;
+    return list;
+}
+
+static void unindex_list(NvnReplay *replay, RecordedList *list)
+{
+    if (!list->handle) /* already finalized while pinned */
+        return;
+    RecordedList **slot = handle_bucket(replay, list->handle);
+    while (*slot && *slot != list)
+        slot = &(*slot)->hash_next;
+    if (*slot)
+        *slot = list->hash_next;
+    list->hash_next = NULL;
 }
 
 static void remove_list(NvnReplay *replay, RecordedList **link)
@@ -372,9 +385,7 @@ static void remove_list(NvnReplay *replay, RecordedList **link)
     *link = list->next;
     if (list->next)
         list->next->pprev = link;
-    RecordedList **slot = list->handle ? handle_slot(replay, list->handle, false) : NULL;
-    if (slot && *slot == list)
-        *slot = NULL;
+    unindex_list(replay, list);
     replay->list_bytes -= list->bytes;
     --replay->list_count;
     stream_release(list->operations, list->capacity);
@@ -450,7 +461,6 @@ void nvn_replay_destroy(NvnReplay *replay)
         remove_recording(&replay->recordings);
     while (replay->lists)
         remove_list(replay, &replay->lists);
-    free(replay->by_handle);
     free(replay);
 }
 
@@ -460,15 +470,6 @@ static Recording **find_recording(NvnReplay *replay, uint64_t encoder)
     while (*link && (*link)->encoder != encoder)
         link = &(*link)->next;
     return link;
-}
-
-static RecordedList **find_list(NvnReplay *replay, uint64_t handle)
-{
-    RecordedList **slot = handle_slot(replay, handle, false);
-    if (slot && *slot && (*slot)->handle == handle)
-        return (*slot)->pprev;
-    replay->no_list = NULL;
-    return &replay->no_list;
 }
 
 bool nvn_replay_take_memory_request(NvnReplay *replay, NvnReplayMemoryRequest *request)
@@ -3959,7 +3960,7 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     Recording *recording = *link;
     if (!recording)
         return NVN_FRONT_INVALID_GUEST;
-    if (replay->next_handle >= UINT64_C(0x7f20000000))
+    if (replay->next_handle > UINT64_MAX - 8)
         { nvn_replay_boundary_reason = "end recording: handle space exhausted"; return NVN_FRONT_BOUNDARY; }
 
     const size_t bytes = sizeof(RecordedList) + (recording->used < recording->capacity / 4 || recording->capacity <= 4096
@@ -4010,10 +4011,12 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     else
         replay->tail = list;
     replay->lists = list;
-    RecordedList **slot = handle_slot(replay, list->handle, true);
-    if (slot)
-        *slot = list;
+    RecordedList **bucket = handle_bucket(replay, list->handle);
+    list->hash_next = *bucket;
+    *bucket = list;
     replay->next_handle += 8;
+    if (replay->next_handle == LEGACY_LIST_END)
+        replay->next_handle = EXTENDED_LIST_BASE;
 #if defined(__PROSPERO__)
     pokopia_trace_producer("rec-seal", 0, x[0], list->handle);
 #endif
@@ -4060,7 +4063,7 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32])
     for (uint32_t h = 0; h < count; ++h) {
         uint64_t handle;
         memcpy(&handle, handles + h * 8u, sizeof handle);
-        RecordedList *list = handle ? *find_list(replay, handle) : NULL;
+        RecordedList *list = handle ? find_list(replay, handle) : NULL;
         if (list)
             list->last_use = ++replay->use_clock;   /* kept like a submitted list */
         if (!list) {
@@ -4149,7 +4152,7 @@ static const RecordedList *command_at(NvnReplay *replay, const uint8_t *handles,
     memcpy(&handle, handles + index * sizeof handle, sizeof handle);
     if (!handle)
         return NULL;
-    const RecordedList *list = *find_list(replay, handle);
+    const RecordedList *list = find_list(replay, handle);
     return list && list->device == device ? list : NULL;
 }
 
@@ -4193,7 +4196,7 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint32_t cou
         if (!list) {
             uint64_t handle;
             memcpy(&handle, handles + i * sizeof handle, sizeof handle);
-            if (handle >= UINT64_C(0x7f10000000) && handle < replay->next_handle && !(handle & 7)) {
+            if (issued_list_handle(replay, handle) && !find_list(replay, handle)) {
                 /* R63: evicted from the list cache; its draws are lost for this submit. */
                 ++nvn_replay_evicted_submits;
                 note_skip("submit: command list was evicted from the list cache");
@@ -4564,24 +4567,22 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
     if (NAME_IS("nvnDeviceFinalizeCommandHandle")) {
         if (!x[1])
             return NVN_FRONT_INVALID_GUEST;
-        RecordedList **link = find_list(replay, x[1]);
+        RecordedList *list = find_list(replay, x[1]);
         /* R96: a handle this replay issued whose list the cache has already
          * evicted (R63) has nothing left to free. The game finalizes some long-
          * lived lists much later (saving a Pokemon freed handle 0x7f10000010
          * after ~1.2M evictions), and treating that as invalid stopped the game. */
-        if (!*link && x[1] >= UINT64_C(0x7f10000000) && x[1] < replay->next_handle && !(x[1] & 7))
+        if (!list && issued_list_handle(replay, x[1]))
             return NVN_FRONT_HANDLED;
-        if (!*link || (*link)->device != x[0])
+        if (!list || list->device != x[0])
             return NVN_FRONT_INVALID_GUEST;
-        if (__atomic_load_n(&(*link)->pinned, __ATOMIC_ACQUIRE)) {
-            RecordedList **slot = handle_slot(replay, (*link)->handle, false);
-            if (slot && *slot == *link)
-                *slot = NULL;
-            (*link)->handle = 0; /* R76: still executing; the cache evicts it later */
-            (*link)->last_use = 0;
+        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE)) {
+            unindex_list(replay, list);
+            list->handle = 0; /* R76: still executing; the cache evicts it later */
+            list->last_use = 0;
             return NVN_FRONT_HANDLED;
         }
-        remove_list(replay, link);
+        remove_list(replay, list->pprev);
         return NVN_FRONT_HANDLED;
     }
     bool submit_commands = NAME_IS("nvnQueueSubmitCommands");
