@@ -5,8 +5,9 @@ the game. See [LEGAL.md](LEGAL.md).
 
 ## Current status
 
-The Nintendo Switch 2 Edition (update 393216) reaches the movement tutorial at
-Gare de Lumiose on PS5. The station autosave loads from the title screen.
+The Nintendo Switch 2 Edition (update 393216) reaches playable streets in
+the Vert District on PS5. Both the station and city autosaves have loaded
+from the title screen.
 The original lighting shader now runs with the corrected fullscreen vertex
 position. The renderer also handles depth and stencil resampling, HDR image
 writes, layered lighting, the first bloom levels and indexed particle meshes.
@@ -18,7 +19,7 @@ shaders now use 32-lane subgroups on PS5, count each group once and reserve
 space for every visible instance. This fixed the gaps and flickering wall
 sections seen when turning the camera toward the posters.
 
-The tested local pack contains 15,461 translated shaders. A separate test
+The tested local pack contains 15,595 translated shaders. A separate test
 profile ran the opening through Prism Tower and into the daytime train scene.
 The station test used the regular save profile. The repository excludes the
 game, translated shaders, pipeline cache and saves.
@@ -63,6 +64,28 @@ pipeline cache and excluded loading and screenshot capture. The log showed
 no missing command lists, unsupported shaders, failed draws or skipped draw
 replays during that interval.
 
+## Station exit and Vert District
+
+The station exit loaded the city on PS5. A fiber suspended by one worker
+resumed on another at the address that previously stopped the game. It
+completed normally, and the test reached player control in the Vert District.
+The host regression test also alternates the same fiber between two workers
+1,000 times. Worker stacks stay on their original threads.
+
+The local pack gained 134 translated shaders during this test. Reloading the
+plaza with the updated pack restored the sky, tower and street trees. The
+renderer now uses the shared render area for the city's full-resolution
+color buffers and half-resolution depth buffer.
+
+In a stationary 20.04-second plaza sample with frame generation enabled,
+the PS5 rendered 866 frames (43.21 fps) and generated 866 additional frames.
+There were no failed draws or skipped replays in that sample. This area
+remains below the native 60 fps target.
+
+The station exit glow now uses an opacity of one for the missing vertex
+component. The texture still controls the fade. The arch, wall and posters
+remain visible around the bright doorway in the PS5 capture.
+
 ## Other checks and limitations
 
 Both Prism Tower particle simulations ran on PS5. A separate 15-second sample
@@ -78,10 +101,11 @@ clears before station gameplay. An earlier build stopped presenting frames
 in one station test. A mutex timeout race was reproduced and fixed
 separately. The cause of that earlier stall is unconfirmed.
 
-These results cover the opening and the station. New shader compilation and
-loading can still cause stalls. Lighting and effects have not been compared
-frame by frame with the original game. Later areas, battles and the original
-Switch edition remain untested. See the [bring-up plan](docs/ZA_BRINGUP_PLAN.md)
+These results cover the opening, station and first city plaza. New shader
+compilation and loading can still cause stalls. Some shots in the narrated
+sequence were dark on the earlier pack. The updated pack was verified in
+the plaza, and the full narration still needs a second pass. Later areas,
+battles and the original Switch edition remain untested. See the [bring-up plan](docs/ZA_BRINGUP_PLAN.md)
 for the original scope.
 
 ## Where the code comes from
