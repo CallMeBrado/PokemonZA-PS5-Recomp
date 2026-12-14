@@ -1916,8 +1916,10 @@ static void report_stat_names(FILE *log, uint64_t window_ns)
             extern uint64_t rec_wait_ns, rec_wait_count;
             fprintf(log, "Graphics lock waits=%" PRIu64 " ms=%.1f yields=%" PRIu64 " | recording lock waits=%" PRIu64
                          " ms=%.1f | by thread gfx_wait/rec_wait/gfx_hold ms",
-                    gfx_wait_count, gfx_wait_ns * 1e-6, gfx_yields, rec_wait_count, rec_wait_ns * 1e-6);
-            gfx_wait_ns = gfx_wait_count = gfx_yields = rec_wait_ns = rec_wait_count = 0;
+                    gfx_wait_count, gfx_wait_ns * 1e-6, gfx_yields,
+                    __atomic_exchange_n(&rec_wait_count, 0, __ATOMIC_RELAXED),
+                    __atomic_exchange_n(&rec_wait_ns, 0, __ATOMIC_RELAXED) * 1e-6);
+            gfx_wait_ns = gfx_wait_count = gfx_yields = 0;
 #if defined(__PROSPERO__)
             const unsigned threads = atomic_load_explicit(&stat_thread_count, memory_order_acquire);
             for (unsigned i = 0; i < threads && i < STAT_THREADS; ++i) {
@@ -5701,10 +5703,22 @@ static void gfx_restore(unsigned depth)
  * Front object changes take both locks (graphics first), so recording never
  * sees them half done; the worker never takes this one. */
 static pthread_mutex_t rec_mutex = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local unsigned rec_depth;
+/* Keep the worker's timing data with its recursion depth. The worker slot
+ * has process lifetime. Resolve it outside the lock, and publish wait
+ * totals only after the next worker is free to record. */
+static _Thread_local struct {
+    unsigned depth;
+    StatThread *entry;
+    uint64_t held_since, waited;
+} rec_thread;
 uint64_t rec_wait_ns, rec_wait_count;
 static void rec_acquire(void)
 {
+    if (!rec_thread.entry)
+        rec_thread.entry = lock_stat_entry();
+    StatThread *entry = rec_thread.entry;
+    const uint64_t tag = entry ? atomic_load_explicit(&entry->id, memory_order_relaxed) : 1;
+    rec_thread.waited = 0;
     if (pthread_mutex_trylock(&rec_mutex) != 0) {
         const uint64_t start = stat_now_ns();
         /* Three Z-A workers interleave thousands of short encoder calls per
@@ -5723,27 +5737,34 @@ static void rec_acquire(void)
                 !pthread_mutex_trylock(&rec_mutex))
                 break;
         }
-        const uint64_t waited = stat_now_ns() - start;
+        rec_thread.waited = stat_now_ns() - start;
+    }
+    atomic_store_explicit(&rec_owner_id, tag, memory_order_relaxed);
+    rec_thread.held_since = stat_now_ns();
+}
+
+static void rec_release(void)
+{
+    atomic_store_explicit(&rec_owner_id, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&rec_mutex);
+    const uint64_t waited = rec_thread.waited;
+    if (waited) {
         __atomic_add_fetch(&rec_wait_ns, waited, __ATOMIC_RELAXED);
         __atomic_add_fetch(&rec_wait_count, 1, __ATOMIC_RELAXED);
-        StatThread *entry = lock_stat_entry();
-        if (entry)
-            atomic_fetch_add_explicit(&entry->rec_wait_ns, waited, memory_order_relaxed);
+        if (rec_thread.entry)
+            atomic_fetch_add_explicit(&rec_thread.entry->rec_wait_ns, waited, memory_order_relaxed);
     }
-    atomic_store_explicit(&rec_owner_id, lock_owner_tag(), memory_order_relaxed);
 }
-static uint64_t rec_held_since;   /* Z-A bring-up: who holds the recording lock for long */
+
 static void rec_lock(void)
 {
-    if (rec_depth++ == 0) {
+    if (rec_thread.depth++ == 0)
         rec_acquire();
-        rec_held_since = stat_now_ns();
-    }
 }
 static void rec_unlock(void)
 {
-    if (rec_depth && --rec_depth == 0) {
-        const uint64_t held = stat_now_ns() - rec_held_since;
+    if (rec_thread.depth && --rec_thread.depth == 0) {
+        const uint64_t held = stat_now_ns() - rec_thread.held_since;
         static unsigned long_holds;
         if (held > UINT64_C(200000000) && long_holds < 30) {
             ++long_holds;
@@ -5751,17 +5772,15 @@ static void rec_unlock(void)
                     __builtin_return_address(0), stat_call_name ? stat_call_name : "-");
             fflush(probe_log);
         }
-        atomic_store_explicit(&rec_owner_id, 0, memory_order_relaxed);
-        pthread_mutex_unlock(&rec_mutex);
+        rec_release();
     }
 }
 static unsigned rec_release_all(void)
 {
-    const unsigned depth = rec_depth;
+    const unsigned depth = rec_thread.depth;
     if (depth) {
-        rec_depth = 0;
-        atomic_store_explicit(&rec_owner_id, 0, memory_order_relaxed);
-        pthread_mutex_unlock(&rec_mutex);
+        rec_thread.depth = 0;
+        rec_release();
     }
     return depth;
 }
@@ -5769,8 +5788,7 @@ static void rec_restore(unsigned depth)
 {
     if (depth) {
         rec_acquire();
-        rec_held_since = stat_now_ns();
-        rec_depth = depth;
+        rec_thread.depth = depth;
     }
 }
 static bool gfx_held_now(void)
@@ -5819,7 +5837,7 @@ static void replay_execute_yield(void *opaque)
     /* Inline submit still owns the recording lock. Giving up graphics
      * here lets a second thread acquire graphics and wait for recording
      * while this thread waits to reacquire graphics. Only yield unlocked. */
-    if (rec_depth || ++since_yield < 48 || !gfx_depth || !atomic_load_explicit(&gfx_waiters, memory_order_relaxed))
+    if (rec_thread.depth || ++since_yield < 48 || !gfx_depth || !atomic_load_explicit(&gfx_waiters, memory_order_relaxed))
         return;
     since_yield = 0;
     const unsigned before = atomic_load_explicit(&gfx_waiters, memory_order_relaxed);
