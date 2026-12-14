@@ -287,11 +287,9 @@ static void port_settings_once(void)
     hzn_hid_ps4_rumble_level = loaded.rumble;
 }
 
-/* R96: the game's frame limiter (0x710089df20) targets 60.0f / 1.0f frames a
- * second; ps5/build/patch-lift.py makes it call this for the numerator every
- * frame instead. Its delta time stays measured, so the game's speed is right
- * at any rate. Uncapped is 1000 (a 1 ms period: no wait); the display's
- * refresh (FIFO) is then the limit. debug/framecap overrides the menu. */
+/* The Z-A timing loop queries the cap once per update before distributing
+ * the step to the game's clocks. A 60 Hz presentation cap alone would
+ * advance the 30 Hz simulation twice as fast. */
 /* 1.2.6, Uncapped: the event hold (uncapped_frame below) keeps the game at 60 while it is set. */
 static volatile bool uncapped_hold;
 
@@ -3773,9 +3771,8 @@ static void report_load_stats(void)
     /* Count each interpolated image once even if it spans multiple refreshes. */
     const uint64_t generated = live_output.fg_generated - previous_generated;
     previous_generated = live_output.fg_generated;
-    if (generated || pokopia_settings.frame_generation)
-        fprintf(probe_log, "Frame output real=%" PRIu64 " generated=%" PRIu64 " game_fps=%.3f output_fps=%.3f\n",
-                presents, generated, presents * 1e9 / window, (presents + generated) * 1e9 / window);
+    fprintf(probe_log, "Frame output real=%" PRIu64 " generated=%" PRIu64 " game_fps=%.3f output_fps=%.3f\n",
+            presents, generated, presents * 1e9 / window, (presents + generated) * 1e9 / window);
     presents = 0;
     fprintf(probe_log, "Frame times max_ms=%.1f over33ms=%" PRIu64 " over50ms=%" PRIu64 " over100ms=%" PRIu64 "\n",
             frame_max * ms, over33, over50, over100);
@@ -5023,21 +5020,24 @@ static NvnFrontReplyKind present_nvn_frame(const uint64_t x[32])
         previous_cap = frame_cap;
     }
     if (frame_cap && frame_cap * 1000u < refresh_mhz - 1000u) {
-        /* At 30, keep a whole number of vblanks on both 59.94 and 119.88 Hz.
-         * A 33 ms period gains a refresh every 23 frames at 119.88 Hz. Use
-         * a wall-clock 30 on displays without a matching refresh multiple. */
+        /* Align both rates to 59.94/119.88 Hz. Fall back to wall time
+         * when the display has no matching refresh multiple. */
         const uint64_t refreshes_per_frame = (refresh_mhz + 500u * frame_cap) / (1000u * frame_cap);
         const uint64_t target_mhz = 1000u * frame_cap * refreshes_per_frame;
         const bool aligned = refresh_mhz + 500u >= target_mhz && refresh_mhz <= target_mhz + 500u;
-        const uint64_t frame = (live_output.fg_wanted || (frame_cap == 30 && aligned)) && refreshes_per_frame >= 2
+        const uint64_t frame = aligned && refreshes_per_frame >= 2
                                    ? refreshes_per_frame * UINT64_C(1000000000000) / refresh_mhz
-                                   : frame_cap == 30 ? UINT64_C(1000000000) / 30 : UINT64_C(16400000);
+                                   : UINT64_C(1000000000) / frame_cap;
         const uint64_t now = stat_now_ns();
         if (cap_due > now) {
             present_pace_until = cap_due;
             STAT_ADD(stat_paced_frames, 1);
         }
-        cap_due = (cap_due > now ? cap_due : now) + frame;
+        /* At 60 Hz a single late frame should not move every later deadline.
+         * Drop the accumulated delay after a full missed period. */
+        if (cap_due < now && (frame_cap != 60 || now - cap_due >= frame))
+            cap_due = now;
+        cap_due += frame;
     }
     if (replay_worker_running) {
         NvnFrontQueueInfo queue;

@@ -75,6 +75,32 @@ def link_or_copy(source, dest):
         shutil.copy2(source, dest)
 
 
+def prepare_za_timing(source, folder):
+    """Use the game's own duration table in the verified 393216 update loop.
+
+    The original lift remains untouched. Mode 1 requests 33,333,334 ns. Mode
+    0 requests 16,666,667 ns. Apply the override after the base-rate setting
+    and before distributing the step to the clocks. Pauses, slower steps and
+    the original per-channel exclusions stay under the game's control.
+    """
+    text = source.read_text(encoding="utf-8")
+    start = text.find("void f_7101b29660(")
+    end = text.find("\n}", start)
+    expected = "4edfff98f4985199f2c06f33fb9b6e6016e4ad1c505fec2a1881ce35003c78d8"
+    if start < 0 or end < 0 or hashlib.sha256(text[start:end + 2].encode()).hexdigest() != expected:
+        raise Fail("Unrecognized Z-A timing function. Expected the Switch 2 Edition update 393216 lift.")
+    entry = text.index("L_7101b29738:", start, end) + len("L_7101b29738:")
+    # pokopia_frame_limit_bits is already exported to the split runtime.
+    decl = 'extern "C" uint32_t pokopia_frame_limit_bits(void);\n'
+    step = "\n  if (c->x[20] == 1 && pokopia_frame_limit_bits() == 0x42700000u) c->x[20] = 0;\n "
+    data = (text[:start] + decl + text[start:entry] + step + text[entry:]).encode()
+    dest = folder / source.name
+    if not dest.is_file() or dest.read_bytes() != data:
+        folder.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    return dest
+
+
 def copy_framegen(out):
     """Ship the interpolation model with every title containing the renderer."""
     dest = out / "framegen"
@@ -295,7 +321,6 @@ class Build:
         for name, lift in self.cfg["lift"].items():
             if not lift.is_dir():
                 raise Fail(f"missing lifted module {name}: {lift}")
-            # patch-lift.py (Pokopia's frame limiter and native inflate) targets Pokopia's main: not run for Z-A.
             obj = packed / f"obj-{name}"
             units = []
             for source in sorted(lift.glob("*.cpp")):
@@ -304,6 +329,10 @@ class Build:
                 if name == "main" and source.stem in PACKED_UNITS:
                     extra = ["-DPOKOPIA_PACKED_FLOAT32"] + extra
                     obj_dir = packed / "obj"
+                if name == "main" and source.stem == "c_125":
+                    source = prepare_za_timing(source, packed / "za-timing")
+                    extra += ["-I", str(lift)]
+                    obj_dir = packed / "obj-za-timing"
                 units.append((source, obj_dir / (source.stem + ".o"), extra + flags))
             self.compile_all(units, f"game {name}")
             self.archive([u[1] for u in units], self.work / f"libpokopia-{name}-ps5.a")
