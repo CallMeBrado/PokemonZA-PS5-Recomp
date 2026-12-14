@@ -265,6 +265,31 @@ static void test_particle_mesh(void)
     assert(expand_particle_mesh(&d, &out, &data) && !data);
 }
 
+static void test_delayed_second_call(void)
+{
+    uint8_t first = OP_PASS_DEPTH;
+    RecordedList list = {.handle = FIRST_LIST_HANDLE, .count = 23, .bytes = 1631,
+                         .used = 1, .operations = &first, .uses = 1};
+    const uint64_t late = FIRST_LIST_HANDLE + 8 * 260231;
+    assert(retain_small_list(&list, late));
+    assert(!retain_small_list(&list, FIRST_LIST_HANDLE + 8 * 524289));
+    list.uses = 0;
+    assert(!retain_small_list(&list, late));
+    assert(retain_small_list(&list, FIRST_LIST_HANDLE + 8 * 131072));
+    list.uses = 1;
+    first = OP_UNIFORM;
+    assert(!retain_small_list(&list, late));
+    list.count = 2;
+    assert(retain_small_list(&list, late));
+    list.bytes = 4097;
+    assert(!retain_small_list(&list, late));
+    list.bytes = 786;
+    first = OP_COPY;
+    assert(!retain_small_list(&list, late));
+    list.count = 0;
+    assert(!retain_small_list(&list, FIRST_LIST_HANDLE + 8));
+}
+
 static void test_compute_submit(void)
 {
     const unsigned cp = NVN_SHADER_COMPUTE;
@@ -340,6 +365,7 @@ int main(void)
 {
     test_storage_outputs();
     test_compute_submit();
+    test_delayed_second_call();
     test_particle_depth();
     test_particle_mesh();
     test_bloom_inputs();

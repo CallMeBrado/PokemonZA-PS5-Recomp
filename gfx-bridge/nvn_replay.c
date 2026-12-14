@@ -583,6 +583,25 @@ static void remove_list(NvnReplay *replay, RecordedList **link)
     free(list);
 }
 
+/* A camera turn can call the same per-object list again well after
+ * its first frame. At the station the second call of a depth-state
+ * batch or a uniform + draw pair can be 160k-260k recordings later.
+ * Give those candidates longer to earn a second reference. The byte
+ * reserve and the pressure path in evict_lists still take precedence. */
+static bool retain_small_list(const RecordedList *list, uint64_t next_handle)
+{
+    if (!list->handle || !list->count || list->bytes > 4096)
+        return false;
+    const uint64_t distance = handle_sequence(next_handle) - handle_sequence(list->handle);
+    if (distance <= 131072)
+        return true;
+    if (list->uses != 1 || distance > 524288 || !list->used)
+        return false;
+    const uint8_t first = list->operations[0];
+    return (first == OP_PASS_DEPTH && list->count > 1) ||
+           (first == OP_UNIFORM && list->count == 2);
+}
+
 /* Z-A: evicts from the oldest end of the chain until at most keep_count lists and keep_bytes bytes remain.
  * A list used recently (or pinned) goes back to the head instead, so the chain stays in rough LRU order and a
  * trim only touches what it frees. Sorting all ~150k lists each time cost ~0.9 s per trim. */
@@ -598,14 +617,8 @@ static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
            (replay->list_count > keep_count || replay->list_bytes > keep_bytes) && moved < replay->list_count) {
         RecordedList *list = replay->tail;
         const uint64_t idle = replay->use_clock - list->last_use;
-        /* Some static station lists are first called 50-75k recordings
-         * after creation. Count issued handles here, since use_clock also
-         * advances hundreds of times within one CallCommands. Do not let
-         * an empty list or a large one-off frame displace a small setter. */
-        const bool recent_small = list->count && list->bytes <= 4096 && list->handle &&
-            handle_sequence(replay->next_handle) - handle_sequence(list->handle) <= 131072;
         const bool reuse = list->handle && list->bytes <= reserve &&
-            (list->handle < replay->bootstrap_end || recent_small ||
+            (list->handle < replay->bootstrap_end || retain_small_list(list, replay->next_handle) ||
              (list->uses >= 2 && idle < (UINT64_C(1) << 23)));
         if (reuse)
             reserve -= list->bytes;
