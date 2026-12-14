@@ -382,6 +382,17 @@ class Builder:
             game_build = ("ps5/build/patch-lift.py", "ps5/build/native-inflate.h", "ps5/build/winbuild.py")
             runtime_inputs = {
                 "boot/r41-cold-check/loader_native.c": ("loader_native",),
+                "boot/r41-cold-check/za_pipeline_cache.h": ("loader_native",),
+                "gfx-bridge/live_draw_generic.inc": ("live_draw",),
+                "gfx-bridge/live_draw.h": ("live_draw", "loader_native", "nvn_replay"),
+                "gfx-bridge/live_texture_upload.c": ("live_texture_upload",),
+                "gfx-bridge/nvn_front.c": ("nvn_front",),
+                "gfx-bridge/nvn_replay.c": ("nvn_replay",),
+                "gfx-bridge/port_settings.c": ("port_settings",),
+                "gfx-bridge/vk_adapter.c": ("vk_adapter",),
+                "gfx-bridge/vk_adapter.h": ("live_compute", "live_draw", "live_texture_upload", "loader_native",
+                                            "nvn_replay", "setup_screen", "vk_adapter", "vk_copy", "vk_program"),
+                "gfx-bridge/vk_program.c": ("vk_program",),
                 "gfx-bridge/debug_overlay_pixels.h": ("loader_native", "live_present"),
                 "gfx-bridge/orbis_memory.c": ("orbis_memory",),
                 "gfx-bridge/orbis_memory.h": ("loader_native", "orbis_memory"),
