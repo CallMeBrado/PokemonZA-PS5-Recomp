@@ -265,6 +265,33 @@ static void test_particle_mesh(void)
     assert(expand_particle_mesh(&d, &out, &data) && !data);
 }
 
+static void test_compute_submit(void)
+{
+    const unsigned cp = NVN_SHADER_COMPUTE;
+    PassState first = {0}, next = {0};
+    first.uniform_mask[cp] = 1u << 5;
+    first.uniforms[cp][5] = (BufferRange){0x5000, 320};
+    first.texture_mask[cp] = 1u << 4;
+    first.textures[cp][4] = 123;
+    first.texture_mask[NVN_SHADER_FRAGMENT] = 3;
+    ComputeBindings saved;
+    save_compute_bindings(&saved, &first, 1, 2);
+    restore_compute_bindings(&next, &saved, 2, 2);
+    restore_compute_bindings(&next, &saved, 1, 3);
+    assert(!next.uniform_mask[cp] && !next.texture_mask[cp]);
+    restore_compute_bindings(&next, &saved, 1, 2);
+    assert(next.uniform_mask[cp] == 32 && next.uniforms[cp][5].size == 320);
+    assert(next.texture_mask[cp] == 16 && next.textures[cp][4] == 123);
+    assert(!next.texture_mask[NVN_SHADER_FRAGMENT]);
+    next.uniforms[cp][5] = (BufferRange){0};
+    next.textures[cp][4] = 0;
+    assert(saved.textures[4] == 123 && saved.uniforms[5].address);
+    save_compute_bindings(&saved, &next, 1, 2);
+    restore_compute_bindings(&first, &saved, 1, 2);
+    assert(first.texture_mask[cp] == 16 && !first.textures[cp][4]);
+    assert(first.uniform_mask[cp] == 32 && !first.uniforms[cp][5].address);
+}
+
 static void test_storage_outputs(void)
 {
     NvnFrontTextureInfo info = {0};
@@ -295,6 +322,7 @@ static void test_storage_outputs(void)
 int main(void)
 {
     test_storage_outputs();
+    test_compute_submit();
     test_particle_mesh();
     test_bloom_inputs();
     test_sampled_aspects();

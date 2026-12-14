@@ -402,7 +402,42 @@ typedef struct {
     uint32_t slot, input, stride;
 } XfbMatch;
 
+/* Z-A submits the emitter camera constants and depth texture in a separate
+ * list before the simulations. Preserve compute descriptors on the execution
+ * thread only. Queue changes, failed jobs and explicit unbinds discard them. */
+typedef struct {
+    uint64_t device, queue;
+    BufferRange uniforms[UNIFORM_BUFFERS];
+    uint64_t textures[TEXTURE_SLOTS];
+    uint32_t uniform_mask, texture_mask;
+} ComputeBindings;
+
+static void restore_compute_bindings(PassState *pass, const ComputeBindings *saved,
+                                     uint64_t device, uint64_t queue)
+{
+    if (saved->device != device || saved->queue != queue)
+        return;
+    const unsigned stage = NVN_SHADER_COMPUTE;
+    pass->uniform_mask[stage] = saved->uniform_mask;
+    pass->texture_mask[stage] = saved->texture_mask;
+    memcpy(pass->uniforms[stage], saved->uniforms, sizeof saved->uniforms);
+    memcpy(pass->textures[stage], saved->textures, sizeof saved->textures);
+}
+
+static void save_compute_bindings(ComputeBindings *saved, const PassState *pass,
+                                  uint64_t device, uint64_t queue)
+{
+    const unsigned stage = NVN_SHADER_COMPUTE;
+    saved->device = device;
+    saved->queue = queue;
+    saved->uniform_mask = pass->uniform_mask[stage];
+    saved->texture_mask = pass->texture_mask[stage];
+    memcpy(saved->uniforms, pass->uniforms[stage], sizeof saved->uniforms);
+    memcpy(saved->textures, pass->textures[stage], sizeof saved->textures);
+}
+
 struct NvnReplay {
+    ComputeBindings executed_compute;
     XfbProbe xfb_history[XFB_HISTORY];
     XfbMatch xfb_samples[XFB_SAMPLES];
     char xfb_writers[XFB_SAMPLES][17];
@@ -5756,7 +5791,7 @@ static const RecordedList *command_at(NvnReplay *replay, const uint8_t *handles,
 }
 
 struct NvnReplayJob {
-    uint64_t device;
+    uint64_t device, queue;
     uint32_t count;
     const RecordedList **batch;
     uint64_t submit_start;
@@ -5774,7 +5809,7 @@ void nvn_replay_trace_submission(const NvnReplayJob *job, uint64_t seq)
 
 static NvnFrontReplyKind run_job(NvnReplay *replay, NvnReplayJob *job);
 
-static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint32_t count, uint64_t array)
+static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint64_t queue, uint32_t count, uint64_t array)
 {
     const NvnReplayConfig *config = &replay->config;
     if (!count)
@@ -5825,7 +5860,7 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint32_t cou
             }
         }
         if (job) {
-            *job = (NvnReplayJob){device, count, batch, submit_start};
+            *job = (NvnReplayJob){device, queue, count, batch, submit_start};
             if (config->enqueue(config->opaque, job)) {
                 nvn_replay_submit_ns += replay_now_ns() - submit_start;
                 return NVN_FRONT_HANDLED;
@@ -5839,7 +5874,7 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint32_t cou
             fprintf(nvn_replay_error_log, "Replay inline submit enqueue_configured=%d\n", config->enqueue != NULL);
             fflush(nvn_replay_error_log);
         }
-        NvnReplayJob job = {device, count, batch, submit_start};
+        NvnReplayJob job = {device, queue, count, batch, submit_start};
         nvn_replay_submit_ns += replay_now_ns() - submit_start;
         return run_job(replay, &job);
     }
@@ -5866,9 +5901,14 @@ static NvnFrontReplyKind run_job(NvnReplay *replay, NvnReplayJob *job)
     /* Lists in one submit share state. Validation and other submits must not
      * read or mutate this job's pass, including during asynchronous replay. */
     PassState pass = {0};
+    restore_compute_bindings(&pass, &replay->executed_compute, job->device, job->queue);
     for (uint32_t i = 0; i < job->count && result == NVN_FRONT_HANDLED; ++i)
         if (job->batch[i])
             result = run_list(replay, job->device, job->batch[i], &pass);
+    if (result == NVN_FRONT_HANDLED)
+        save_compute_bindings(&replay->executed_compute, &pass, job->device, job->queue);
+    else
+        memset(&replay->executed_compute, 0, sizeof replay->executed_compute);
     if (pass.draws) {
         TRACE("pass summary draws=%u bound=%u rebound=%u depth=%u\n",
               pass.draws, pass.bound, pass.rebound, pass.with_depth);
@@ -6235,7 +6275,7 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
     if (!nvn_front_get_queue(replay->config.front, x[0], &queue))
         return NVN_FRONT_INVALID_GUEST;
     if (submit_commands)
-        return submit(replay, queue.device, (uint32_t)x[1], x[2]);
+        return submit(replay, queue.device, x[0], (uint32_t)x[1], x[2]);
     /* Copies are submitted immediately, so there is no buffered work to flush. */
     return !finish || replay->config.finish(replay->config.opaque) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
 }
