@@ -4971,7 +4971,13 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
         return NVN_FRONT_INVALID_GUEST;
     PokopiaVkTexture *texture = image.native;
     if (!texture || !texture->backing.image || !texture->render_serial) {
+        /* The first submit can contain depth work only. Inline replay
+         * must release a valid unwritten swap image just as the worker does. */
+#if defined(__PROSPERO__)
+        if (replay_worker_thread || (texture && texture->backing.image)) {
+#else
         if (replay_worker_thread) {
+#endif
             release_nvn_image(x[1], index); /* R78: nothing drawn yet; drop this frame */
             static unsigned dropped;   /* Z-A bring-up: why nothing reaches the window image */
             if (++dropped % 300 == 1) {
