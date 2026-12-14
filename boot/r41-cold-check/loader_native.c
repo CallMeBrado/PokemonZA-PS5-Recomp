@@ -3939,26 +3939,22 @@ static void destroy_nvn_sync(void *opaque, void *object)
     free(sync);
 }
 
+/* Guest encoders record CPU lists. Replay allocates the actual Vulkan command
+ * buffers per batch. The front end needs only an opaque generation token so
+ * memory callbacks can distinguish a replacement at the same guest address.
+ * Serialized by rec_lock. Never reuse a token, even after finalization. */
 static void *create_nvn_command_buffer(void *opaque, void *device)
 {
-    PokopiaVkAdapter *adapter = opaque;
-    if (device != adapter)
+    static uintptr_t generation;
+    if (!opaque || device != opaque || generation == UINTPTR_MAX)
         return NULL;
-    VkCommandBuffer command = VK_NULL_HANDLE;
-    VkResult result = pokopia_vk_command_buffer_open(adapter, &command);
-    if (result != VK_SUCCESS) {
-        fprintf(probe_log, "Vulkan command buffer allocation failed (%d)\n", result);
-        fflush(probe_log);
-        return NULL;
-    }
-    fputs("NVN command buffer backed by a Vulkan primary command buffer\n", probe_log);
-    fflush(probe_log);
-    return command;
+    return (void *)(++generation);
 }
 
 static void destroy_nvn_command_buffer(void *opaque, void *object)
 {
-    pokopia_vk_command_buffer_close(opaque, object);
+    (void)opaque;
+    (void)object;
 }
 
 static bool execute_nvn_copy(void *opaque, const void *source, void *destination, size_t bytes)
@@ -6233,8 +6229,8 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
      * on two game threads). */
     if (!call_name && !vi_adapter_is_call(&vi, address))
         return false;
-    bool record_only = call_name && !strncmp(call_name, "nvnCommandBuffer", 16) &&
-                       strcmp(call_name + 16, "Initialize") && strcmp(call_name + 16, "Finalize");
+    /* Initialize and finalize now update CPU-side encoder state only. */
+    bool record_only = call_name && !strncmp(call_name, "nvnCommandBuffer", 16);
     /* Queue calls that only validate and hand work to the replay worker (or do
      * nothing): the game's submit thread waited ~1.2 s a window for the worker. */
     if (!record_only && call_name && replay_worker_running && !strncmp(call_name, "nvnQueue", 8))
