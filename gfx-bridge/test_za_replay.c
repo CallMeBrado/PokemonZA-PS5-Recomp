@@ -190,8 +190,29 @@ static void test_sampled_aspects(void)
     assert(sampled_aspect(&d, both, &view) && !view);
 }
 
+static void test_bloom_inputs(void)
+{
+    const char *bloom = "0adde9799609e8c4";
+    PokopiaVkTexture source = {.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32};
+    PokopiaGenericDraw draw = {.texture_count = 1};
+    draw.textures[0] = (PokopiaGenericTexture){.texture = &source, .binding = 128};
+    PokopiaGenericTexture out = {.binding = 129};
+    assert(!bloom_zero_input(&draw, "another shader", 1, &out));
+    assert(!bloom_zero_input(&draw, bloom, 0, &out));
+    assert(!bloom_zero_input(&draw, bloom, 2, &out));
+    assert(bloom_zero_input(&draw, bloom, 1, &out));
+    assert(out.texture == &source && out.binding == 129);
+    assert(!memcmp(out.swizzle, (const uint8_t[]){0, 0, 0, 1}, 4));
+    assert(!draw.textures[0].swizzle[3]);
+    out.binding = 130;
+    assert(bloom_zero_input(&draw, bloom, 2, &out) && out.binding == 130);
+    source.format = VK_FORMAT_R32_SFLOAT;
+    assert(!bloom_zero_input(&draw, bloom, 2, &out));
+}
+
 int main(void)
 {
+    test_bloom_inputs();
     test_sampled_aspects();
     test_stream_bounds();
     test_scissor_bounds();

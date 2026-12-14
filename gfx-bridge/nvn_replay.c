@@ -3798,6 +3798,27 @@ static const ParsedResources *parsed_resources(const char *resources)
  * loader reads and clears it at each present to keep frame generation off on loading screens. */
 volatile unsigned nvn_replay_world_draws;
 
+/* The first Z-A bloom upsample levels have no smaller input yet.
+ * The shader always reads RGB from both optional slots. Reuse the
+ * valid source with a constant black swizzle so it can still produce
+ * the blurred image and the brightness threshold for the next level. */
+static bool bloom_zero_input(const PokopiaGenericDraw *draw, const char *hash, unsigned slot,
+                             PokopiaGenericTexture *out)
+{
+    if ((slot != 1 && slot != 2) || out->binding != 128 + slot || !draw->texture_count ||
+        !hash || strcmp(hash, "0adde9799609e8c4"))
+        return false;
+    const PokopiaGenericTexture *source = &draw->textures[0];
+    if (source->binding != 128 || !source->texture || source->texture->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+        return false;
+    const uint32_t binding = out->binding;
+    *out = *source;
+    out->binding = binding;
+    /* All four zeroes mean identity internally. The shader ignores alpha. */
+    memcpy(out->swizzle, (const uint8_t[]){0, 0, 0, 1}, 4);
+    return true;
+}
+
 static void trace_texture_miss(const PokopiaVkProgramStage *stages, unsigned stage, const Draw *record,
                                unsigned slot, uint64_t handle, unsigned target, VkExtent2D size)
 {
@@ -4023,6 +4044,9 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                 if (!generic_resolve_texel(config, device, record->texture_pool, handle, texture,
                                            &texel_sources[draw.texture_count], execute))
                     GENERIC_SKIP("general draw: texture buffer did not resolve");
+            } else if (!handle && stage == NVN_SHADER_FRAGMENT && item->nvn_target == TARGET_2D &&
+                       bloom_zero_input(&draw, stages[stage].hash, slot, texture)) {
+                /* A deliberately unbound lower mip. */
             } else if (!generic_resolve_texture(config->front, device, record->texture_pool, record->sampler_pool,
                                                 handle, item->nvn_target, texture,
                                                 &texture_infos[draw.texture_count], execute)) {
@@ -4104,6 +4128,9 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                     if (!generic_resolve_texel(config, device, record->texture_pool, handle, texture,
                                                &texel_sources[draw.texture_count], execute))
                         GENERIC_SKIP("general draw: texture buffer did not resolve");
+                } else if (!handle && stage == NVN_SHADER_FRAGMENT && nvn_target == TARGET_2D &&
+                           bloom_zero_input(&draw, stages[stage].hash, slot, texture)) {
+                    /* A deliberately unbound lower mip. */
                 } else if (!generic_resolve_texture(config->front, device, record->texture_pool, record->sampler_pool,
                                                     handle, nvn_target, texture,
                                                     &texture_infos[draw.texture_count], execute)) {
