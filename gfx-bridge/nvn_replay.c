@@ -165,6 +165,8 @@ _Static_assert(TEXTURE_SLOTS <= 32, "texture slot mask must fit in 32 bits");
 
 typedef struct {
     PassRaster raster;
+    uint64_t fragment_images[8];
+    uint8_t fragment_image_mask;
     PassTargets targets;
     float viewport[4], depth_range[2];
     int32_t scissor[4];
@@ -180,7 +182,7 @@ typedef struct {
 typedef enum {
     OP_COPY, OP_CLEAR, OP_DEPTH_CLEAR, OP_DRAW, OP_DISPATCH, OP_SYNC, OP_TIMESTAMP, OP_COPY_TEXTURE,
     OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR,
-    OP_PASS_COLOR, OP_PASS_MASK, OP_PASS_BLEND, OP_PASS_DEPTH, OP_DEPTH_RANGE, OP_UNIFORM,
+    OP_PASS_IMAGE, OP_PASS_COLOR, OP_PASS_MASK, OP_PASS_BLEND, OP_PASS_DEPTH, OP_DEPTH_RANGE, OP_UNIFORM,
     OP_TEXTURE_POOL, OP_SAMPLER_POOL, OP_TEXTURE_HANDLE, OP_PACKED_DRAW,
 } OperationKind;
 
@@ -196,6 +198,7 @@ typedef struct {
         uint64_t timestamp_address;
         TextureCopy copy_texture;
         TextureBufferCopy copy_to_buffer;
+        TextureBinding image;
         PassColor color;
         uint32_t masks;
         PassBlend blend;
@@ -335,6 +338,7 @@ static size_t operation_payload_size(OperationKind kind)
         [OP_TARGETS] = sizeof(PassTargets),
         [OP_VIEWPORT] = sizeof(float[4]),
         [OP_SCISSOR] = sizeof(int32_t[4]),
+        [OP_PASS_IMAGE] = TEXTURE_BINDING_BYTES,
         [OP_PASS_COLOR] = sizeof(PassColor),
         [OP_PASS_MASK] = sizeof(uint32_t),
         [OP_PASS_BLEND] = sizeof(PassBlend),
@@ -1524,11 +1528,8 @@ static NvnFrontReplyKind bind_texture(NvnReplay *replay, const uint64_t x[32])
     return NVN_FRONT_HANDLED;
 }
 
-/* R57: NVN's BindImage(cmdbuf, stage, slot, image handle) is BindTexture's
- * twin for writable images. Nothing the bridge runs binds images yet, so
- * dispatches and draws that need one are skipped elsewhere. Command memory is
- * charged like BindTexture (inferred, noted once) to keep the guest's
- * accounting in step. */
+/* BindImage has the same guest charge as BindTexture. Fragment image
+ * setters must reach cached draws in submission order, including unbinds. */
 static NvnFrontReplyKind bind_image(NvnReplay *replay, const uint64_t x[32])
 {
     Recording *r = *find_recording(replay, x[0]);
@@ -1540,8 +1541,14 @@ static NvnFrontReplyKind bind_image(NvnReplay *replay, const uint64_t x[32])
         return NVN_FRONT_INVALID_GUEST;
     const bool compute = stage == NVN_SHADER_COMPUTE;
     const size_t command_bytes = compute ? (encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 12 : 0) : (encoder[0x13] & 8 ? 20 : 16);
-    if (!charge_recording(replay, r, command_bytes, compute && !command_bytes ? 16 : 0))
+    if (stage == NVN_SHADER_FRAGMENT && slot < 8) {
+        const Operation op = {.kind = OP_PASS_IMAGE, .data.image = {
+            .handle = x[3], .stage = NVN_SHADER_FRAGMENT, .slot = (uint8_t)slot}};
+        if (append_metered(replay, r, &op, command_bytes, 0) != NVN_FRONT_HANDLED)
+            return NVN_FRONT_BOUNDARY;
+    } else if (!charge_recording(replay, r, command_bytes, compute && !command_bytes ? 16 : 0)) {
         return NVN_FRONT_BOUNDARY;
+    }
     /* R73: compute images are bound for the general compute path. */
     if (compute && slot < 8) {
         r->compute_images[slot] = x[3];
@@ -5469,6 +5476,13 @@ static void update_pass(PassState *pass, OperationKind kind, const uint8_t *data
     } else if (kind == OP_SCISSOR) {
         memcpy(pass->scissor, data, sizeof pass->scissor);
         pass->scissor_set = true;
+    } else if (kind == OP_PASS_IMAGE) {
+        TextureBinding image;
+        memcpy(&image, data, TEXTURE_BINDING_BYTES);
+        if (image.slot < 8 && image.stage == NVN_SHADER_FRAGMENT) {
+            pass->fragment_images[image.slot] = image.handle;
+            pass->fragment_image_mask |= (uint8_t)(1u << image.slot);
+        }
     } else if (kind == OP_PASS_COLOR) {
         memcpy(&pass->raster.color, data, sizeof pass->raster.color);
         pass->raster.color_set = true;
@@ -5546,6 +5560,11 @@ static void bind_pass(PassState *pass, Draw *draw)
         memcpy(draw->more_targets, t->colors + 1, sizeof draw->more_targets);
         memcpy(draw->target_levels, t->levels, sizeof draw->target_levels);
         memcpy(draw->target_layers, t->layers, sizeof draw->target_layers);
+    }
+    for (unsigned mask = pass->fragment_image_mask; mask; mask &= mask - 1) {
+        const unsigned i = __builtin_ctz(mask);
+        draw->fragment_images[i] = pass->fragment_images[i];
+        draw->fragment_image_mask |= (uint8_t)(1u << i);
     }
     bind_raster_pass(&pass->raster, draw);
     if (draw->depth_target)

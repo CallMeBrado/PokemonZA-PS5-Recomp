@@ -46,6 +46,8 @@ static void test_pass_state(void)
     PassState pass = {0};
     const PassTargets targets = {.count = 4, .colors = {0, 21, 0, 23}, .depth = 31, .depth_layer = 2};
     update_pass(&pass, OP_TARGETS, (const uint8_t *)&targets);
+    TextureBinding image = {.stage = NVN_SHADER_FRAGMENT, .handle = 123, .slot = 2};
+    update_pass(&pass, OP_PASS_IMAGE, (const uint8_t *)&image);
     const uint32_t mask = 0xf0f0;
     update_pass(&pass, OP_PASS_MASK, (const uint8_t *)&mask);
     const PassDepth depth = {.test = 1, .write = 1, .func = 4};
@@ -55,12 +57,17 @@ static void test_pass_state(void)
     assert(!a.target && a.target_count == 4 && a.more_targets[0] == 21 && a.more_targets[2] == 23);
     assert(a.depth_target == 31 && a.depth_layer == 2 && a.depth_func == 4);
     assert(a.state.depth_test && a.state.depth_write && a.color_write_masks == mask);
+    assert(a.fragment_image_mask == 4 && a.fragment_images[2] == 123);
+    image.handle = 0;
+    update_pass(&pass, OP_PASS_IMAGE, (const uint8_t *)&image);
     const uint32_t zero = 0;
     update_pass(&pass, OP_PASS_MASK, (const uint8_t *)&zero);
     const PassTargets next = {.count = 1, .colors = {11}};
     update_pass(&pass, OP_TARGETS, (const uint8_t *)&next);
     Draw b = source;
     bind_pass(&pass, &b);
+    assert(b.fragment_image_mask == 4 && !b.fragment_images[2]);
+    assert(!source.fragment_image_mask && a.fragment_images[2] == 123);
     assert(b.target == 11 && b.target_count == 1 && !b.more_targets[0] && !b.depth_target);
     assert(!b.color_write_masks && !b.state.color_write_mask);
     assert(a.color_write_masks == mask && source.target == 12 && source.color_write_masks == 15);
