@@ -185,8 +185,11 @@ static bool index_exports(void)
     return true;
 }
 
+static FILE *za_fiber_log;
+
 bool pokopia_boot_init(FILE *log, uint64_t mapped_bytes)
 {
+    za_fiber_log = log;
     uint64_t seed;
     const HznGetInfoLayout layout = {
         /* Z-A: its SDK (system resource size > 0) backs its heap with MapPhysicalMemory in the alias region, not
@@ -676,6 +679,10 @@ void nx_catch_call(Ctx *cpu, void (*body)(Ctx *, uint64_t))
     }
     guest_catch_count = depth;
 }
+
+#if defined(__PROSPERO__) && defined(POKOPIA_GFX) && !defined(POKOPIA_GAME_MODULE)
+#include "za_fiber.inc"
+#endif
 
 bool pokopia_guest_longjmp(Ctx *cpu, uint64_t address)
 {

@@ -58,7 +58,7 @@ echo "==> linking"
    -e _start -o "$work/pokopia.elf" \
    "$work/obj/app_crt.o" "$work/obj/app_cpp_runtime.o" "$BUILD"/obj/runtime/*.o \
    "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so" \
-   --start-group "${game_libs[@]}" "$opus_build/libopus.a" --end-group \
+   --wrap=f_7500143a74 --start-group "${game_libs[@]}" "$opus_build/libopus.a" --end-group \
    "${radv_link_inputs[@]}" \
    --as-needed "$SDK"/target/lib/*.so 2> "$work/link.err" ||
    { grep -E 'error|undefined' "$work/link.err" | sort | uniq -c | sort -rn | head -40; exit 1; }

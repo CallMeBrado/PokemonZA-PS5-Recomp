@@ -341,6 +341,9 @@ class Build:
                    str(self.work / "stubs/libSceContentExport.so"), "--start-group"]
                 + [str(l) for l in game_libs] + [str(c["opus_lib"]), "--end-group"]
                 + inputs + ["--as-needed"] + [str(s) for s in stub_sos] + ["--hash-style=gnu"])
+        if not self.split:
+            # The SDK swaps guest stacks. Keep native continuations in sync.
+            args.append("--wrap=f_7500143a74")
         rsp = self.work / "link.rsp"
         rsp.write_text("\n".join('"' + a.replace("\\", "/") + '"' for a in args), encoding="utf-8")
         log("linking")
