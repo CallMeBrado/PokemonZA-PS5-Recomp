@@ -3676,6 +3676,13 @@ static bool sampled_aspect(const NvnFrontTextureDescriptorInfo *desc, VkImageAsp
     return true;
 }
 
+static bool neutral_cube_signature(const NvnFrontTextureConfig *config, VkFormat native)
+{
+    return config->width == config->height &&
+           ((config->width == 32 && config->format == 0x4d && native == VK_FORMAT_BC7_UNORM_BLOCK) ||
+            (config->width == 16 && config->format == 0x49 && native == VK_FORMAT_BC4_UNORM_BLOCK));
+}
+
 static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t record_texture_pool,
                                     uint64_t record_sampler_pool, uint64_t handle,
                                     uint32_t expected_target, PokopiaGenericTexture *out, NvnFrontTextureInfo *info,
@@ -3745,12 +3752,11 @@ static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t r
             return true;
         }
     }
-    /* A one-layer BC7 placeholder cannot be made into a valid cube view.
-     * Use an independent black cube for the exact Z-A fallback signature. */
+    /* One-layer placeholders cannot be made into valid cube views.
+     * The opening city pan also binds a 16x16 RGTC1 image to a cube slot. */
     if (expected_target == TARGET_CUBE && target == TARGET_2D && config->depth == 1 &&
-        config->width == 32 && config->height == 32 && config->format == 0x4d &&
         desc.has_view && desc.view[7] == 0x3f && native->array_layers == 1 &&
-        native->format == VK_FORMAT_BC7_UNORM_BLOCK) {
+        neutral_cube_signature(config, native->format)) {
         out->neutral_cube = true;
         out->texture = NULL;
         out->guest_info = NULL;

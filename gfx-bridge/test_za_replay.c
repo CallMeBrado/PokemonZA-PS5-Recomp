@@ -215,6 +215,19 @@ static void test_sampled_aspects(void)
     assert(sampled_aspect(&d, both, &view) && !view);
 }
 
+static void test_cube_placeholder(void)
+{
+    NvnFrontTextureConfig config = {.width = 16, .height = 16, .format = 0x49};
+    assert(neutral_cube_signature(&config, VK_FORMAT_BC4_UNORM_BLOCK));
+    assert(!neutral_cube_signature(&config, VK_FORMAT_BC4_SNORM_BLOCK));
+    config.height = 32;
+    assert(!neutral_cube_signature(&config, VK_FORMAT_BC4_UNORM_BLOCK));
+    config.width = 32;
+    assert(!neutral_cube_signature(&config, VK_FORMAT_BC4_UNORM_BLOCK));
+    config.format = 0x4d;
+    assert(neutral_cube_signature(&config, VK_FORMAT_BC7_UNORM_BLOCK));
+}
+
 static void test_narration_inputs(void)
 {
     const char *hash = "095e6de36398102d";
@@ -426,6 +439,7 @@ int main(void)
     test_particle_depth();
     test_particle_mesh();
     test_bloom_inputs();
+    test_cube_placeholder();
     test_narration_inputs();
     test_sampled_aspects();
     test_stream_bounds();

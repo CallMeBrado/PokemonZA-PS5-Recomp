@@ -54,7 +54,7 @@ static VkResult generic_neutral_cube(PokopiaVkAdapter *adapter)
     };
     const VkResult result = pokopia_vk_texture_open(adapter, &config, &adapter->neutral_cube);
     if (result == VK_SUCCESS && adapter->log) {
-        fputs("NVN cube fallback: using one neutral black cube for the 32x32 BC7 2D placeholder\n", adapter->log);
+        fputs("NVN cube fallback: using one neutral black cube for 2D placeholders\n", adapter->log);
         fflush(adapter->log);
     }
     return result;
