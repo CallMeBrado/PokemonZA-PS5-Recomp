@@ -39,8 +39,9 @@ The previous input could report 25 ms of work during a 16.7 ms interval
 in the city, causing the simulation to advance too quickly.
 
 Each update normally uses the game's 16,666,667 ns step. Once a full
-extra display period accumulates, it uses the original 33,333,334 ns step for one update. The clock selector
-runs once before the game distributes time to its active channels.
+extra display period accumulates, it uses the original 33,333,334 ns
+step for one update. The clock selector runs once before the game
+distributes time to its active channels.
 
 This keeps average movement speed close to the 30 fps baseline between
 30 and 60 fps. The different step sizes can still produce uneven motion.
@@ -152,11 +153,28 @@ seconds over 19.949 real seconds (58.65 fps). This measures the shared
 clock during combat. Individual cooldowns and later fights still need
 separate comparisons.
 
+### First battle and controller feedback
+
+The first trainer battle sent HID command 201 to two handheld vibration
+handles. The missing handler stopped the game during combat. With the
+handler enabled, a PS5 replay on a test save reached the victory screen.
+The local pad now receives vibration from both FullKey and Handheld,
+matching the way the port publishes controller input. The motor routing
+was checked with a host callback. Physical rumble strength is unverified.
+
+Run the controller regression test from the repository root with a C11
+compiler.
+
+```sh
+cc -std=c11 -O2 horizon/test_hid_vibration.c horizon/hid.c horizon/cmif.c -o /tmp/test_hid_vibration
+/tmp/test_hid_vibration
+```
+
+## Other checks and limitations
+
 The station exit glow now uses an opacity of one for the missing vertex
 component. The texture still controls the fade. The arch, wall and posters
 remain visible around the bright doorway in the PS5 capture.
-
-## Other checks and limitations
 
 Both Prism Tower particle simulations ran on PS5. A separate 15-second sample
 after the effects appeared averaged 29.97 fps. A scene transition later in
@@ -171,11 +189,11 @@ clears before station gameplay. An earlier build stopped presenting frames
 in one station test. A mutex timeout race was reproduced and fixed
 separately. The cause of that earlier stall is unconfirmed.
 
-These results cover the opening, station and first city plaza. New shader
+These results cover the opening, station, first plaza and first battle. New shader
 compilation and loading can still cause stalls. Some shots in the narrated
 sequence were dark on the earlier pack. The updated pack was verified in
 the plaza, and the full narration still needs a second pass. Later areas,
-later battles and the original Switch edition remain untested. See the [bring-up plan](docs/ZA_BRINGUP_PLAN.md)
+other battles and the original Switch edition remain untested. See the [bring-up plan](docs/ZA_BRINGUP_PLAN.md)
 for the original scope.
 
 ## Where the code comes from
