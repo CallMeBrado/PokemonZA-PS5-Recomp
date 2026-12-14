@@ -454,7 +454,7 @@ struct NvnReplay {
     RecordedList *by_handle[LIST_BUCKETS];
 };
 
-enum { LIST_CACHE_BYTES = 128u * 1024 * 1024, LIST_CACHE_KEEP = 64 };   /* Z-A: 12 MiB evicted lists before CallCommands */
+enum { LIST_CACHE_BYTES = 192u * 1024 * 1024, LIST_CACHE_KEEP = 64 };
 const char *nvn_replay_boundary_reason;
 uint64_t nvn_replay_lists_evicted, nvn_replay_evicted_submits;
 size_t nvn_replay_cached_lists, nvn_replay_cached_list_bytes;
@@ -563,8 +563,15 @@ static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
            (replay->list_count > keep_count || replay->list_bytes > keep_bytes) && moved < replay->list_count) {
         RecordedList *list = replay->tail;
         const uint64_t idle = replay->use_clock - list->last_use;
+        /* Some static station lists are first called 50-75k recordings
+         * after creation. Count issued handles here, since use_clock also
+         * advances hundreds of times within one CallCommands. Do not let
+         * an empty list or a large one-off frame displace a small setter. */
+        const bool recent_small = list->count && list->bytes <= 1024 && list->handle &&
+            handle_sequence(replay->next_handle) - handle_sequence(list->handle) <= 131072;
         const bool reuse = list->handle && list->bytes <= reserve &&
-            (list->handle < replay->bootstrap_end || (list->uses >= 2 && idle < (UINT64_C(1) << 20)));
+            (list->handle < replay->bootstrap_end || recent_small ||
+             (list->uses >= 2 && idle < (UINT64_C(1) << 23)));
         if (reuse)
             reserve -= list->bytes;
         if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < age || reuse) {
@@ -596,7 +603,7 @@ static void evict_lists_for_heap(NvnReplay *replay)
 
 extern FILE *nvn_replay_error_log;
 
-/* Evict least recently submitted lists down to three quarters of the budget. */
+/* Leave one eighth of the list budget free after a trim. */
 static void trim_lists(NvnReplay *replay)
 {
     if (replay->list_bytes <= LIST_CACHE_BYTES)
