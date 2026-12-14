@@ -1811,14 +1811,15 @@ static void generic_key(const PokopiaGenericDraw *draw, GenericKey *key)
 }
 
 /* Trace the first uses of the scene pipelines without changing draws or adding GPU waits.
- * The byte minima are the highest static reads of VS cb9 (binding 10). The ff54 shader
- * also reads it dynamically, so a sufficient static range cannot prove every access safe. */
-static void generic_scene_probe(FILE *log, const PokopiaGenericDraw *d, const GenericWork *work, unsigned build)
+ * The byte minima are the highest static reads of VS cb9 (binding 10). Some variants
+ * read it dynamically, so a sufficient static range cannot prove every access safe. */
+static void generic_scene_probe(FILE *log, const PokopiaGenericDraw *d, const GenericWork *work, const GenericKey *key, unsigned build)
 {
     static const struct { const char *vs; uint32_t cb9; } watched[] = {
         {"b455f089537132ea", 1852}, {"cc6064080407c149", 1544}, {"69d54358e2205f03", 1852},
         {"972813ea03201cf3", 1852}, {"fc191c469c5461a8", 1852}, {"ff54628e27b83d6b", 1852},
         {"413eefe35b70764f", 1852}, {"583233278c8fd69a", 1852},
+        {"7ba2c66ccb9848aa", 1860}, {"904f985c3dfb9d59", 1860},
     };
     static unsigned traces;
     if (!d->vertex_shader.hash || traces >= 16)
@@ -1870,10 +1871,22 @@ static void generic_scene_probe(FILE *log, const PokopiaGenericDraw *d, const Ge
                              (b.stride && (uint64_t)last > (d->streams[i].bytes ? d->streams[i].bytes - 1 : 0) / b.stride));
         fprintf(log, " vb%u=%zu/%u%s", b.binding, d->streams[i].bytes, b.stride, outside ? "!start" : "");
     }
+    fprintf(log, " blend=%#x", key->blend_bits);
+    for (unsigned i = 0; i < key->color_count; ++i)
+        if (key->color_formats[i])
+            fprintf(log, " rt%u=f%d/%x", i, (int)key->color_formats[i], key->color_masks[i]);
     uint32_t cb9 = 0;
     for (unsigned i = 0; i < d->uniform_count; ++i) {
-        if (d->uniforms[i].binding == 10)
+        if (d->uniforms[i].binding == 10) {
             cb9 = work->uniform_bytes[i];
+            /* The two particle tables start one vector after their parameters. */
+            const uint8_t *data = d->uniforms[i].data.data;
+            for (size_t off = 272; data && off + 12 <= cb9 && off <= 560; off += 288) {
+                float params[3];
+                memcpy(params, data + off, sizeof params);
+                fprintf(log, " table%zu=%g/%g/%g", off, params[0], params[1], params[2]);
+            }
+        }
         fprintf(log, " b%u=%u%s", d->uniforms[i].binding, work->uniform_bytes[i], work->uniform_buffers[i] ? "d" : "");
     }
     for (unsigned i = 0; i < d->texture_count; ++i)
@@ -1994,7 +2007,7 @@ static VkResult generic_pipeline(PokopiaVkAdapter *adapter, const DrawFunctions 
                 draw->fragment_shader.hash ? draw->fragment_shader.hash : "-",
                 draw->extent.width, draw->extent.height, key.color_count, (int)depth_format,
                 draw->texture_count, draw->attribute_count);
-        generic_scene_probe(log, draw, work, build);
+        generic_scene_probe(log, draw, work, &key, build);
         fflush(log);
     }
     VkResult result = fn->CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, NULL, &work->pipeline);
