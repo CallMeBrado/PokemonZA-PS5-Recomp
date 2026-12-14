@@ -115,9 +115,26 @@ typedef struct {
     NvnReplayTextureCopySide side;
 } TextureBufferCopy;
 
+/* A recorded secondary buffer may be shared by multiple passes. Preserve the
+ * actual setters in the operation stream, including setter-only lists. Both
+ * CallCommands and CopyCommands already inline this stream in order. */
+typedef struct {
+    uint64_t colors[8], depth;
+    uint8_t count, layers[8], levels[8];
+    bool unsupported;
+} PassTargets;
+
+typedef struct {
+    PassTargets targets;
+    float viewport[4], depth_range[2];
+    int32_t scissor[4];
+    bool targets_set, viewport_set, depth_range_set, scissor_set;
+    unsigned draws, bound, rebound, with_depth;
+} PassState;
+
 typedef enum {
     OP_COPY, OP_CLEAR, OP_DEPTH_CLEAR, OP_DRAW, OP_DISPATCH, OP_SYNC, OP_TIMESTAMP, OP_COPY_TEXTURE,
-    OP_COPY_TO_BUFFER,
+    OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE,
 } OperationKind;
 
 typedef struct {
@@ -132,6 +149,9 @@ typedef struct {
         uint64_t timestamp_address;
         TextureCopy copy_texture;
         TextureBufferCopy copy_to_buffer;
+        PassTargets targets;
+        float viewport[4], depth_range[2];
+        int32_t scissor[4];
     } data;
 } Operation;
 
@@ -256,11 +276,15 @@ static size_t operation_payload_size(OperationKind kind)
         [OP_TIMESTAMP] = sizeof(uint64_t),
         [OP_COPY_TEXTURE] = sizeof(TextureCopy),
         [OP_COPY_TO_BUFFER] = sizeof(TextureBufferCopy),
+        [OP_TARGETS] = sizeof(PassTargets),
+        [OP_VIEWPORT] = sizeof(float[4]),
+        [OP_SCISSOR] = sizeof(int32_t[4]),
+        [OP_DEPTH_RANGE] = sizeof(float[2]),
     };
     return (unsigned)kind < sizeof sizes / sizeof sizes[0] ? sizes[kind] : 0;
 }
 
-_Static_assert(OP_COPY_TO_BUFFER <= UINT8_MAX, "recorded operation kind must fit in one byte");
+_Static_assert(OP_DEPTH_RANGE <= UINT8_MAX, "recorded operation kind must fit in one byte");
 
 /* Only draws need aligned payloads. The replay reads those directly and keeps
  * the smaller command types packed. malloc and realloc align the stream base. */
@@ -1072,7 +1096,18 @@ static NvnFrontReplyKind set_render_targets(NvnReplay *replay, const uint64_t x[
         ++skip_counts[SKIP_CLEAR];
     /* The NVN2 depth attachment path replaces 16 bytes of
      * disable commands with 124 bytes, then records its 16-byte control entry. */
-    if (!charge_recording(replay, recording, 76 + 32 * present + (x[4] ? 108 : 0), x[4] ? 16 : 0))
+    Operation op = {.kind = OP_TARGETS, .data.targets = {
+        .count = (uint8_t)count, .depth = x[4], .unsupported = unsupported,
+    }};
+    memcpy(op.data.targets.colors, targets, sizeof targets);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (layers[i] > UINT8_MAX || levels[i] > UINT8_MAX)
+            op.data.targets.unsupported = true;
+        op.data.targets.layers[i] = (uint8_t)layers[i];
+        op.data.targets.levels[i] = (uint8_t)levels[i];
+    }
+    if (append_metered(replay, recording, &op, 76 + 32 * present + (x[4] ? 108 : 0),
+                       x[4] ? 16 : 0) != NVN_FRONT_HANDLED)
         return NVN_FRONT_BOUNDARY;
     memcpy(recording->targets, targets, sizeof targets);
     memcpy(recording->target_layers, layers, sizeof layers);
@@ -1484,7 +1519,9 @@ static NvnFrontReplyKind set_rectangle(NvnReplay *replay, const uint64_t x[32], 
             for (unsigned i = 0; i < 4; ++i)
                 next[i] = (float)(int32_t)x[i + 1];
         }
-        if (!charge_recording(replay, recording, 36, 0))
+        Operation op = {.kind = OP_VIEWPORT};
+        memcpy(op.data.viewport, next, sizeof next);
+        if (append_metered(replay, recording, &op, 36, 0) != NVN_FRONT_HANDLED)
             return NVN_FRONT_BOUNDARY;
         memcpy(recording->viewport, next, sizeof next);
         recording->viewport_set = true;
@@ -1502,7 +1539,9 @@ static NvnFrontReplyKind set_rectangle(NvnReplay *replay, const uint64_t x[32], 
             for (unsigned i = 0; i < 4; ++i)
                 next[i] = (int32_t)x[i + 1];
         }
-        if (!charge_recording(replay, recording, 12, 0))
+        Operation op = {.kind = OP_SCISSOR};
+        memcpy(op.data.scissor, next, sizeof next);
+        if (append_metered(replay, recording, &op, 12, 0) != NVN_FRONT_HANDLED)
             return NVN_FRONT_BOUNDARY;
         memcpy(recording->scissor, next, sizeof next);
         recording->scissor_set = true;
@@ -1674,7 +1713,9 @@ static NvnFrontReplyKind set_depth_range(NvnReplay *replay, const uint64_t x[32]
     }
     if (!range)
         return NVN_FRONT_INVALID_GUEST;
-    if (!charge_recording(replay, r, 28, 0))
+    Operation op = {.kind = OP_DEPTH_RANGE};
+    memcpy(op.data.depth_range, range, sizeof op.data.depth_range);
+    if (append_metered(replay, r, &op, 28, 0) != NVN_FRONT_HANDLED)
         return NVN_FRONT_BOUNDARY;
     memcpy(r->depth_range, range, sizeof r->depth_range);
     return NVN_FRONT_HANDLED;
@@ -2465,36 +2506,12 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
             if (!r->textures[stage][slot])
                 r->textures[stage][slot] = replay->inherit.textures[stage][slot];
     probe_xfb_writer(replay, r, x, indexed, base_vertex, instanced);
-    NvnFrontTextureInfo target = {0}, depth_target = {0};
-    /* R63: up to eight colour targets. color0 must be present when there are
-     * several; later empty slots are allowed. R62 lumped every rejection into one
-     * note, so each reason is now noted separately. */
+    /* The snapshot inherited from another recording is only a fallback.
+     * Validate the effective attachments and rectangles at execution. In
+     * particular a depth-only list may be recorded while a colour target
+     * happens to be current on another encoder. */
     const uint32_t target_count = r->target_count > 8 ? 8 : r->target_count;
     const bool has_color = target_count >= 1 && r->targets[0];
-    if (!has_color && !r->depth_target)
-        { note_skip("general record: no colour or depth target bound"); return NVN_FRONT_BOUNDARY; }
-    if (!has_color && target_count > 1)
-        { note_skip("general record: several targets but color0 empty"); return NVN_FRONT_BOUNDARY; }
-    if (has_color && !r->program[NVN_SHADER_FRAGMENT])
-        { note_skip("general record: colour target without fragment program"); return NVN_FRONT_BOUNDARY; }
-    if (has_color && !get_layered_color_target(replay, r->device, r->targets[0], &target))
-        { note_skip("general record: color0 not renderable (unknown, 3D, cube or block format)"); return NVN_FRONT_BOUNDARY; }
-    for (uint32_t i = 1; i < target_count; ++i) {
-        NvnFrontTextureInfo more;
-        if (!r->targets[i])
-            continue;
-        if (!get_layered_color_target(replay, r->device, r->targets[i], &more))
-            { note_skip("general record: MRT colorN not renderable (unknown, 3D, cube or block format)"); return NVN_FRONT_BOUNDARY; }
-        if (mip_size(more.create_info.config.width, r->target_levels[i]) !=
-                mip_size(target.create_info.config.width, r->target_levels[0]) ||
-            mip_size(more.create_info.config.height, r->target_levels[i]) !=
-                mip_size(target.create_info.config.height, r->target_levels[0]))
-            { note_skip("general record: MRT targets differ in size"); return NVN_FRONT_BOUNDARY; }
-    }
-    if (r->depth_target && !get_depth_target(replay, r->device, r->depth_target, &depth_target))
-        { note_skip("general record: depth target not usable (unknown, mipmapped or not D16/D24S8)"); return NVN_FRONT_BOUNDARY; }
-    if (!r->viewport_set || !r->scissor_set || r->scissor[2] <= 0 || r->scissor[3] <= 0)
-        { note_skip("general record: viewport or scissor not set"); return NVN_FRONT_BOUNDARY; }
     if ((r->raster_bound & 15) != 15)
         { note_skip("general record: colour, mask, polygon or depth state never bound"); return NVN_FRONT_BOUNDARY; }
     if (r->unsupported_color)
@@ -2503,18 +2520,6 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         { note_skip("general record: non-fill polygon mode"); return NVN_FRONT_BOUNDARY; }
     if (r->unsupported_multisample)
         { note_skip("general record: multisample state unsupported"); return NVN_FRONT_BOUNDARY; }
-    const NvnFrontTextureConfig *attachment = has_color ? &target.create_info.config : &depth_target.create_info.config;
-    const uint32_t color_level = has_color ? r->target_levels[0] : 0;
-    const uint32_t attachment_width = mip_size(attachment->width, color_level);
-    const uint32_t attachment_height = mip_size(attachment->height, color_level);
-    /* R73: a mip-level colour target may keep a larger depth target bound. */
-    if (has_color && r->depth_target &&
-        (color_level ? (depth_target.create_info.config.width < attachment_width ||
-                        depth_target.create_info.config.height < attachment_height)
-                     : (depth_target.create_info.config.width != attachment_width ||
-                        depth_target.create_info.config.height != attachment_height)))
-        { note_skip("general record: depth target size differs from color target"); return NVN_FRONT_BOUNDARY; }
-
     Operation operation = {.kind = OP_DRAW};
     Draw *draw = &operation.data.draw;
     draw->generic = true;
@@ -2533,7 +2538,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     draw->depth_bias_values[1] = r->polygon_offset[1];
     draw->depth_target = r->depth_target;
     draw->program[0] = r->program[NVN_SHADER_VERTEX];
-    draw->program[1] = has_color ? r->program[NVN_SHADER_FRAGMENT] : 0;
+    draw->program[1] = r->program[NVN_SHADER_FRAGMENT];
     draw->texture_pool = r->texture_pool;
     draw->sampler_pool = r->sampler_pool;
     memcpy(draw->fragment_textures, r->textures[NVN_SHADER_FRAGMENT], sizeof draw->fragment_textures);
@@ -2563,20 +2568,17 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     draw->depth_func = r->depth_func;
     draw->index = indexed ? (BufferRange){x[4], (size_t)count * draw->index_size} : (BufferRange){0};
     PokopiaLiveDraw *state = &draw->state;
-    state->target = target.native;
-    state->depth_target = depth_target.native;
-    state->extent = (VkExtent2D){attachment_width, attachment_height};
     state->viewport = (VkViewport){r->viewport[0], r->viewport[1] + r->viewport[3], r->viewport[2],
                                    -r->viewport[3], r->depth_range[0], r->depth_range[1]};
-    state->scissor = (VkRect2D){{r->scissor[0], r->scissor[1]}, {(uint32_t)r->scissor[2], (uint32_t)r->scissor[3]}};
+    if (r->scissor[2] > 0 && r->scissor[3] > 0)
+        state->scissor = (VkRect2D){{r->scissor[0], r->scissor[1]}, {(uint32_t)r->scissor[2], (uint32_t)r->scissor[3]}};
     state->color_write_mask = r->color_write_mask;
     state->front_face = r->front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     state->blend_enable = r->blend_enable;
     state->blend = snapshot_blend(replay, r);
     state->depth_test = r->depth_test;
     state->depth_write = r->depth_write;
-    const PokopiaVkTexture *depth_texture = depth_target.native;
-    state->stencil_test = r->stencil_test && depth_texture && (depth_texture->aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
+    state->stencil_test = r->stencil_test;
     if (state->stencil_test && (!snapshot_stencil(r, 0, &state->stencil[0]) || !snapshot_stencil(r, 1, &state->stencil[1])))
         { note_skip("general record: stencil state not mapped"); return NVN_FRONT_BOUNDARY; }
     state->vertex_count = indexed ? 0 : count;
@@ -3464,6 +3466,13 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                                return NVN_FRONT_HANDLED; } while (0)
     if (!config->draw_generic)
         GENERIC_SKIP(NULL);
+    if (!record->target && !record->depth_target)
+        GENERIC_SKIP("general draw: no usable attachment in current pass");
+    if (record->target && !record->program[NVN_SHADER_FRAGMENT])
+        GENERIC_SKIP("general draw: colour target without fragment program");
+    if (!(record->state.viewport.width > 0) || !record->state.viewport.height ||
+        !record->state.scissor.extent.width || !record->state.scissor.extent.height)
+        GENERIC_SKIP("general draw: empty viewport or scissor");
     PokopiaGenericDraw draw = {0};
     uint8_t driver_constants[2][0x1000];
     uint64_t fragment_handles[64];
@@ -3480,6 +3489,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         draw.color_levels[0] = record->target_count ? record->target_levels[0] : 0;
         if (draw.color_levels[0] >= attachment.create_info.config.levels)
             GENERIC_SKIP("general draw: target level beyond the texture");
+        draw.extent = (VkExtent2D){mip_size(attachment.create_info.config.width, draw.color_levels[0]),
+                                   mip_size(attachment.create_info.config.height, draw.color_levels[0])};
         for (uint32_t i = 1; i < draw.color_count; ++i) {
             if (!record->more_targets[i - 1])
                 continue;
@@ -3490,6 +3501,9 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
             draw.color_levels[i] = record->target_levels[i];
             if (draw.color_levels[i] >= attachment.create_info.config.levels)
                 GENERIC_SKIP("general draw: target level beyond the texture");
+            if (mip_size(attachment.create_info.config.width, draw.color_levels[i]) != draw.extent.width ||
+                mip_size(attachment.create_info.config.height, draw.color_levels[i]) != draw.extent.height)
+                GENERIC_SKIP("general draw: MRT targets differ in size");
         }
         for (uint32_t i = 0; i < draw.color_count; ++i) {
             const PokopiaVkTexture *color = i ? draw.more_targets[i - 1] : draw.target;
@@ -3504,8 +3518,13 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         if (!get_depth_target(replay, device, record->depth_target, &attachment))
             GENERIC_SKIP("general draw: depth target no longer usable");
         draw.depth_target = attachment.native;
+        const uint32_t w = attachment.create_info.config.width, h = attachment.create_info.config.height;
+        if (!record->target)
+            draw.extent = (VkExtent2D){w, h};
+        else if (draw.color_levels[0] ? (w < draw.extent.width || h < draw.extent.height)
+                                      : (w != draw.extent.width || h != draw.extent.height))
+            GENERIC_SKIP("general draw: depth target size differs from color target");
     }
-    draw.extent = record->state.extent;
 
     NvnFrontTextureInfo texture_infos[POKOPIA_GENERIC_TEXTURES];
     uint64_t texel_sources[POKOPIA_GENERIC_TEXTURES] = {0};
@@ -3794,7 +3813,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     /* NVN DepthFunc: NEVER 1 ... ALWAYS 8; Vulkan counts from 0. */
     draw.depth_compare = record->depth_func >= 1 && record->depth_func <= 8 ?
         (VkCompareOp)(record->depth_func - 1) : VK_COMPARE_OP_ALWAYS;
-    draw.stencil_test = state->stencil_test;
+    const PokopiaVkTexture *depth_texture = draw.depth_target;
+    draw.stencil_test = state->stencil_test && depth_texture && (depth_texture->aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     draw.stencil[0] = state->stencil[0];
     draw.stencil[1] = state->stencil[1];
     draw.depth_bias = record->depth_bias && record->depth_target;
@@ -4804,9 +4824,78 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32], 
     return NVN_FRONT_HANDLED;
 }
 
-static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const RecordedList *list, bool execute)
+/* Operation payloads other than draws need not be naturally aligned. */
+static void update_pass(PassState *pass, OperationKind kind, const uint8_t *data)
+{
+    if (kind == OP_TARGETS) {
+        memcpy(&pass->targets, data, sizeof pass->targets);
+        pass->targets_set = true;
+        TRACE("pass targets count=%u color0=%llx L%u A%u depth=%llx unsupported=%u\n",
+              (unsigned)pass->targets.count, (unsigned long long)pass->targets.colors[0],
+              (unsigned)pass->targets.levels[0], (unsigned)pass->targets.layers[0],
+              (unsigned long long)pass->targets.depth, (unsigned)pass->targets.unsupported);
+    } else if (kind == OP_VIEWPORT) {
+        memcpy(pass->viewport, data, sizeof pass->viewport);
+        pass->viewport_set = true;
+    } else if (kind == OP_SCISSOR) {
+        memcpy(pass->scissor, data, sizeof pass->scissor);
+        pass->scissor_set = true;
+    } else if (kind == OP_DEPTH_RANGE) {
+        memcpy(pass->depth_range, data, sizeof pass->depth_range);
+        pass->depth_range_set = true;
+    }
+}
+
+/* Work on a copy. The same list may be used more than once per submit. */
+static void bind_pass(PassState *pass, Draw *draw)
+{
+    ++pass->draws;
+    if (pass->targets_set) {
+        const PassTargets *t = &pass->targets;
+        ++pass->bound;
+        if (draw->target != t->colors[0] || draw->depth_target != t->depth ||
+            draw->target_levels[0] != t->levels[0] || draw->target_layers[0] != t->layers[0])
+            ++pass->rebound;
+        if (!draw->generic) {
+            draw->generic = true;
+            draw->blend_mask = draw->state.blend_enable ? 1u : 0;
+            draw->color_write_masks = draw->state.color_write_mask;
+        }
+        draw->target = t->unsupported ? 0 : t->colors[0];
+        draw->depth_target = t->unsupported ? 0 : t->depth;
+        draw->target_count = draw->target ? t->count : 0;
+        memcpy(draw->more_targets, t->colors + 1, sizeof draw->more_targets);
+        memcpy(draw->target_levels, t->levels, sizeof draw->target_levels);
+        memcpy(draw->target_layers, t->layers, sizeof draw->target_layers);
+        if (!draw->target)
+            for (unsigned i = 1; i < t->count; ++i)
+                if (t->colors[i])
+                    draw->depth_target = 0; /* sparse MRT without color0 is unsupported */
+    }
+    if (draw->depth_target)
+        ++pass->with_depth;
+    VkViewport *v = &draw->state.viewport;
+    if (pass->viewport_set) {
+        v->x = pass->viewport[0];
+        v->y = pass->viewport[1] + pass->viewport[3];
+        v->width = pass->viewport[2];
+        v->height = -pass->viewport[3];
+    }
+    if (pass->depth_range_set) {
+        v->minDepth = pass->depth_range[0];
+        v->maxDepth = pass->depth_range[1];
+    }
+    if (pass->scissor_set) {
+        const int32_t *s = pass->scissor;
+        draw->state.scissor = (VkRect2D){{s[0], s[1]}, {s[2] > 0 ? (uint32_t)s[2] : 0,
+                                                        s[3] > 0 ? (uint32_t)s[3] : 0}};
+    }
+}
+
+static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const RecordedList *list, PassState *pass)
 {
     size_t offset = 0;
+    const bool execute = pass != NULL;
     for (size_t i = 0; i < list->count; ++i) {
         const OperationKind kind = (OperationKind)list->operations[offset];
         const size_t payload = operation_payload_size(kind);
@@ -4815,6 +4904,11 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
         const size_t data_offset = operation_data_offset(offset, kind);
         const uint8_t *data = list->operations + data_offset;
         offset = data_offset + payload;
+        if (kind >= OP_TARGETS && kind <= OP_DEPTH_RANGE) {
+            if (execute)
+                update_pass(pass, kind, data);
+            continue;
+        }
         const unsigned flags = pokopia_debug_flags;
         const bool draw = kind == OP_DRAW;
         const bool counted = (unsigned)kind < 8;
@@ -4822,7 +4916,12 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
         const bool timed = counted && (weight == 1 || pokopia_timing_sample(nvn_replay_op_calls[kind][execute]));
         const uint64_t op_start = timed ? replay_now_ns() : 0;
         NvnFrontReplyKind result;
-        if (draw && (flags & (1u << 21))) {
+        if (draw && execute) {
+            Draw resolved;
+            memcpy(&resolved, data, sizeof resolved);
+            bind_pass(pass, &resolved);
+            result = run_draw(replay, device, &resolved, true);
+        } else if (draw && (flags & (1u << 21))) {
             result = run_draw(replay, device, (const Draw *)data, execute);
         } else {
             Operation operation;
@@ -4904,7 +5003,7 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint32_t cou
         }
         batch[i] = list;
         ((RecordedList *)list)->last_use = ++replay->use_clock;
-        result = run_list(replay, device, list, false);
+        result = run_list(replay, device, list, NULL);
         if (result != NVN_FRONT_HANDLED)
             goto done;
     }
@@ -4947,9 +5046,23 @@ static NvnFrontReplyKind run_job(NvnReplay *replay, NvnReplayJob *job)
     if (config->execute_begin)
         config->execute_begin(config->opaque);
     NvnFrontReplyKind result = NVN_FRONT_HANDLED;
+    /* Lists in one submit share state. Validation and other submits must not
+     * read or mutate this job's pass, including during asynchronous replay. */
+    PassState pass = {0};
     for (uint32_t i = 0; i < job->count && result == NVN_FRONT_HANDLED; ++i)
         if (job->batch[i])
-            result = run_list(replay, job->device, job->batch[i], true);
+            result = run_list(replay, job->device, job->batch[i], &pass);
+    if (pass.draws) {
+        TRACE("pass summary draws=%u bound=%u rebound=%u depth=%u\n",
+              pass.draws, pass.bound, pass.rebound, pass.with_depth);
+        static unsigned samples;
+        unsigned n = ++samples;
+        if (nvn_replay_error_log && (n <= 4 || !(n % 120))) {
+            fprintf(nvn_replay_error_log, "Pass state draws=%u bound=%u rebound=%u depth=%u\n",
+                    pass.draws, pass.bound, pass.rebound, pass.with_depth);
+            fflush(nvn_replay_error_log);
+        }
+    }
     for (uint32_t i = 0; i < job->count; ++i)
         if (job->batch[i])
             __atomic_sub_fetch(&((RecordedList *)job->batch[i])->pinned, 1, __ATOMIC_RELEASE);
