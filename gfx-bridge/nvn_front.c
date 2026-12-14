@@ -233,6 +233,8 @@ typedef struct DescriptorPool {
     bool sampler;
 } DescriptorPool;
 
+enum { COMMAND_BUCKETS = 4096 };
+
 typedef struct CommandBuffer {
     struct CommandBuffer *next;
     uint64_t address;
@@ -257,7 +259,7 @@ struct NvnFront {
     Texture *textures;
     Sampler *samplers;
     DescriptorPool *descriptor_pools;
-    CommandBuffer *command_buffers;
+    CommandBuffer *command_buffers[COMMAND_BUCKETS];
     Program *programs;
     /* R69: address-indexed caches in front of the texture and program lists.
      * Lookups walked lists of thousands of textures; a node leaves its slot
@@ -356,8 +358,13 @@ static DescriptorPool **find_descriptor_pool(DescriptorPool **list, uint64_t add
     return list;
 }
 
-static CommandBuffer **find_command_buffer(CommandBuffer **list, uint64_t address)
+/* Every command charge looks up its encoder while holding the recording
+ * lock. Hash aligned guest addresses so active encoders do not have to
+ * walk past all the command buffers belonging to other worker threads. */
+static CommandBuffer **find_command_buffer(NvnFront *front, uint64_t address)
 {
+    const uint64_t hash = (address >> 4) * UINT64_C(0x9e3779b97f4a7c15);
+    CommandBuffer **list = &front->command_buffers[(hash >> 32) & (COMMAND_BUCKETS - 1)];
     while (*list && (*list)->address != address)
         list = &(*list)->next;
     return list;
@@ -846,8 +853,9 @@ static NvnFrontReplyKind pool_operation(NvnFront *front, uint32_t offset, uint64
             referenced = descriptors->info.memory_pool == x[0];
         for (const Buffer *buffer = front->buffers; !referenced && buffer; buffer = buffer->next)
             referenced = buffer->pool == pool;
-        for (const CommandBuffer *command = front->command_buffers; !referenced && command; command = command->next)
-            referenced = command->info.command_pool == x[0];
+        for (unsigned i = 0; !referenced && i < COMMAND_BUCKETS; ++i)
+            for (const CommandBuffer *c = front->command_buffers[i]; !referenced && c; c = c->next)
+                referenced = c->info.command_pool == x[0];
         unindex_pool(front, pool);
         if (referenced) {
             *link = pool->next;   /* unlinked, not freed */
@@ -2081,7 +2089,7 @@ static NvnFrontReplyKind initialize_command_buffer(NvnFront *front, uint64_t x[3
     if (!front->config.command_buffer_create)
         return NVN_FRONT_BOUNDARY;
 
-    CommandBuffer **link = find_command_buffer(&front->command_buffers, x[0]);
+    CommandBuffer **link = find_command_buffer(front, x[0]);
     CommandBuffer *old = *link;
     CommandBuffer *command = old ? old : malloc(sizeof *command);
     void *native = command ? front->config.command_buffer_create(front->config.backend_opaque, device->native) : NULL;
@@ -2124,7 +2132,7 @@ static void remove_command_buffer(NvnFront *front, CommandBuffer **link)
 
 static NvnFrontReplyKind configure_command_buffer(NvnFront *front, uint32_t offset, const uint64_t x[32])
 {
-    CommandBuffer *command = *find_command_buffer(&front->command_buffers, x[0]);
+    CommandBuffer *command = *find_command_buffer(front, x[0]);
     uint8_t *object = write_guest(front, x[0], COMMAND_BUFFER_BYTES);
     if (!command || !object)
         return NVN_FRONT_INVALID_GUEST;
@@ -2190,7 +2198,7 @@ static NvnFrontReplyKind configure_command_buffer(NvnFront *front, uint32_t offs
 
 static NvnFrontReplyKind get_command_memory(NvnFront *front, uint32_t offset, uint64_t x[32])
 {
-    const CommandBuffer *command = *find_command_buffer(&front->command_buffers, x[0]);
+    const CommandBuffer *command = *find_command_buffer(front, x[0]);
     if (!command)
         return NVN_FRONT_INVALID_GUEST;
     const NvnFrontCommandBufferInfo *info = &command->info;
@@ -2707,7 +2715,7 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
     }
     case COMMAND_BUFFER_INITIALIZE: return initialize_command_buffer(front, x);
     case COMMAND_BUFFER_FINALIZE: {
-        CommandBuffer **command = find_command_buffer(&front->command_buffers, x[0]);
+        CommandBuffer **command = find_command_buffer(front, x[0]);
         if (!*command)
             return NVN_FRONT_INVALID_GUEST;
         remove_command_buffer(front, command);
@@ -2769,9 +2777,10 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
         for (const Object *sync = front->syncs; sync; sync = sync->next)
             if (sync->device == *device)
                 return NVN_FRONT_INVALID_GUEST;
-        for (const CommandBuffer *command = front->command_buffers; command; command = command->next)
-            if (command->info.device == x[0])
-                return NVN_FRONT_INVALID_GUEST;
+        for (unsigned i = 0; i < COMMAND_BUCKETS; ++i)
+            for (const CommandBuffer *c = front->command_buffers[i]; c; c = c->next)
+                if (c->info.device == x[0])
+                    return NVN_FRONT_INVALID_GUEST;
         for (const Program *program = front->programs; program; program = program->next)
             if (program->info.device == x[0])
                 return NVN_FRONT_INVALID_GUEST;
@@ -3194,7 +3203,7 @@ bool nvn_front_get_command_buffer(NvnFront *front, uint64_t address, NvnFrontCom
 {
     if (!front || !info)
         return false;
-    const CommandBuffer *command = *find_command_buffer(&front->command_buffers, address);
+    const CommandBuffer *command = *find_command_buffer(front, address);
     if (!command)
         return false;
     *info = command->info;
@@ -3205,7 +3214,7 @@ bool nvn_front_charge_command_memory(NvnFront *front, uint64_t encoder, size_t c
 {
     if (!front || (command_bytes & 3u) || (control_bytes & 7u))
         return false;
-    CommandBuffer *command = *find_command_buffer(&front->command_buffers, encoder);
+    CommandBuffer *command = *find_command_buffer(front, encoder);
     if (!command)
         return false;
     NvnFrontCommandBufferInfo *info = &command->info;
@@ -3243,8 +3252,9 @@ void nvn_front_destroy(NvnFront *front)
 {
     if (!front)
         return;
-    while (front->command_buffers)
-        remove_command_buffer(front, &front->command_buffers);
+    for (unsigned i = 0; i < COMMAND_BUCKETS; ++i)
+        while (front->command_buffers[i])
+            remove_command_buffer(front, &front->command_buffers[i]);
     while (front->programs)
         remove_program(front, &front->programs);
     while (front->textures)
