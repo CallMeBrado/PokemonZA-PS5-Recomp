@@ -950,7 +950,7 @@ static NvnFrontReplyKind record_timestamp(NvnReplay *replay, const uint64_t x[32
     return NVN_FRONT_HANDLED;
 }
 
-enum { TARGET_2D = 1, TARGET_2D_ARRAY = 4, TARGET_CUBE = 8, FORMAT_RGBA8 = 0x25, FORMAT_D16 = 0x32, FORMAT_D24S8 = 0x35 };
+enum { TARGET_2D = 1, TARGET_3D = 2, TARGET_2D_ARRAY = 4, TARGET_CUBE = 8, FORMAT_RGBA8 = 0x25, FORMAT_D16 = 0x32, FORMAT_D24S8 = 0x35 };
 
 /* R50 skip-and-log. Counters are touched only under the loader's kernel
  * lock (all NVN dispatch holds it), so plain variables suffice. */
@@ -1110,6 +1110,7 @@ static bool get_layered_color_target(NvnReplay *replay, uint64_t device, uint64_
      * environment map (256x256x6, 7 levels) the lighting pass samples for the
      * sky was never drawn, so the sky came out black. */
     return (config->target == TARGET_2D && config->depth == 1) ||
+           (config->target == TARGET_3D && texture->volume_layers && texture->volume_layers == config->depth) ||
            (config->target == TARGET_2D_ARRAY && config->depth >= 1 && texture->array_layers == config->depth) ||
            (config->target == TARGET_CUBE && config->depth == 6 && texture->array_layers == 6);
 }
@@ -1147,6 +1148,8 @@ static bool select_target_layer(NvnReplay *replay, uint64_t address, const NvnFr
     const NvnFrontTextureConfig *config = &target->create_info.config;
     *selected_layer = 0;
     *selected_level = 0;
+    if (config->target == TARGET_3D)
+        return !address; /* full volume only, with the layer selected by the vertex shader */
     if (!address)
         return config->depth == 1;
     const uint8_t *view = replay->config.read_guest(replay->config.opaque, address, 16);
@@ -2131,7 +2134,7 @@ static VkRect2D clear_area(const Recording *recording, const NvnFrontTextureConf
 }
 
 enum {
-    TARGET_3D = 2, COPY_LINEAR_FILTER = 0x1, COPY_MIRROR_MASK = 0x1c,
+    COPY_LINEAR_FILTER = 0x1, COPY_MIRROR_MASK = 0x1c,
     /* An estimate: the SDK sizes this 2D-engine packet at run time. Like a
      * buffer copy, recording modes 1 and 4 spend control memory instead. */
     COPY_TEXTURE_COMMAND_BYTES = 128, COPY_TEXTURE_CONTROL_BYTES = 32,
@@ -3813,6 +3816,15 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
             if (!get_layered_color_target(replay, device, address, &attachment))
                 GENERIC_SKIP("general draw: color target no longer renderable");
             PokopiaVkTexture *color = attachment.native;
+            if (color->volume_layers) {
+                /* NVN can pass eight slots with the last seven unbound. */
+                if (i || record->depth_target)
+                    GENERIC_SKIP("general draw: layered volume with other attachments");
+                for (uint32_t j = 1; j < slots; ++j)
+                    if (record->more_targets[j - 1])
+                        GENERIC_SKIP("general draw: layered volume with another colour attachment");
+                draw.color_count = 1;
+            }
             if (i)
                 draw.more_targets[i - 1] = color;
             else

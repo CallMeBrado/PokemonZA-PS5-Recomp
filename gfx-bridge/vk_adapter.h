@@ -26,6 +26,7 @@ typedef struct PokopiaVkTexture {
     VkFormat format, sample_alias_format;
     VkExtent2D extent;
     uint32_t array_layers;
+    uint32_t volume_layers; /* z slices in a layered attachment view, never image array layers */
     VkImageAspectFlags aspects;
     VkImageLayout layout;
     VkPipelineStageFlags stages;
@@ -60,6 +61,7 @@ typedef struct {
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceMemoryProperties memory;
     VkPhysicalDeviceFeatures features;
+    bool layered_volume_rendering;
     PFN_vkGetPhysicalDeviceImageFormatProperties2 image_format_properties;
     PFN_vkGetPhysicalDeviceFormatProperties format_properties;
     PFN_vkDestroyInstance destroy_instance;

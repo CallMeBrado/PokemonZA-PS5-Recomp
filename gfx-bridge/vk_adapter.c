@@ -633,12 +633,30 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         .usage = view_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
     };
+    /* Preserve the default sampled 3D view. Only request the optional
+     * layered colour view for the single-level grading volume. */
+    const bool lut = volume && config->flags == TEXTURE_COMPRESSIBLE && config->levels == 1 &&
+        config->width == 32 && config->height == 32 && config->depth == 32 &&
+        format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    bool volume_attachment = lut && adapter->layered_volume_rendering;
+    if (volume_attachment) {
+        image.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+        image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
     VkPhysicalDeviceImageFormatInfo2 query = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = image.pNext,
         .format = image.format, .type = image.imageType, .tiling = image.tiling,
         .usage = image.usage, .flags = image.flags,
     };
     VkResult result = check_image_support(adapter, &query, &image);
+    if (volume_attachment && result == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+        volume_attachment = false;
+        image.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+        image.usage &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        query.flags = image.flags;
+        query.usage = image.usage;
+        result = check_image_support(adapter, &query, &image);
+    }
     if (float_alias && result == VK_ERROR_FORMAT_NOT_SUPPORTED) {
         query.pNext = image.pNext = NULL;
         image.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -711,6 +729,22 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         result = open_view(create_view, device, opened.backing.image, sample_type, format, sampled,
                            VK_IMAGE_USAGE_SAMPLED_BIT, &opened.sample_view);
     }
+    if (result == VK_SUCCESS && volume_attachment) {
+        VkImageView slices = VK_NULL_HANDLE;
+        const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, config->depth};
+        const VkResult extra = open_view(create_view, device, opened.backing.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                         format, range, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &slices);
+        if (extra == VK_SUCCESS) {
+            opened.sample_view = opened.view;
+            opened.view = slices;
+            opened.volume_layers = config->depth;
+        } else if (extra != VK_ERROR_FORMAT_NOT_SUPPORTED && extra != VK_ERROR_FEATURE_NOT_PRESENT) {
+            result = extra;
+        }
+    }
+    if (lut && adapter->log)
+        fprintf(adapter->log, "NVN LUT volume attachment layers=%u enabled=%u\n",
+                opened.volume_layers, (unsigned)adapter->layered_volume_rendering);
     if (result == VK_SUCCESS && sampled_alias) {
         result = open_view(create_view, device, opened.backing.image, sample_type, sample_alias_format, sampled,
                            VK_IMAGE_USAGE_SAMPLED_BIT, &opened.sample_alias_view);
@@ -1459,6 +1493,14 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
         enabled_13.synchronization2 = available_13.synchronization2;
         enabled_12.timelineSemaphore = available_12.timelineSemaphore;
         enabled_11.shaderDrawParameters = available_11.shaderDrawParameters;
+        /* The LUT vertex stages write Layer and their fragment stages read it
+         * using the SPIR-V Geometry capability. Neither needs a geometry stage. */
+        if (available_12.shaderOutputLayer && available.features.geometryShader && enabled_11.shaderDrawParameters &&
+            adapter->properties.limits.maxFramebufferLayers >= 32) {
+            enabled_12.shaderOutputLayer = VK_TRUE;
+            adapter->features.geometryShader = VK_TRUE;
+            adapter->layered_volume_rendering = true;
+        }
     }
     VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

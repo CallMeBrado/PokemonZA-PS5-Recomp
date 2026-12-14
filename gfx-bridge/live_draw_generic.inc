@@ -2074,7 +2074,8 @@ static VkResult generic_record(const PokopiaVkAdapter *adapter, const DrawFuncti
         };
     }
     const VkRenderingInfo rendering = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, draw->extent}, .layerCount = 1,
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, draw->extent},
+        .layerCount = colors[0] && colors[0]->volume_layers ? colors[0]->volume_layers : 1,
         .colorAttachmentCount = color_count, .pColorAttachments = color_count ? color : NULL,
         .pDepthAttachment = draw->depth_target ? &depth : NULL, .pStencilAttachment = has_stencil ? &depth : NULL,
     };
@@ -2227,6 +2228,16 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
                           ((colors[i]->extent.height >> draw->color_levels[i]) ?
                                colors[i]->extent.height >> draw->color_levels[i] : 1) < draw->extent.height))
             GENERIC_REJECT("MRT color%u unusable", i);
+    if (colors[0] && colors[0]->volume_layers) {
+        /* These two vertex shaders use InstanceIndex - BaseInstance + c0[0x644],
+         * with one additional slice for the second shader. */
+        const char *vs = draw->vertex_shader.hash;
+        const bool shifted = vs && !strcmp(vs, "09d911a1423a6b44");
+        const uint64_t last = (uint64_t)draw->first_instance + (draw->instance_count ? draw->instance_count : 1) + shifted;
+        if (color_count != 1 || draw->depth_target || !vs || (!shifted && strcmp(vs, "a25d520942e3222e")) ||
+            last > colors[0]->volume_layers)
+            GENERIC_REJECT("LUT layers %s first=%u instances=%u", vs ? vs : "-", draw->first_instance, draw->instance_count);
+    }
     PokopiaGenericDraw patched;
     bool patching = false;
     for (uint32_t i = 0; i < draw->texture_count; ++i) {
