@@ -1382,7 +1382,11 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
     PFN_vkGetPhysicalDeviceFeatures2 features2 =
         (PFN_vkGetPhysicalDeviceFeatures2)proc(adapter->instance, "vkGetPhysicalDeviceFeatures2");
     if (features2) {
+        VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+        };
         VkPhysicalDeviceVulkan13Features available_13 = {
+            .pNext = &xfb,
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
         };
         VkPhysicalDeviceVulkan12Features available_12 = {
@@ -1395,6 +1399,25 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &available_11,
         };
         features2(adapter->physical, &available);
+        if (log) {
+            VkPhysicalDeviceTransformFeedbackPropertiesEXT limits = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT,
+            };
+            VkPhysicalDeviceProperties2 props = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &limits,
+            };
+            PFN_vkGetPhysicalDeviceProperties2 properties2 =
+                (PFN_vkGetPhysicalDeviceProperties2)proc(adapter->instance, "vkGetPhysicalDeviceProperties2");
+            if (properties2)
+                properties2(adapter->physical, &props);
+            fprintf(log, "XFB device feature=%u geometryStreams=%u buffers=%u maxBytes=%llu maxStride=%u"
+                    " streamBytes=%u bufferBytes=%u draw=%u vertexStores=%u\n", xfb.transformFeedback,
+                    xfb.geometryStreams, limits.maxTransformFeedbackBuffers,
+                    (unsigned long long)limits.maxTransformFeedbackBufferSize,
+                    limits.maxTransformFeedbackBufferDataStride, limits.maxTransformFeedbackStreamDataSize,
+                    limits.maxTransformFeedbackBufferDataSize, limits.transformFeedbackDraw,
+                    adapter->features.vertexPipelineStoresAndAtomics);
+        }
         enabled_13.dynamicRendering = available_13.dynamicRendering;
         enabled_13.synchronization2 = available_13.synchronization2;
         enabled_12.timelineSemaphore = available_12.timelineSemaphore;

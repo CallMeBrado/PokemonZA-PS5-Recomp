@@ -142,6 +142,10 @@ enum {
 
 typedef struct Recording {
     struct Recording *next;
+    /* Capture metadata only. Replay still skips unsupported feedback commands. */
+    BufferRange xfb_outputs[4];
+    uint64_t xfb_control;
+    bool xfb_active, xfb_discard;
     uint64_t encoder, device;
     uint64_t targets[COLOR_TARGETS];
     uint32_t target_layers[COLOR_TARGETS];
@@ -288,15 +292,35 @@ typedef struct {
 #define FIRST_LIST_HANDLE UINT64_C(0x7f10000000)
 #define LEGACY_LIST_END   UINT64_C(0x7f20000000)
 #define EXTENDED_LIST_BASE UINT64_C(0x8000000000)
-enum { LIST_BUCKETS = 1u << 18 };
+enum { LIST_BUCKETS = 1u << 18, HANDLE_HISTORY = 1u << 20 };
+enum { RETIRED_UNKNOWN, RETIRED_EMPTY, RETIRED_OPS, RETIRED_FINALIZED };
+
+enum { XFB_HISTORY = 128, XFB_SAMPLES = 48 };
+typedef struct {
+    uint64_t device;
+    BufferRange range;
+    char vs[17];
+    uint32_t slot, count;
+} XfbProbe;
+typedef struct {
+    char producer[17], consumer[17];
+    uint32_t slot, input, stride;
+} XfbMatch;
 
 struct NvnReplay {
+    XfbProbe xfb_history[XFB_HISTORY];
+    XfbMatch xfb_samples[XFB_SAMPLES];
+    char xfb_writers[XFB_SAMPLES][17];
+    unsigned xfb_next, xfb_used, xfb_sample_count, xfb_writer_count, xfb_events;
     ReplayDispatchEntry dispatch_cache[256];
     NvnReplayConfig config;
     Recording *recordings;
     RecordedList *lists;
     NvnReplayMemoryRequest memory_request;
     uint64_t next_handle;
+    /* Diagnostic only. Two bits per recently issued handle, independent of the list cache. */
+    uint8_t retired_handles[HANDLE_HISTORY / 4];
+    uint64_t miss_counts[6], oldest_miss[6];
     /* R63: NVN command handles are plain memory the game reuses without ever
      * calling nvnDeviceFinalizeCommandHandle, so every recorded list was kept
      * forever. R62 stopped at EndRecording once that leak (and the bigger R61
@@ -360,6 +384,25 @@ static bool issued_list_handle(const NvnReplay *replay, uint64_t handle)
 {
     return !(handle & 7) && handle < replay->next_handle &&
            ((handle >= FIRST_LIST_HANDLE && handle < LEGACY_LIST_END) || handle >= EXTENDED_LIST_BASE);
+}
+
+/* Count subsequently issued handles, excluding the gap between token ranges. */
+static uint64_t handle_sequence(uint64_t handle)
+{
+    return (handle - FIRST_LIST_HANDLE - (handle >= EXTENDED_LIST_BASE ?
+            EXTENDED_LIST_BASE - LEGACY_LIST_END : 0)) / 8;
+}
+
+static void mark_retired(NvnReplay *replay, uint64_t handle, unsigned reason)
+{
+    if (!issued_list_handle(replay, handle))
+        return;
+    const uint64_t index = handle_sequence(handle);
+    if (handle_sequence(replay->next_handle) - index > HANDLE_HISTORY)
+        return;
+    uint8_t *byte = &replay->retired_handles[(index % HANDLE_HISTORY) / 4];
+    const unsigned shift = 2 * (index % 4);
+    *byte = (uint8_t)((*byte & ~(3u << shift)) | (reason << shift));
 }
 
 static RecordedList **handle_bucket(NvnReplay *replay, uint64_t handle)
@@ -429,6 +472,7 @@ static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
             ++moved;
             continue;
         }
+        mark_retired(replay, list->handle, list->count ? RETIRED_OPS : RETIRED_EMPTY);
         remove_list(replay, list->pprev);
         ++nvn_replay_lists_evicted;
     }
@@ -2195,6 +2239,122 @@ static bool snapshot_stencil(const Recording *r, unsigned face, VkStencilOpState
     return true;
 }
 
+/* Feedback is not executed yet. Correlate intended outputs at record time with
+ * vertex bindings on submitted draws. An overlap is evidence of resource use,
+ * not proof of execution order or data content. Never inspect guest bytes. */
+static pthread_mutex_t xfb_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void probe_xfb_writer(NvnReplay *replay, const Recording *r, const uint64_t x[32],
+                             bool indexed, bool base_vertex, bool instanced)
+{
+    FILE *log = nvn_replay_error_log;
+    if (!log || (!r->xfb_active && !r->xfb_discard))
+        return;
+    NvnFrontProgramInfo program;
+    PokopiaVkProgramStage stage = {0};
+    const bool registered = get_program(replay->config.front, r->device, r->program[NVN_SHADER_VERTEX], &program) &&
+        pokopia_vk_program_stage(program.native, NVN_SHADER_VERTEX, &stage);
+    const char *vs = registered && stage.hash ? stage.hash : "-";
+    const uint32_t count = (uint32_t)x[3], instances = instanced ? (uint32_t)x[7] : 1;
+    const uint64_t vertices = (uint64_t)count * instances;
+    pthread_mutex_lock(&xfb_mutex);
+    unsigned w = 0;
+    while (w < replay->xfb_writer_count && strcmp(replay->xfb_writers[w], vs))
+        ++w;
+    const bool first = w == replay->xfb_writer_count && w < XFB_SAMPLES;
+    if (first) {
+        snprintf(replay->xfb_writers[replay->xfb_writer_count++], 17, "%.16s", vs);
+        fprintf(log, "XFB candidate vs=%s cached=%d active=%d discard=%d fs=%d mode=%u indexed=%d firstOrType=%u"
+                " count=%u instances=%u base=%d ctrl=%#llx encoder=%#llx resources=%.220s\n",
+                vs, stage.resources != NULL, r->xfb_active, r->xfb_discard, !!r->program[NVN_SHADER_FRAGMENT],
+                (uint32_t)x[1], indexed, (uint32_t)x[2], count, instances, base_vertex ? (int32_t)x[5] : 0,
+                (unsigned long long)r->xfb_control, (unsigned long long)r->encoder,
+                stage.resources ? stage.resources : "-");
+        for (unsigned i = 0; i < r->attribute_count && i < NVN_FRONT_MAX_VERTEX_ATTRIBS; ++i) {
+            const NvnFrontVertexAttribInfo *a = &r->attributes[i];
+            if (!a->enabled || a->stream >= VERTEX_BUFFERS || a->stream >= r->stream_count)
+                continue;
+            const BufferRange in = r->vertex[a->stream];
+            fprintf(log, "XFB input vs=%s attr=%u stream=%u fmt=%u offset=%u stride=%u divisor=%u in=%#llx+%zu\n",
+                    vs, i, a->stream, a->format, a->offset, r->streams[a->stream].stride & 0xfff,
+                    r->streams[a->stream].divisor, (unsigned long long)in.address, in.size);
+        }
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        const BufferRange out = r->xfb_outputs[i];
+        if (!out.address || !out.size || out.size > UINT64_MAX - out.address)
+            continue;
+        if (first)
+            fprintf(log, "XFB output vs=%s slot=%u out=%#llx+%zu count=%u bytesPerVertex=%llu remainder=%llu\n",
+                    vs, i, (unsigned long long)out.address, out.size, count,
+                    (unsigned long long)(vertices ? out.size / vertices : 0),
+                    (unsigned long long)(vertices ? out.size % vertices : 0));
+        if (!r->xfb_active)
+            continue;
+        XfbProbe *p = &replay->xfb_history[replay->xfb_next++ % XFB_HISTORY];
+        *p = (XfbProbe){ .device = r->device, .range = out, .slot = i, .count = count };
+        snprintf(p->vs, sizeof p->vs, "%.16s", vs);
+        if (replay->xfb_used < XFB_HISTORY)
+            ++replay->xfb_used;
+    }
+    pthread_mutex_unlock(&xfb_mutex);
+}
+
+static void probe_xfb_consumer(NvnReplay *replay, uint64_t device, const Draw *record,
+                               const PokopiaGenericDraw *draw, const char *vs)
+{
+    FILE *log = nvn_replay_error_log;
+    if (!log || !vs || !draw->binding_count)
+        return;
+    pthread_mutex_lock(&xfb_mutex);
+    for (unsigned i = 0; i < draw->binding_count && replay->xfb_sample_count < XFB_SAMPLES; ++i) {
+        const unsigned stream = draw->bindings[i].binding, stride = draw->bindings[i].stride;
+        if (stream >= GENERIC_STREAM_SLOTS)
+            continue;
+        const BufferRange in = record->streams[stream];
+        if (!in.address || !in.size || in.size > UINT64_MAX - in.address)
+            continue;
+        const XfbProbe *best = NULL;
+        for (unsigned h = 0; h < replay->xfb_used; ++h) {
+            const XfbProbe *p = &replay->xfb_history[(replay->xfb_next - 1 - h) % XFB_HISTORY];
+            if (p->device != device || p->range.address >= in.address + in.size ||
+                in.address >= p->range.address + p->range.size)
+                continue;
+            if (!best)
+                best = p;
+            if (p->range.address == in.address) {
+                best = p;
+                break;
+            }
+        }
+        if (!best)
+            continue;
+        unsigned j = 0;
+        for (; j < replay->xfb_sample_count; ++j) {
+            const XfbMatch *m = &replay->xfb_samples[j];
+            if (m->slot == best->slot && m->input == stream && m->stride == stride &&
+                !strcmp(m->producer, best->vs) && !strcmp(m->consumer, vs))
+                break;
+        }
+        if (j < replay->xfb_sample_count)
+            continue;
+        XfbMatch *m = &replay->xfb_samples[replay->xfb_sample_count++];
+        *m = (XfbMatch){ .slot = best->slot, .input = stream, .stride = stride };
+        snprintf(m->producer, sizeof m->producer, "%.16s", best->vs);
+        snprintf(m->consumer, sizeof m->consumer, "%.16s", vs);
+        fprintf(log, "XFB submitted writer=%s slot=%u out=%#llx+%zu count=%u reader=%s stream=%u in=%#llx+%zu"
+                " stride=%u indexed=%d base=%d first=%u depthWrite=%d attrs=",
+                best->vs, best->slot, (unsigned long long)best->range.address, best->range.size, best->count,
+                vs, stream, (unsigned long long)in.address, in.size, stride, !!record->index_size,
+                record->state.base_vertex, record->state.first_vertex, draw->depth_write);
+        for (unsigned a = 0; a < record->attribute_count; ++a)
+            if (record->attributes[a].enabled && record->attributes[a].stream == stream)
+                fprintf(log, "%u:%u@%u,", a, record->attributes[a].format, record->attributes[a].offset);
+        fprintf(log, "\n");
+    }
+    pthread_mutex_unlock(&xfb_mutex);
+}
+
 static NvnFrontReplyKind record_draw_strict(NvnReplay *replay, const uint64_t x[32], bool indexed,
                                             bool base_vertex, bool instanced);
 
@@ -2284,6 +2444,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         for (unsigned slot = 0; slot < TEXTURE_SLOTS; ++slot)
             if (!r->textures[stage][slot])
                 r->textures[stage][slot] = replay->inherit.textures[stage][slot];
+    probe_xfb_writer(replay, r, x, indexed, base_vertex, instanced);
     NvnFrontTextureInfo target = {0}, depth_target = {0};
     /* R63: up to eight colour targets. color0 must be present when there are
      * several; later empty slots are allowed. R62 lumped every rejection into one
@@ -2873,6 +3034,23 @@ static PokopiaLiveDrawSpan fragment_handle_table(const Draw *record, uint64_t ta
 
 /* Only write through an explicitly registered image of the right shape. A
  * sampled view, a different mip or a subset of array layers is not equivalent. */
+/* Rate limit per issue, shader and slot, so early menu draws cannot hide a later scene. */
+enum { DIAG_IMAGE, DIAG_TEXTURE, DIAG_BLEND, DIAG_UNIFORM };
+static bool replay_diagnostic(unsigned type, const char *hash, unsigned slot)
+{
+    static struct { char hash[20]; unsigned slot; } seen[4][32];
+    static unsigned counts[4];
+    if (!nvn_replay_error_log || !hash || counts[type] >= 32)
+        return false;
+    for (unsigned i = 0; i < counts[type]; ++i)
+        if (seen[type][i].slot == slot && !strcmp(seen[type][i].hash, hash))
+            return false;
+    unsigned i = counts[type]++;
+    snprintf(seen[type][i].hash, sizeof seen[type][i].hash, "%s", hash);
+    seen[type][i].slot = slot;
+    return true;
+}
+
 static const char *resolve_fragment_image(const NvnReplayConfig *config, uint64_t device, const Draw *record,
                                           unsigned slot, uint32_t target, const char *hash, PokopiaGenericDraw *draw)
 {
@@ -2908,8 +3086,13 @@ static const char *resolve_fragment_image(const NvnReplayConfig *config, uint64_
     const bool integer = hash && !strcmp(hash, "91693f70713fbd64");
     if (integer ? t->format != VK_FORMAT_R32_UINT :
         (t->format != VK_FORMAT_R8G8B8A8_UNORM && t->format != VK_FORMAT_R8G8B8A8_SRGB &&
-         t->format != VK_FORMAT_R16G16B16A16_SFLOAT && t->format != VK_FORMAT_R32G32B32A32_SFLOAT))
+         t->format != VK_FORMAT_R16G16B16A16_SFLOAT && t->format != VK_FORMAT_R32G32B32A32_SFLOAT)) {
+        if (replay_diagnostic(DIAG_IMAGE, hash, slot))
+            fprintf(nvn_replay_error_log, "NVN image mismatch fs=%s slot=%u target=%u need=%s vk=%u nvn=%u extent=%ux%ux%u\n",
+                    hash, slot, target, integer ? "R32ui" : "float", (unsigned)t->format, c->format,
+                    t->extent.width, t->extent.height, t->array_layers);
         return "storage format does not match image type";
+    }
     draw->fragment_image = t;
     static unsigned logged;
     if (nvn_replay_error_log && logged < 8) {
@@ -3237,6 +3420,22 @@ static const ParsedResources *parsed_resources(const char *resources)
  * loader reads and clears it at each present to keep frame generation off on loading screens. */
 volatile unsigned nvn_replay_world_draws;
 
+static void trace_texture_miss(const PokopiaVkProgramStage *stages, unsigned stage, const Draw *record,
+                               unsigned slot, uint64_t handle, unsigned target)
+{
+    const char *hash = stages[stage].hash;
+    if (!replay_diagnostic(DIAG_TEXTURE, hash, slot + (handle ? TEXTURE_SLOTS : 0)) && !tracing)
+        return;
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < TEXTURE_SLOTS; ++i)
+        if (stage == NVN_SHADER_VERTEX ? record->vertex_textures[i] : record->fragment_textures[i])
+            mask |= 1u << i;
+    const VkExtent2D size = record->state.extent;
+    fprintf(tracing ? nvn_replay_trace_log : nvn_replay_error_log,
+            "NVN texture miss stage=%u hash=%s slot=%u handle=%#llx want=%u bound=%#x rt=%ux%u\n",
+            stage, hash ? hash : "-", slot, (unsigned long long)handle, target, mask, size.width, size.height);
+}
+
 static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, const Draw *record, bool execute)
 {
     const NvnReplayConfig *config = &replay->config;
@@ -3376,6 +3575,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
             } else if (!generic_resolve_texture(config->front, device, record->texture_pool, record->sampler_pool,
                                                 handle, item->nvn_target, texture,
                                                 &texture_infos[draw.texture_count], execute)) {
+                if (execute)
+                    trace_texture_miss(stages, stage, record, slot, handle, item->nvn_target);
                 GENERIC_SKIP("general draw: texture handle did not resolve to a matching texture");
             }
             texture->shadow = item->kind == GENERIC_TOKEN_SHADOW;
@@ -3451,6 +3652,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                 } else if (!generic_resolve_texture(config->front, device, record->texture_pool, record->sampler_pool,
                                                     handle, nvn_target, texture,
                                                     &texture_infos[draw.texture_count], execute)) {
+                    if (execute)
+                        trace_texture_miss(stages, stage, record, slot, handle, nvn_target);
                     GENERIC_SKIP("general draw: texture handle did not resolve to a matching texture");
                 }
                 texture->shadow = kind == GENERIC_TOKEN_SHADOW;
@@ -3556,8 +3759,16 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
          !generic_blend_factor(state->blend.src_alpha, &draw.src_alpha) ||
          !generic_blend_factor(state->blend.dst_alpha, &draw.dst_alpha) ||
          !generic_blend_op(state->blend.rgb_equation, &draw.rgb_op) ||
-         !generic_blend_op(state->blend.alpha_equation, &draw.alpha_op)))
+         !generic_blend_op(state->blend.alpha_equation, &draw.alpha_op))) {
+        const NvnFrontBlendInfo *b = &state->blend;
+        if (execute && (replay_diagnostic(DIAG_BLEND, stages[1].hash, b->target) || tracing))
+            fprintf(tracing ? nvn_replay_trace_log : nvn_replay_error_log,
+                    "NVN blend miss fs=%s rt=%ux%u target=%u factors=%u/%u/%u/%u eq=%u/%u advanced=%u mask=%#x\n",
+                    stages[1].hash ? stages[1].hash : "-", state->extent.width, state->extent.height, b->target,
+                    b->src_rgb, b->dst_rgb, b->src_alpha, b->dst_alpha, b->rgb_equation, b->alpha_equation,
+                    b->advanced_mode, record->blend_mask);
         GENERIC_SKIP("general draw: blend mode not mapped");
+    }
     draw.depth_test = state->depth_test;
     draw.depth_write = state->depth_write;
     /* NVN DepthFunc: NEVER 1 ... ALWAYS 8; Vulkan counts from 0. */
@@ -3672,6 +3883,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         }
     }
     const bool drawn = ready && config->draw_generic(config->opaque, &draw);
+    if (drawn)
+        probe_xfb_consumer(replay, device, record, &draw, stages[0].hash);
     if (drawn && draw.storage_count)
         ++texel_epoch; /* a vertex shader may have produced a later texel buffer */
     if (drawn && draw.depth_target && draw.depth_write && draw.extent.width >= 1024 && draw.extent.height >= 576)
@@ -4049,8 +4262,23 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
                 u->data = (PokopiaLiveDrawSpan){stage->constants, stage->constants_bytes};
             } else if (tokens[i].cb >= 3 && tokens[i].cb - 3 < 8) {
                 u->data = draw_span(config, device, record->uniforms[tokens[i].cb - 3]);
-                if (!u->data.data)
+                if (!u->data.data) {
+                    const unsigned slot = tokens[i].cb - 3;
+                    if (execute && (replay_diagnostic(DIAG_UNIFORM, hash, slot) || tracing)) {
+                        unsigned umask = 0, smask = 0;
+                        for (unsigned j = 0; j < 8; ++j)
+                            if (record->uniforms[j].address)
+                                umask |= 1u << j;
+                        for (unsigned j = 0; j < COMPUTE_STORAGE_SLOTS; ++j)
+                            if (record->ssbo[j].address)
+                                smask |= 1u << j;
+                        fprintf(tracing ? nvn_replay_trace_log : nvn_replay_error_log,
+                                "NVN compute miss hash=%s cb=%u slot=%u bytes=%zu uniforms=%#x storage=%#x groups=%ux%ux%u\n",
+                                hash, tokens[i].cb, slot, record->uniforms[slot].size, umask, smask,
+                                record->groups[0], record->groups[1], record->groups[2]);
+                    }
                     COMPUTE_SKIP("general compute: uniform buffer not bound");
+                }
             } else {
                 COMPUTE_SKIP("general compute: reads driver cb2");
             }
@@ -4388,6 +4616,7 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     replay->next_handle += 8;
     if (replay->next_handle == LEGACY_LIST_END)
         replay->next_handle = EXTENDED_LIST_BASE;
+    mark_retired(replay, list->handle, RETIRED_UNKNOWN);
 #if defined(__PROSPERO__)
     pokopia_trace_producer("rec-seal", 0, x[0], list->handle);
 #endif
@@ -4422,6 +4651,38 @@ extern FILE *nvn_replay_error_log;
 
 /* Z-A: nvnCommandBufferCallCommands / CopyCommands (command buffer, count, handles): the listed recordings'
  * operations are appended to this recording, in order. */
+static void report_list_miss(NvnReplay *replay, uint64_t handle, bool copy, uint32_t h, uint32_t count)
+{
+    static const char *const kinds[] = {
+        "issued-untracked", "evicted-empty", "evicted-nonempty", "finalized", "zero", "unissued",
+    };
+    static const char *const notes[] = {
+        "CallCommands: issued handle unavailable, no retained history", "CallCommands: evicted empty list",
+        "CallCommands: evicted nonempty list", "CallCommands: finalized handle", "CallCommands: zero handle",
+        "CallCommands: unissued handle",
+    };
+    unsigned reason = !handle ? 4 : !issued_list_handle(replay, handle) ? 5 : RETIRED_UNKNOWN;
+    uint64_t age = 0;
+    if (reason == RETIRED_UNKNOWN) {
+        const uint64_t index = handle_sequence(handle);
+        age = handle_sequence(replay->next_handle) - index - 1;
+        if (age < HANDLE_HISTORY)
+            reason = (replay->retired_handles[(index % HANDLE_HISTORY) / 4] >> (2 * (index % 4))) & 3u;
+    }
+    note_skip(notes[reason]);
+    if (age > replay->oldest_miss[reason])
+        replay->oldest_miss[reason] = age;
+    const uint64_t seen = ++replay->miss_counts[reason];
+    if (nvn_replay_error_log && (seen <= 6 || !(seen % 4096)))
+        fprintf(nvn_replay_error_log, "NVN list miss %s %s n=%llu handle=%#llx next=%#llx age=%llu oldest=%llu pos=%u/%u lists=%zu cache=%zuKiB\n",
+                copy ? "copy" : "call", kinds[reason], (unsigned long long)seen, (unsigned long long)handle,
+                (unsigned long long)replay->next_handle, (unsigned long long)age,
+                (unsigned long long)replay->oldest_miss[reason], h, count, replay->list_count, replay->list_bytes >> 10);
+    if (nvn_replay_trace_log && nvn_replay_trace_submits > 0 && (seen <= 6 || !(seen % 128)))
+        fprintf(nvn_replay_trace_log, "list miss %s n=%llu age=%llu pos=%u/%u\n",
+                kinds[reason], (unsigned long long)seen, (unsigned long long)age, h, count);
+}
+
 static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32], bool copy)
 {
     Recording *recording = *find_recording(replay, x[0]);
@@ -4466,7 +4727,7 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32], 
         if (list)
             list->last_use = ++replay->use_clock;   /* kept like a submitted list */
         if (!list) {
-            note_skip("CallCommands: unknown or evicted command handle skipped");
+            report_list_miss(replay, handle, copy, h, count);
             continue;
         }
         batch[retained++] = list;
@@ -4913,6 +5174,25 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         const size_t bytes = strstr(name, "Draw") ? 16 : strstr(name, "Bind") ? 16 : 8;
         if (!charge_recording(replay, r, bytes, 0))
             return NVN_FRONT_BOUNDARY;
+        if (NAME_IS("nvnCommandBufferSetRasterizerDiscard"))
+            r->xfb_discard = (uint8_t)x[1] != 0;
+        if (strstr(name, "TransformFeedback")) {
+            if (NAME_IS("nvnCommandBufferBindTransformFeedbackBuffer") && (uint32_t)x[1] < 4)
+                r->xfb_outputs[(uint32_t)x[1]] = (BufferRange){x[2], (size_t)x[3]};
+            if (NAME_IS("nvnCommandBufferBeginTransformFeedback")) {
+                r->xfb_active = true;
+                r->xfb_control = x[1];
+            }
+            if (NAME_IS("nvnCommandBufferEndTransformFeedback"))
+                r->xfb_active = false;
+            if (nvn_replay_error_log && replay->xfb_events < 20) {
+                ++replay->xfb_events;
+                fprintf(nvn_replay_error_log, "XFB state %s encoder=%#llx arg=%#llx buffer=%#llx+%zu discard=%d\n",
+                        name, (unsigned long long)x[0], (unsigned long long)x[1],
+                        (unsigned long long)(strstr(name, "Bind") ? x[2] : 0),
+                        (size_t)(strstr(name, "Bind") ? x[3] : 0), r->xfb_discard);
+            }
+        }
         if (strstr(name, "Draw"))
             ++skip_counts[SKIP_RECORD];
         return NVN_FRONT_HANDLED;
@@ -4987,6 +5267,7 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
             return NVN_FRONT_HANDLED;
         if (!list || list->device != x[0])
             return NVN_FRONT_INVALID_GUEST;
+        mark_retired(replay, list->handle, RETIRED_FINALIZED);
         if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE)) {
             unindex_list(replay, list);
             list->handle = 0; /* R76: still executing; the cache evicts it later */
