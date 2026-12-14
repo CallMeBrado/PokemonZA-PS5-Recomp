@@ -114,6 +114,7 @@ typedef struct {
     uint32_t uniform_count;
     PokopiaDrawStorage storage[POKOPIA_GENERIC_STORAGE];
     uint32_t storage_count;
+    PokopiaVkTexture *fragment_image; /* optional write target, set 3 binding 32 */
     PokopiaGenericTexture textures[POKOPIA_GENERIC_TEXTURES];
     uint32_t texture_count;
     VkVertexInputBindingDescription bindings[POKOPIA_GENERIC_STREAMS];

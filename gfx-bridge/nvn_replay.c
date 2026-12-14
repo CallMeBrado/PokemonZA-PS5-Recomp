@@ -54,6 +54,8 @@ enum { GENERIC_UNIFORM_SLOTS = 14,   /* Z-A: uniform slots up to 13 (c[16]) */ G
 typedef struct {
     uint64_t target, depth_target, program[2], texture_pool, sampler_pool;
     uint64_t fragment_textures[TEXTURE_SLOTS];
+    uint64_t fragment_images[8];
+    uint8_t fragment_image_mask;
     BufferRange vertex, index, uniform[2];
     PokopiaLiveDraw state;
     bool generic;
@@ -151,6 +153,8 @@ typedef struct Recording {
     BufferRange compute_storage[COMPUTE_STORAGE_SLOTS];
     BufferRange graphics_storage[2][COMPUTE_STORAGE_SLOTS];
     uint16_t graphics_storage_bound[2]; /* an explicit unbind must override inherited state */
+    uint64_t fragment_images[8];
+    uint8_t fragment_image_mask;
     uint64_t compute_images[8]; /* R73: BindImage handles for the compute stage */
     NvnFrontVertexAttribInfo attributes[NVN_FRONT_MAX_VERTEX_ATTRIBS];
     NvnFrontVertexStreamInfo streams[NVN_FRONT_MAX_VERTEX_STREAMS];
@@ -314,6 +318,8 @@ struct NvnReplay {
         bool depth_test, depth_write, stencil_test;
         uint32_t blend_mask, color_write_mask, color_write_masks, cull, front_face, polygon_mode, depth_func;
         NvnFrontStencilInfo stencil_faces[2];
+        uint64_t fragment_images[8];
+        uint8_t fragment_image_mask;
         BufferRange graphics_storage[2][COMPUTE_STORAGE_SLOTS];
         BufferRange uniform[NVN_SHADER_COMPUTE][UNIFORM_BUFFERS];   /* graphics stages */
         uint64_t texture_pool, sampler_pool, textures[NVN_SHADER_COMPUTE][TEXTURE_SLOTS];
@@ -1263,10 +1269,20 @@ static NvnFrontReplyKind bind_image(NvnReplay *replay, const uint64_t x[32])
     if (!charge_recording(replay, r, command_bytes, compute && !command_bytes ? 16 : 0))
         return NVN_FRONT_BOUNDARY;
     /* R73: compute images are bound for the general compute path. */
-    if (compute && slot < 8)
+    if (compute && slot < 8) {
         r->compute_images[slot] = x[3];
-    else
-        note_skip("BindImage accepted, sized like BindTexture (inferred); graphics images are not bound on the host");
+    } else if (stage == NVN_SHADER_FRAGMENT && slot < 8) {
+        r->fragment_images[slot] = replay->inherit.fragment_images[slot] = x[3];
+        r->fragment_image_mask |= (uint8_t)(1u << slot);
+        replay->inherit.fragment_image_mask |= (uint8_t)(1u << slot);
+        static unsigned logged;
+        if (nvn_replay_error_log && logged < 8) {
+            ++logged;
+            fprintf(nvn_replay_error_log, "NVN fragment BindImage slot=%u id=%u\n", slot, (uint32_t)x[3]);
+        }
+    } else {
+        note_skip("BindImage: unsupported shader stage or image slot");
+    }
     return NVN_FRONT_HANDLED;
 }
 
@@ -1340,6 +1356,10 @@ static NvnFrontReplyKind bind_storage_buffers(NvnReplay *replay, const uint64_t 
 
 static void snapshot_draw_storage(const NvnReplay *replay, const Recording *r, Draw *draw)
 {
+    draw->fragment_image_mask = r->fragment_image_mask | replay->inherit.fragment_image_mask;
+    for (unsigned i = 0; i < 8; ++i)
+        draw->fragment_images[i] = (r->fragment_image_mask & (1u << i)) ?
+            r->fragment_images[i] : replay->inherit.fragment_images[i];
     for (unsigned stage = 0; stage < 2; ++stage)
         for (unsigned i = 0; i < COMPUTE_STORAGE_SLOTS; ++i)
             draw->graphics_storage[stage][i] = (r->graphics_storage_bound[stage] & (1u << i)) ?
@@ -2770,6 +2790,88 @@ static bool generic_texture_token(const char *token, size_t length, unsigned *sl
  * The NVN fragment stage uses hardware graphics stage four. Compute has a separate layout. */
 enum { NVN1_VERTEX_SB = 0x44, NVN1_FRAGMENT_SB = 0x144, NVN1_COMPUTE_SB = 0xc4 };
 
+/* The NVN1 fragment handle table starts at word 8 of c[2]. Its 32 texture
+ * handles are followed by eight images. These are word offsets, not bytes.
+ * The current translated shaders have one image declaration, set 3 binding 32. */
+enum { FRAGMENT_IMAGE_WORD = 8 + TEXTURE_SLOTS * 2 };
+
+static bool fragment_image_token(const char *token, size_t length, unsigned *slot, uint32_t *target)
+{
+    const char *prefix = "imgTexture2D[c2:";
+    *target = 1;
+    if (strncmp(token, prefix, strlen(prefix))) {
+        prefix = "imgTexture2D|Array[c2:";
+        *target = 4;
+        if (strncmp(token, prefix, strlen(prefix)))
+            return false;
+    }
+    const char *start = token + strlen(prefix);
+    char *end;
+    const unsigned long word = strtoul(start, &end, 10);
+    if (start == end || word < FRAGMENT_IMAGE_WORD || word >= FRAGMENT_IMAGE_WORD + 16 ||
+        (word - FRAGMENT_IMAGE_WORD) % 2 || (size_t)(end - token) + 7 != length || memcmp(end, "]=s3b32", 7))
+        return false;
+    *slot = (unsigned)(word - FRAGMENT_IMAGE_WORD) / 2;
+    return true;
+}
+
+static PokopiaLiveDrawSpan fragment_handle_table(const Draw *record, uint64_t table[64])
+{
+    memset(table, 0, 64 * sizeof table[0]);
+    memcpy(table + 4, record->fragment_textures, sizeof record->fragment_textures);
+    memcpy(table + FRAGMENT_IMAGE_WORD / 2, record->fragment_images, sizeof record->fragment_images);
+    return (PokopiaLiveDrawSpan){table, 64 * sizeof table[0]};
+}
+
+/* Only write through an explicitly registered image of the right shape. A
+ * sampled view, a different mip or a subset of array layers is not equivalent. */
+static const char *resolve_fragment_image(const NvnReplayConfig *config, uint64_t device, const Draw *record,
+                                          unsigned slot, uint32_t target, const char *hash, PokopiaGenericDraw *draw)
+{
+    if (draw->fragment_image || slot >= 8 || !(record->fragment_image_mask & (1u << slot)))
+        return "image slot not bound or repeated";
+    NvnFrontDescriptorPoolInfo pool;
+    NvnFrontTextureDescriptorInfo desc;
+    const uint64_t handle = record->fragment_images[slot];
+    if (handle > 0xfffff || !nvn_front_get_descriptor_pool(config->front, record->texture_pool, false, &pool) ||
+        pool.device != device ||
+        !nvn_front_get_texture_descriptor(config->front, record->texture_pool, (uint32_t)handle, &desc) ||
+        !desc.image || !desc.texture.native)
+        return "not a registered storage image";
+    const NvnFrontTextureConfig *c = &desc.texture.create_info.config;
+    PokopiaVkTexture *t = desc.texture.native;
+    if (c->device != device || !t->storage_view || !t->backing.image || t->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+        c->target != target || t->sample_view_type != (target == 4 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D))
+        return "storage view missing or wrong dimension";
+    if (desc.has_view) {
+        const uint8_t *v = desc.view;
+        uint16_t layer, count;
+        uint32_t format;
+        memcpy(&layer, v, 2);
+        memcpy(&count, v + 2, 2);
+        memcpy(&format, v + 8, 4);
+        if (((v[7] & 1) && (v[4] || v[5] > 1)) || ((v[7] & 2) && (layer || (count && count != t->array_layers))) ||
+            ((v[7] & 4) && format != c->format) || ((v[7] & 8) && memcmp(v + 12, (uint8_t[]){2,3,4,5}, 4)) ||
+            ((v[7] & 32) && v[6] != target))
+            return "unsupported mip, layer or format override";
+    }
+    /* Only one module in the current cache declares R32ui. Other active
+     * fragment image stores are unformatted floating-point writes. */
+    const bool integer = hash && !strcmp(hash, "91693f70713fbd64");
+    if (integer ? t->format != VK_FORMAT_R32_UINT :
+        (t->format != VK_FORMAT_R8G8B8A8_UNORM && t->format != VK_FORMAT_R8G8B8A8_SRGB &&
+         t->format != VK_FORMAT_R16G16B16A16_SFLOAT && t->format != VK_FORMAT_R32G32B32A32_SFLOAT))
+        return "storage format does not match image type";
+    draw->fragment_image = t;
+    static unsigned logged;
+    if (nvn_replay_error_log && logged < 8) {
+        ++logged;
+        fprintf(nvn_replay_error_log, "NVN fragment image resolved slot=%u binding=32 target=%u format=%u size=%ux%ux%u\n",
+                slot, target, (unsigned)t->format, t->extent.width, t->extent.height, t->array_layers);
+    }
+    return NULL;
+}
+
 static bool storage_token(const char *token, size_t length, unsigned *word, unsigned *binding)
 {
     if (length < 14 || strncmp(token, "sb[c0+0x", 8))
@@ -3001,7 +3103,7 @@ bool pokopia_live_generic_texel_direct(const void *data, size_t bytes);
 /* R80: a shader's resource list parsed once (it was re-parsed with strcspn and
  * strtoul for every draw). Entries hold a copy of the string they parsed. */
 typedef struct {
-    uint8_t texture, storage; /* neither: uniform buffer cbN */
+    uint8_t texture, storage, image; /* none: uniform buffer cbN */
     uint8_t kind;
     unsigned cb, binding, slot;
     uint32_t nvn_target;
@@ -3052,6 +3154,9 @@ static const ParsedResources *parsed_resources(const char *resources)
         } else if (length > 3 && !strncmp(token, "sb[", 3)) {
             item.storage = 1;
             ok = storage_token(token, length, &item.slot, &item.binding);
+        } else if (length > 3 && !strncmp(token, "img", 3)) {
+            item.image = 1;
+            ok = fragment_image_token(token, length, &item.slot, &item.nvn_target);
         } else if (length) {
             ok = false;
         }
@@ -3083,6 +3188,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         GENERIC_SKIP(NULL);
     PokopiaGenericDraw draw = {0};
     uint8_t driver_constants[2][0x1000];
+    uint64_t fragment_handles[64];
     bool vertex_uniform[POKOPIA_GENERIC_UNIFORMS] = {0};
     NvnFrontTextureInfo attachment;
     /* R63: a target released or re-created since recording skips the draw
@@ -3149,6 +3255,18 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         const ParsedResources *parsed = parsed_resources(resources);
         for (unsigned item_at = 0; parsed && item_at < parsed->count; ++item_at) {
             const ParsedResource *item = &parsed->items[item_at];
+            if (item->image) {
+                const char *why = stage == NVN_SHADER_FRAGMENT ?
+                    resolve_fragment_image(config, device, record, item->slot, item->nvn_target,
+                                           stages[stage].hash, &draw) : "unsupported image stage";
+                if (why) {
+                    char note[160];
+                    snprintf(note, sizeof note, "fragment image slot=%u bound=%#x: %s",
+                             item->slot, record->fragment_image_mask, why);
+                    GENERIC_SKIP(note);
+                }
+                continue;
+            }
             if (item->storage) {
                 if (!resolve_draw_storage(config, device, record, stage, item->slot, item->binding, &draw))
                     GENERIC_SKIP("general draw: storage buffer slot invalid or not bound");
@@ -3166,6 +3284,11 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                         GENERIC_SKIP("general draw: uniform slot out of range");
                     draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
                         item->binding, draw_driver_constants(record, stage, driver_constants[stage])};
+                } else if (cb == 2 && stage == NVN_SHADER_FRAGMENT && strstr(resources, "imgTexture2D")) {
+                    if (draw.uniform_count >= POKOPIA_GENERIC_UNIFORMS)
+                        GENERIC_SKIP("general draw: uniform slot out of range");
+                    draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
+                        item->binding, fragment_handle_table(record, fragment_handles)};
                 } else if (cb < 3) {
                     GENERIC_SKIP("general draw: shader reads a driver constant buffer (cb0-cb2)");
                 } else {
@@ -3223,6 +3346,11 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                         GENERIC_SKIP("general draw: uniform slot out of range");
                     draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
                         binding, draw_driver_constants(record, stage, driver_constants[stage])};
+                } else if (cb == 2 && stage == NVN_SHADER_FRAGMENT && strstr(resources, "imgTexture2D")) {
+                    if (draw.uniform_count >= POKOPIA_GENERIC_UNIFORMS)
+                        GENERIC_SKIP("general draw: uniform slot out of range");
+                    draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
+                        binding, fragment_handle_table(record, fragment_handles)};
                 } else if (cb < 3) {
                     {
                         char note[160];
@@ -3268,6 +3396,12 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                 }
                 texture->shadow = kind == GENERIC_TOKEN_SHADOW;
                 ++draw.texture_count;
+            } else if (length > 3 && !strncmp(token, "img", 3)) {
+                if (stage != NVN_SHADER_FRAGMENT || !fragment_image_token(token, length, &slot, &nvn_target))
+                    GENERIC_SKIP("general draw: unsupported image token");
+                const char *why = resolve_fragment_image(config, device, record, slot, nvn_target, stages[stage].hash, &draw);
+                if (why)
+                    GENERIC_SKIP(why);
             } else if (length > 3 && !strncmp(token, "sb[", 3)) {
                 if (!storage_token(token, length, &slot, &binding) ||
                     !resolve_draw_storage(config, device, record, stage, slot, binding, &draw))

@@ -90,6 +90,7 @@ static bool generic_sampler(const NvnFrontSamplerInfo *s, bool shadow, VkSampler
 typedef struct {
     char vertex_hash[24], fragment_hash[24], vertex_entry[16], fragment_entry[16];
     uint32_t binding_count, attribute_count, uniform_count, texture_count, storage_count;
+    bool fragment_image;
     uint32_t storage_bindings[POKOPIA_GENERIC_STORAGE];
     VkVertexInputBindingDescription bindings[POKOPIA_GENERIC_STREAMS];
     VkVertexInputAttributeDescription attributes[POKOPIA_GENERIC_ATTRIBUTES];
@@ -180,11 +181,11 @@ static bool generic_format_sampled(const PokopiaVkAdapter *adapter, VkFormat for
 typedef struct {
     VkBuffer buffer;
     VkDeviceMemory memory;
-    VkDescriptorSetLayout layouts[3];
+    VkDescriptorSetLayout layouts[4];
     VkPipelineLayout pipeline_layout;
     VkDescriptorPool pool;
     VkDescriptorSet sets[2]; /* uniforms and textures retain their original cache indices */
-    VkDescriptorSet storage_set;
+    VkDescriptorSet storage_set, image_set;
     VkDescriptorBufferInfo storage[POKOPIA_GENERIC_STORAGE];
     VkSampler samplers[POKOPIA_GENERIC_TEXTURES];
     VkPipeline pipeline;
@@ -208,13 +209,14 @@ typedef struct {
  * and is reset once the draw retires. */
 typedef struct {
     uint32_t uniform_count, texture_count, storage_count;
+    bool fragment_image;
     uint32_t storage[POKOPIA_GENERIC_STORAGE];
     uint32_t uniforms[POKOPIA_GENERIC_UNIFORMS], textures[POKOPIA_GENERIC_TEXTURES]; /* texel bit 31 */
 } GenericLayoutKey;
 
 static struct {
     GenericLayoutKey key;
-    VkDescriptorSetLayout layouts[3];
+    VkDescriptorSetLayout layouts[4];
     VkPipelineLayout pipeline_layout;
     bool used;
 } generic_layout_cache[512];
@@ -331,7 +333,7 @@ static void generic_release(PokopiaVkAdapter *adapter, const DrawFunctions *fn, 
     if (!work->layouts_cached) {
         if (work->pipeline_layout)
             fn->DestroyPipelineLayout(device, work->pipeline_layout, NULL);
-        for (size_t i = 0; i < 3; ++i)
+        for (size_t i = 0; i < 4; ++i)
             if (work->layouts[i])
                 fn->DestroyDescriptorSetLayout(device, work->layouts[i], NULL);
     }
@@ -1417,6 +1419,7 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
 {
     GenericLayoutKey layout_key;
     memset(&layout_key, 0, sizeof layout_key);
+    layout_key.fragment_image = draw->fragment_image != NULL;
     layout_key.storage_count = draw->storage_count;
     for (uint32_t i = 0; i < draw->storage_count; ++i)
         layout_key.storage[i] = draw->storage[i].binding | (draw->storage[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT ? 0x80000000u : 0);
@@ -1456,21 +1459,27 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
                 draw->textures[i].texel ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 1, stages, NULL};
         }
-        const VkDescriptorSetLayoutCreateInfo infos[3] = {
+        const VkDescriptorSetLayoutBinding image_binding = {
+            32, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL,
+        };
+        const uint32_t layout_count = draw->fragment_image ? 4 : 3;
+        const VkDescriptorSetLayoutCreateInfo infos[4] = {
             {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
              .bindingCount = draw->uniform_count + 1, .pBindings = uniform_bindings},
             {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
              .bindingCount = draw->storage_count, .pBindings = storage_bindings},
             {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
              .bindingCount = draw->texture_count, .pBindings = texture_bindings},
+            {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+             .bindingCount = 1, .pBindings = &image_binding},
         };
-        for (uint32_t i = 0; i < 3; ++i) {
+        for (uint32_t i = 0; i < layout_count; ++i) {
             result = fn->CreateDescriptorSetLayout(device, &infos[i], NULL, &work->layouts[i]);
             if (result != VK_SUCCESS)
                 return result;
         }
         const VkPipelineLayoutCreateInfo layout_info = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 3, .pSetLayouts = work->layouts,
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = layout_count, .pSetLayouts = work->layouts,
         };
         result = fn->CreatePipelineLayout(device, &layout_info, NULL, &work->pipeline_layout);
         if (result != VK_SUCCESS)
@@ -1487,11 +1496,12 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
         const VkDescriptorPoolSize shared_sizes[] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, (POKOPIA_GENERIC_UNIFORMS + 1) * GENERIC_BATCH},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, POKOPIA_GENERIC_STORAGE * GENERIC_BATCH},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, GENERIC_BATCH},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, POKOPIA_GENERIC_TEXTURES * GENERIC_BATCH},
             {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, POKOPIA_GENERIC_TEXTURES * GENERIC_BATCH},
         };
         const VkDescriptorPoolCreateInfo shared_info = {
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 3 * GENERIC_BATCH, .poolSizeCount = 4,
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4 * GENERIC_BATCH, .poolSizeCount = 5,
             .pPoolSizes = shared_sizes,
         };
         if (fn->CreateDescriptorPool(device, &shared_info, NULL, &generic_pool) != VK_SUCCESS)
@@ -1508,11 +1518,12 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
         const VkDescriptorPoolSize sizes[] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, draw->uniform_count + 1},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, draw->storage_count ? draw->storage_count : 1},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_count ? image_count : 1},
             {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, texel_count ? texel_count : 1},
         };
         const VkDescriptorPoolCreateInfo pool_info = {
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 3, .poolSizeCount = 4, .pPoolSizes = sizes,
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4, .poolSizeCount = 5, .pPoolSizes = sizes,
         };
         result = fn->CreateDescriptorPool(device, &pool_info, NULL, &work->pool);
         if (result != VK_SUCCESS)
@@ -1521,11 +1532,14 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
     const bool cache_textures = (pokopia_debug_flags & (1u << 24)) && draw->texture_count &&
         work->pool_shared && work->layouts_cached;
     const bool reuse_textures = cache_textures && generic_texture_set_matches(draw, work);
-    VkDescriptorSetLayout set_layouts[3] = {work->layouts[0]};
-    VkDescriptorSet allocated[3];
+    VkDescriptorSetLayout set_layouts[4] = {work->layouts[0]};
+    VkDescriptorSet allocated[4];
     uint32_t set_count = 1;
     if (draw->storage_count)
         set_layouts[set_count++] = work->layouts[1];
+    const uint32_t image_index = set_count;
+    if (draw->fragment_image)
+        set_layouts[set_count++] = work->layouts[3];
     if (draw->texture_count && !reuse_textures)
         set_layouts[set_count++] = work->layouts[2];
     const VkDescriptorSetAllocateInfo set_info = {
@@ -1536,6 +1550,8 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
     if (result != VK_SUCCESS)
         return result;
     work->sets[0] = allocated[0];
+    if (draw->fragment_image)
+        work->image_set = allocated[image_index];
     if (draw->storage_count)
         work->storage_set = allocated[1];
     if (draw->texture_count)
@@ -1543,7 +1559,8 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
 
     VkDescriptorBufferInfo buffers[POKOPIA_GENERIC_UNIFORMS + 1];
     VkDescriptorImageInfo images[POKOPIA_GENERIC_TEXTURES];
-    VkWriteDescriptorSet writes[POKOPIA_GENERIC_UNIFORMS + 1 + POKOPIA_GENERIC_TEXTURES + POKOPIA_GENERIC_STORAGE];
+    VkDescriptorImageInfo storage_image;
+    VkWriteDescriptorSet writes[POKOPIA_GENERIC_UNIFORMS + 2 + POKOPIA_GENERIC_TEXTURES + POKOPIA_GENERIC_STORAGE];
     uint32_t count = 0;
     buffers[0] = (VkDescriptorBufferInfo){work->buffer, work->support_offset, SUPPORT_BUFFER_BYTES};
     for (uint32_t i = 0; i < draw->uniform_count; ++i) {
@@ -1563,6 +1580,14 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
             .dstBinding = draw->storage[i].binding, .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &work->storage[i],
         };
+    if (draw->fragment_image) {
+        storage_image = (VkDescriptorImageInfo){VK_NULL_HANDLE, draw->fragment_image->storage_view, VK_IMAGE_LAYOUT_GENERAL};
+        writes[count++] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = work->image_set,
+            .dstBinding = 32, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &storage_image,
+        };
+    }
     for (uint32_t i = 0; !reuse_textures && i < draw->texture_count; ++i) {
         const PokopiaGenericTexture *t = &draw->textures[i];
         if (t->texel) {
@@ -1606,6 +1631,7 @@ static void generic_key(const PokopiaGenericDraw *draw, GenericKey *key)
     key->attribute_count = draw->attribute_count;
     memcpy(key->bindings, draw->bindings, draw->binding_count * sizeof draw->bindings[0]);
     memcpy(key->attributes, draw->attributes, draw->attribute_count * sizeof draw->attributes[0]);
+    key->fragment_image = draw->fragment_image != NULL;
     key->storage_count = draw->storage_count;
     for (uint32_t i = 0; i < draw->storage_count; ++i)
         key->storage_bindings[i] = draw->storage[i].binding |
@@ -1830,7 +1856,7 @@ static VkResult generic_record(const DrawFunctions *fn, const PokopiaGenericDraw
     const bool stencil = draw->depth_target && (draw->depth_target->aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     /* R76: stay in the open rendering when the attachments match and no
      * sampled texture needs a transition, clear or barrier. */
-    bool merge = generic_batch.rendering && generic_batch.rendering_colors == target_count &&
+    bool merge = !draw->fragment_image && generic_batch.rendering && generic_batch.rendering_colors == target_count &&
         !memcmp(generic_batch.rendering_views, target_views, sizeof target_views) &&
         generic_batch.rendering_depth == depth_view && generic_batch.rendering_stencil == stencil &&
         generic_batch.rendering_extent.width == draw->extent.width &&
@@ -1879,6 +1905,9 @@ static VkResult generic_record(const DrawFunctions *fn, const PokopiaGenericDraw
         }
     }
     generic_end_rendering();
+    if (draw->fragment_image)
+        generic_barrier(fn, command, draw->fragment_image, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     for (uint32_t i = 0; i < draw->texture_count; ++i) {
         const PokopiaVkTexture *texture = draw->textures[i].texture;
         if (draw->textures[i].texel)
@@ -1995,6 +2024,9 @@ draw_only:;
     if (draw->texture_count && (!same_layout || bound->sets[1] != work->sets[1]))
         fn->CmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, work->pipeline_layout, 2, 1,
                                   &work->sets[1], 0, NULL);
+    if (draw->fragment_image)
+        fn->CmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, work->pipeline_layout, 3, 1,
+                                  &work->image_set, 0, NULL);
     if (command == generic_batch.command && !(pokopia_debug_flags & 1)) {
         *bound = (__typeof__(*bound)){true, work->pipeline, work->pipeline_layout,
                                       {work->sets[0], draw->texture_count ? work->sets[1] : VK_NULL_HANDLE},
@@ -2021,6 +2053,33 @@ draw_only:;
     return VK_SUCCESS; /* Non-storage draws can share the open rendering instance. */
 }
 
+static bool generic_fragment_image_valid(const PokopiaVkAdapter *adapter, const PokopiaGenericDraw *draw)
+{
+    const PokopiaVkTexture *image = draw->fragment_image;
+    if (!image)
+        return true;
+    if (!draw->target || !image->storage_view || !image->backing.image ||
+        !adapter->features.fragmentStoresAndAtomics ||
+        (image->format != VK_FORMAT_R32_UINT && !adapter->features.shaderStorageImageWriteWithoutFormat) ||
+        adapter->properties.limits.maxBoundDescriptorSets < 4 ||
+        !adapter->properties.limits.maxPerStageDescriptorStorageImages ||
+        !adapter->properties.limits.maxDescriptorSetStorageImages)
+        return false;
+    /* One layout is tracked for the whole image. Concurrent attachment or
+     * sampled use would invalidate the descriptor or the layout tracker. */
+    if (draw->depth_target && draw->depth_target->backing.image == image->backing.image)
+        return false;
+    PokopiaVkTexture *colors[8] = {0};
+    const uint32_t n = generic_colors(draw, colors);
+    for (uint32_t i = 0; i < n; ++i)
+        if (colors[i] && colors[i]->backing.image == image->backing.image)
+            return false;
+    for (uint32_t i = 0; i < draw->texture_count; ++i)
+        if (draw->textures[i].texture && draw->textures[i].texture->backing.image == image->backing.image)
+            return false;
+    return true;
+}
+
 VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGenericDraw *draw,
                                    uint64_t *completed_render_serial)
 {
@@ -2040,6 +2099,8 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
         GENERIC_REJECT("draw state (target=%d depth=%d)", draw->target ? (int)draw->target->format : -1,
                        draw->depth_target ? (int)draw->depth_target->format : -1);
     pokopia_generic_reject[0] = 0;
+    if (!generic_fragment_image_valid(adapter, draw))
+        GENERIC_REJECT("fragment storage image unsupported or aliases an input/attachment");
     PokopiaVkTexture *colors[8] = {0};
     const uint32_t color_count = generic_colors(draw, colors);
     for (uint32_t i = 1; i < color_count; ++i)
@@ -2221,6 +2282,15 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
             draw->depth_target->access = depth_access;
         }
         const uint64_t serial = ++adapter->render_serial;
+        if (draw->fragment_image) {
+            PokopiaVkTexture *image = draw->fragment_image;
+            image->layout = VK_IMAGE_LAYOUT_GENERAL;
+            image->stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            image->access = VK_ACCESS_SHADER_WRITE_BIT;
+            image->render_serial = serial;
+            image->host_written = true;
+            ++image->draw_writes;
+        }
         for (uint32_t i = 0; i < color_count; ++i) {
             if (!colors[i])
                 continue;

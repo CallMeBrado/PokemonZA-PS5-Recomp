@@ -1280,6 +1280,8 @@ static bool select_device(PokopiaVkAdapter *adapter, PFN_vkGetInstanceProcAddr p
     adapter->features.shaderFloat64 = available.shaderFloat64;
     adapter->features.vertexPipelineStoresAndAtomics = available.vertexPipelineStoresAndAtomics;
     adapter->features.fragmentStoresAndAtomics = available.fragmentStoresAndAtomics;
+    adapter->features.shaderStorageImageWriteWithoutFormat = available.shaderStorageImageWriteWithoutFormat;
+    adapter->features.shaderStorageImageReadWithoutFormat = available.shaderStorageImageReadWithoutFormat;
     adapter->features.shaderImageGatherExtended = available.shaderImageGatherExtended;
     adapter->features.textureCompressionBC = available.textureCompressionBC;
     adapter->features.textureCompressionETC2 = available.textureCompressionETC2;
