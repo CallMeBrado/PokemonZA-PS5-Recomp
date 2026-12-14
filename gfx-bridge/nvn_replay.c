@@ -173,6 +173,7 @@ typedef struct Recording {
     uint32_t patch_size, depth_func;
     uint64_t copy_row_stride, copy_image_stride; /* R96 */
     NvnFrontBlendInfo blend;
+    bool blend_bound;
     float polygon_offset[3];
     NvnFrontStencilInfo stencil_faces[2];
     uint8_t stencil[STENCIL_VALUE_COUNT][2];
@@ -339,6 +340,9 @@ struct NvnReplay {
         float viewport[4], depth_range[2];
         int32_t scissor[4];
         uint32_t raster_bound;   /* the four raster states, as Recording.raster_bound */
+        NvnFrontBlendInfo blend;
+        uint64_t blend_device;
+        bool blend_bound;
         bool blend_enable, unsupported_color, polygon_offset_fill, unsupported_polygon;
         bool depth_test, depth_write, stencil_test;
         uint32_t blend_mask, color_write_mask, color_write_masks, cull, front_face, polygon_mode, depth_func;
@@ -1633,12 +1637,28 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
             return NVN_FRONT_INVALID_GUEST;
         if (state.advanced_mode || !charge_recording(replay, r, 40, 0))
             return NVN_FRONT_BOUNDARY;
-        if (!state.target)
-            r->blend = state;
+        if (!state.target) {
+            r->blend = replay->inherit.blend = state;
+            r->blend_bound = replay->inherit.blend_bound = true;
+            replay->inherit.blend_device = r->device;
+        }
     } else {
         return NVN_FRONT_NOT_OURS;
     }
     return NVN_FRONT_HANDLED;
+}
+
+/* The colour state controls enable/masks independently of BindBlendState.
+ * Secondary buffers may omit the latter even when blending is enabled. */
+static NvnFrontBlendInfo snapshot_blend(const NvnReplay *replay, const Recording *r)
+{
+    if (r->blend_bound)
+        return r->blend;
+    if (replay->inherit.blend_bound && replay->inherit.blend_device == r->device)
+        return replay->inherit.blend;
+    /* BLEND_DEFAULTS in nvn_front.c (0x01020102110c0000): ONE, ZERO, ADD. */
+    return (NvnFrontBlendInfo){ .src_rgb = 2, .dst_rgb = 1, .src_alpha = 2, .dst_alpha = 1,
+                               .rgb_equation = 1, .alpha_equation = 1 };
 }
 
 static NvnFrontReplyKind set_depth_range(NvnReplay *replay, const uint64_t x[32], const uint32_t float_args[2])
@@ -2552,7 +2572,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     state->color_write_mask = r->color_write_mask;
     state->front_face = r->front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     state->blend_enable = r->blend_enable;
-    state->blend = r->blend;
+    state->blend = snapshot_blend(replay, r);
     state->depth_test = r->depth_test;
     state->depth_write = r->depth_write;
     const PokopiaVkTexture *depth_texture = depth_target.native;
@@ -2648,7 +2668,7 @@ static NvnFrontReplyKind record_draw_strict(NvnReplay *replay, const uint64_t x[
             .color_write_mask = r->color_write_mask, .polygon_mode = VK_POLYGON_MODE_FILL,
             .cull_mode = VK_CULL_MODE_NONE,
             .front_face = r->front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE,
-            .blend_enable = r->blend_enable, .blend = r->blend,
+            .blend_enable = r->blend_enable, .blend = snapshot_blend(replay, r),
             .depth_test = r->depth_test, .depth_write = r->depth_write, .stencil_test = stencil_test,
             .vertex_count = indexed ? 0 : count, .first_vertex = indexed ? 0 : (uint32_t)x[2],
             .index_count = indexed ? count : 0, .base_vertex = base_vertex ? (int32_t)x[5] : 0,
