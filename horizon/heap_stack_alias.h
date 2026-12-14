@@ -14,10 +14,13 @@ extern "C" {
 enum {
     HZN_HEAP_STACK_ALIAS_LIMIT = 128,
     HZN_HEAP_STACK_ALIAS_ISOLATED_ALIGNMENT = 0x4000,
+    /* Horizon only needs 4 KiB alignment. On Orbis (16 KiB host pages) only the
+     * whole host pages inside the source are made inaccessible. */
+    HZN_HEAP_STACK_ALIAS_SOURCE_ALIGNMENT = 0x1000,
 #ifdef _WIN32
-    HZN_HEAP_STACK_ALIAS_SOURCE_ALIGNMENT = 0x1000
+    HZN_HEAP_STACK_ALIAS_HOST_PAGE = 0x1000
 #else
-    HZN_HEAP_STACK_ALIAS_SOURCE_ALIGNMENT = 0x4000
+    HZN_HEAP_STACK_ALIAS_HOST_PAGE = 0x4000
 #endif
 };
 
@@ -29,6 +32,8 @@ typedef struct {
     HznHeapStackAliasRange range;
     HznStackBacking backing;
     size_t reservation_size, source_protection_size;
+    uint64_t protect_address;
+    size_t protect_size;
     bool active, source_protected;
 } HznHeapStackAliasSlot;
 
@@ -45,7 +50,7 @@ typedef struct {
  * read/write heap source and a free destination in guest stack space, and
  * serializes access against stack users and heap teardown. Map copies the
  * range to an exact host destination and makes the heap source inaccessible.
- * Orbis requires source and size to align to its 16 KiB host pages. */
+ * The source may be 4 KiB aligned; only its whole host pages are protected. */
 uint32_t hzn_heap_stack_alias_map(HznHeapStackAliases *aliases, uint64_t dst, uint64_t src, uint64_t size);
 
 /* The source owns its complete 16 KiB pages, including any padding after the

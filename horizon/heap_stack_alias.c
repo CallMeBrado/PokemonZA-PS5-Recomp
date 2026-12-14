@@ -25,8 +25,12 @@ static int32_t release_destination(HznHeapStackAliasSlot *slot)
 
 static int32_t protect_source(HznHeapStackAliasSlot *slot, bool inaccessible)
 {
-    void *const source = (void *)(uintptr_t)slot->range.source;
-    const size_t size = slot->source_protection_size;
+    void *const source = (void *)(uintptr_t)slot->protect_address;
+    const size_t size = slot->protect_size;
+    if (!size) {
+        slot->source_protected = inaccessible;
+        return 0;
+    }
 #ifdef _WIN32
     DWORD previous;
     const DWORD protection = inaccessible ? PAGE_NOACCESS : PAGE_READWRITE;
@@ -126,6 +130,12 @@ static uint32_t map_alias(HznHeapStackAliases *aliases, uint64_t dst, uint64_t s
         .range = {src, dst, size}, .reservation_size = (size_t)(end - base),
         .source_protection_size = (size_t)source_size,
     };
+    {
+        const uint64_t page = HZN_HEAP_STACK_ALIAS_HOST_PAGE - 1;
+        const uint64_t first = (src + page) & ~page, last = (src + source_size) & ~page;
+        slot.protect_address = first;
+        slot.protect_size = last > first ? (size_t)(last - first) : 0;
+    }
     uint32_t failure = HZN_STACK_MAP_OUT_OF_MEMORY;
     int32_t result = reserve_destination(&slot, base);
     if (!result) {
