@@ -464,6 +464,7 @@ struct NvnReplay {
     size_t list_bytes, list_count;
     uint64_t bootstrap_end; /* handles that predate the first submit */
     uint64_t submit_begin;
+    unsigned scene_remaining;
     uint64_t use_clock;
     RecordedList *tail;    /* Z-A: oldest end of the chain (lists are added at the head) */
     /* Z-A: render targets, viewport and scissor last bound on the device. The game records draws in secondary
@@ -597,10 +598,22 @@ static size_t mark_scene_lists(NvnReplay *replay)
 {
     const uint64_t begin = replay->submit_begin;
     replay->submit_begin = replay->next_handle;
-    if (!begin || handle_sequence(replay->next_handle) - handle_sequence(begin) < 1024)
+    if (!begin)
         return 0;
+    /* Loading can continue across the first few ordinary submits. The
+     * post-broadcast plaza calls lists roughly 2,000 handles past the
+     * initial burst. Never extend the tail on an ordinary frame. */
+    const uint64_t count = handle_sequence(replay->next_handle) - handle_sequence(begin);
+    uint64_t remaining = count;
+    if (count >= 1024) {
+        replay->scene_remaining = 4096;
+    } else {
+        if (remaining > replay->scene_remaining)
+            remaining = replay->scene_remaining;
+        replay->scene_remaining -= (unsigned)remaining;
+    }
     size_t marked = 0;
-    for (uint64_t h = begin; h < replay->next_handle; ) {
+    for (uint64_t h = begin; remaining; --remaining) {
         RecordedList *list = find_list(replay, h);
         if (list && list->count && list->bytes <= 4096) {
             list->scene_list = true;
@@ -5975,7 +5988,7 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint64_t que
         replay->bootstrap_end = replay->next_handle;
     const uint64_t begin = replay->submit_begin;
     const size_t marked = mark_scene_lists(replay);
-    if (marked && nvn_replay_error_log)
+    if (marked && nvn_replay_error_log && replay->scene_remaining == 4096)
         fprintf(nvn_replay_error_log, "Scene lists begin=%#llx end=%#llx marked=%zu\n",
                 (unsigned long long)begin, (unsigned long long)replay->next_handle, marked);
     const uint64_t submit_start = replay_now_ns();

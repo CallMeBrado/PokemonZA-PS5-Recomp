@@ -344,6 +344,17 @@ static void test_scene_lists(void)
     assert(mark_scene_lists(replay) == 2);
     assert(first.scene_list && last.scene_list && !empty.scene_list && !large.scene_list);
     assert(!mark_scene_lists(replay));
+    RecordedList later = {.handle = replay->next_handle + 8 * 2000, .count = 2, .bytes = 488};
+    RecordedList outside = {.handle = replay->next_handle + 8 * 4096, .count = 2, .bytes = 488};
+    *handle_bucket(replay, later.handle) = &later;
+    *handle_bucket(replay, outside.handle) = &outside;
+    size_t added = 0;
+    for (unsigned frame = 0; frame < 12; ++frame) {
+        replay->next_handle += 8 * 384;
+        added += mark_scene_lists(replay);
+    }
+    assert(added == 1 && later.scene_list && !outside.scene_list);
+    assert(!replay->scene_remaining);
     free(replay);
 }
 
