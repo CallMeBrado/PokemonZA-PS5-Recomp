@@ -396,6 +396,7 @@ class Builder:
                 "gfx-bridge/debug_overlay_pixels.h": ("loader_native", "live_present"),
                 "gfx-bridge/orbis_memory.c": ("orbis_memory",),
                 "gfx-bridge/orbis_memory.h": ("loader_native", "orbis_memory"),
+                "horizon/key_sync.c": ("key_sync",),
                 "horizon/thread.c": ("thread",),
                 "horizon/thread.h": ("loader_native", "thread"),
             }
