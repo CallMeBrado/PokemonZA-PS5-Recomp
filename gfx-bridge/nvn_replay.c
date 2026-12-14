@@ -567,7 +567,7 @@ static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
          * after creation. Count issued handles here, since use_clock also
          * advances hundreds of times within one CallCommands. Do not let
          * an empty list or a large one-off frame displace a small setter. */
-        const bool recent_small = list->count && list->bytes <= 1024 && list->handle &&
+        const bool recent_small = list->count && list->bytes <= 4096 && list->handle &&
             handle_sequence(replay->next_handle) - handle_sequence(list->handle) <= 131072;
         const bool reuse = list->handle && list->bytes <= reserve &&
             (list->handle < replay->bootstrap_end || recent_small ||
