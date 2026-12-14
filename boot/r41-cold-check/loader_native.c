@@ -4246,9 +4246,15 @@ static bool execute_nvn_draw_generic(void *opaque, const PokopiaGenericDraw *dra
     const unsigned weight = (pokopia_debug_flags & POKOPIA_DEBUG_SAMPLE_DRAWS) ? 16u : 1u;
     const bool timed = weight == 1 || pokopia_timing_sample(generic_draw_ok + generic_draw_failed);
     const uint64_t prepare_start = timed ? stat_now_ns() : 0;
-    for (uint32_t i = 0; i < draw->texture_count && result == VK_SUCCESS; ++i)
-        if (draw->textures[i].guest_info)
-            result = pokopia_live_texture_prepare_sample(&texture_upload, draw->textures[i].guest_info);
+    for (uint32_t i = 0; i < draw->texture_count && result == VK_SUCCESS; ++i) {
+        const PokopiaGenericTexture *sample = &draw->textures[i];
+        if (!sample->guest_info)
+            continue;
+        result = pokopia_live_texture_prepare_sample(&texture_upload, sample->guest_info);
+        if (result == VK_SUCCESS && sample->binding == 129 && sample->texture == sample->guest_info->native &&
+            draw->fragment_shader.hash && !strcmp(draw->fragment_shader.hash, "5a8f1fe62a695f77"))
+            result = pokopia_live_texture_prepare_identity_lut(&texture_upload, sample->guest_info);
+    }
     const uint64_t prepare_end = timed ? stat_now_ns() : 0;
     generic_prepare_ns += (prepare_end - prepare_start) * weight;
     uint64_t serial = 0;

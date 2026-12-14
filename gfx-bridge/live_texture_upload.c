@@ -347,6 +347,52 @@ static VkResult stage_region(PokopiaLiveTextureUpload *upload, const NvnTextureU
     return result;
 }
 
+VkResult pokopia_live_texture_prepare_identity_lut(PokopiaLiveTextureUpload *upload, const NvnFrontTextureInfo *info)
+{
+    enum { SIDE = 32, STEP = 1023 / (SIDE - 1), TEXTURE_COMPRESSIBLE = 8 };
+    if (!upload || !upload->adapter || !info || !info->native)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    PokopiaVkTexture *texture = info->native;
+    const NvnFrontTextureConfig *config = &info->create_info.config;
+    /* Only the uninitialized 3D render target. Never overwrite a real
+     * producer, a CPU-loaded input LUT, or any of the guest texture bytes. */
+    if (texture->layout != VK_IMAGE_LAYOUT_UNDEFINED || texture->render_serial || texture->host_written ||
+        !texture->backing.image || texture->sample_view_type != VK_IMAGE_VIEW_TYPE_3D ||
+        texture->format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 || texture->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+        config->target != TEXTURE_3D || config->flags != TEXTURE_COMPRESSIBLE || config->levels != 1 ||
+        config->width != SIDE || config->height != SIDE || config->depth != SIDE)
+        return VK_SUCCESS;
+
+    /* The layered colour pass is unsupported. Its sampler addresses the
+     * centres of 32 texels per axis. Ten-bit UNORM represents i/31 exactly. */
+    const size_t bytes = SIDE * SIDE * SIDE * sizeof(uint32_t);
+    uint32_t *pixels = malloc(bytes);
+    if (!pixels)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t z = 0; z < SIDE; ++z)
+        for (uint32_t y = 0; y < SIDE; ++y)
+            for (uint32_t x = 0; x < SIDE; ++x)
+                pixels[(z * SIDE + y) * SIDE + x] = (3u << 30) | (z * STEP << 20) | (y * STEP << 10) | (x * STEP);
+    const NvnTextureUploadRegion region = {
+        .image = texture->backing.image, .format = texture->format,
+        .mip_extent = {SIDE, SIDE}, .extent = {SIDE, SIDE}, .layer_count = 1, .depth = SIDE,
+        .before = {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0},
+        .after = sampled_texture_state,
+    };
+    const VkResult result = stage_region(upload, &region, (const uint8_t *)pixels, bytes);
+    free(pixels);
+    if (result == VK_SUCCESS) {
+        texture->layout = region.after.layout;
+        texture->stages = region.after.stages;
+        texture->access = region.after.access;
+    }
+    if (upload->log) {
+        fprintf(upload->log, "NVN tonemap identity LUT 32x32x32 result=%d\n", (int)result);
+        fflush(upload->log);
+    }
+    return result;
+}
+
 static VkResult stage_image(PokopiaLiveTextureUpload *upload, PokopiaVkTexture *texture,
                             Region full, Region region, uint32_t layer, uint32_t layers, bool all_layers,
                             const uint8_t *bytes, size_t count)

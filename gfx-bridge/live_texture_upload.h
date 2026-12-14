@@ -29,6 +29,9 @@ NvnFrontReplyKind pokopia_live_texture_upload_dispatch(PokopiaLiveTextureUpload 
 /* Initialize deferred backing or refresh a CPU-coherent image at queue execution. */
 VkResult pokopia_live_texture_prepare_sample(PokopiaLiveTextureUpload *upload, const NvnFrontTextureInfo *info);
 
+/* Initialize an unwritten 32-cube colour grading target for the tonemap pass. */
+VkResult pokopia_live_texture_prepare_identity_lut(PokopiaLiveTextureUpload *upload, const NvnFrontTextureInfo *info);
+
 /* Retire and release staging before closing NVN textures and their VkDevice. */
 VkResult pokopia_live_texture_upload_close(PokopiaLiveTextureUpload *upload);
 

@@ -60,6 +60,7 @@ VkResult nvn_texture_upload_footprint(VkFormat format, VkExtent2D extent, size_t
     case VK_FORMAT_B8G8R8A8_UNORM:
     case VK_FORMAT_B8G8R8A8_SRGB:
     case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
     case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
         result.block_extent = (VkExtent2D){1, 1};
         result.bytes_per_block = 4;
