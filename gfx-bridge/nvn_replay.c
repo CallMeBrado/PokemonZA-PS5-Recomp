@@ -154,6 +154,15 @@ typedef struct {
     uint32_t stage, slot;
 } UniformBinding;
 
+/* This setter is frequent. Keep the full 64-bit handle, but omit trailing
+ * alignment padding from its packed operation. Zero is an explicit unbind. */
+typedef struct {
+    uint64_t handle;
+    uint8_t stage, slot;
+} TextureBinding;
+enum { TEXTURE_BINDING_BYTES = offsetof(TextureBinding, slot) + 1 };
+_Static_assert(TEXTURE_SLOTS <= 32, "texture slot mask must fit in 32 bits");
+
 typedef struct {
     PassRaster raster;
     PassTargets targets;
@@ -163,6 +172,8 @@ typedef struct {
     unsigned draws, bound, rebound, with_depth;
     BufferRange uniforms[NVN_SHADER_COMPUTE + 1][UNIFORM_BUFFERS];
     uint32_t uniform_mask[NVN_SHADER_COMPUTE + 1];
+    uint64_t textures[NVN_SHADER_COMPUTE + 1][TEXTURE_SLOTS];
+    uint32_t texture_mask[NVN_SHADER_COMPUTE + 1];
     uint64_t texture_pool, sampler_pool;
 } PassState;
 
@@ -170,7 +181,7 @@ typedef enum {
     OP_COPY, OP_CLEAR, OP_DEPTH_CLEAR, OP_DRAW, OP_DISPATCH, OP_SYNC, OP_TIMESTAMP, OP_COPY_TEXTURE,
     OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR,
     OP_PASS_COLOR, OP_PASS_MASK, OP_PASS_BLEND, OP_PASS_DEPTH, OP_DEPTH_RANGE, OP_UNIFORM,
-    OP_TEXTURE_POOL, OP_SAMPLER_POOL, OP_PACKED_DRAW,
+    OP_TEXTURE_POOL, OP_SAMPLER_POOL, OP_TEXTURE_HANDLE, OP_PACKED_DRAW,
 } OperationKind;
 
 typedef struct {
@@ -217,6 +228,7 @@ typedef struct Recording {
     BufferRange scratch;
     uint64_t program[PROGRAM_STAGES];
     uint64_t textures[PROGRAM_STAGES][TEXTURE_SLOTS];
+    uint32_t textures_bound[PROGRAM_STAGES];
     BufferRange vertex[VERTEX_BUFFERS], uniform[PROGRAM_STAGES][UNIFORM_BUFFERS];
     BufferRange compute_storage[COMPUTE_STORAGE_SLOTS];
     BufferRange graphics_storage[2][COMPUTE_STORAGE_SLOTS];
@@ -331,6 +343,7 @@ static size_t operation_payload_size(OperationKind kind)
         [OP_UNIFORM] = sizeof(UniformBinding),
         [OP_TEXTURE_POOL] = sizeof(uint64_t),
         [OP_SAMPLER_POOL] = sizeof(uint64_t),
+        [OP_TEXTURE_HANDLE] = TEXTURE_BINDING_BYTES,
     };
     return (unsigned)kind < sizeof sizes / sizeof sizes[0] ? sizes[kind] : 0;
 }
@@ -1483,8 +1496,17 @@ static NvnFrontReplyKind bind_texture(NvnReplay *replay, const uint64_t x[32])
        Compute uses an inline command or a control record. */
     const bool compute = stage == NVN_SHADER_COMPUTE;
     const size_t command_bytes = compute ? (encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 12 : 0) : (encoder[0x13] & 8 ? 20 : 16);
-    if (!charge_recording(replay, r, command_bytes, compute && !command_bytes ? 16 : 0))
+    const TextureBinding binding = {.handle = x[3], .stage = (uint8_t)stage, .slot = (uint8_t)slot};
+    const size_t used = r->used, last = r->last_size;
+    if (!append_payload(replay, r, OP_TEXTURE_HANDLE, &binding, TEXTURE_BINDING_BYTES))
         return NVN_FRONT_BOUNDARY;
+    if (!charge_recording(replay, r, command_bytes, compute && !command_bytes ? 16 : 0)) {
+        r->used = used;
+        --r->count;
+        r->last_size = last;
+        return NVN_FRONT_BOUNDARY;
+    }
+    r->textures_bound[stage] |= 1u << slot;
     r->textures[stage][slot] = x[3];
     if (stage < NVN_SHADER_COMPUTE)
         replay->inherit.textures[stage][slot] = x[3];
@@ -2787,7 +2809,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         r->sampler_pool = replay->inherit.sampler_pool;
     for (unsigned stage = 0; stage < NVN_SHADER_COMPUTE; ++stage)
         for (unsigned slot = 0; slot < TEXTURE_SLOTS; ++slot)
-            if (!r->textures[stage][slot])
+            if (!(r->textures_bound[stage] & (1u << slot)) && !r->textures[stage][slot])
                 r->textures[stage][slot] = replay->inherit.textures[stage][slot];
     probe_xfb_writer(replay, r, x, indexed, base_vertex, instanced);
     if (r->xfb_active || r->xfb_discard) {
@@ -5369,6 +5391,30 @@ static void bind_pass(PassState *pass, Draw *draw)
     }
 }
 
+static bool update_texture_binding(PassState *pass, const uint8_t *data)
+{
+    TextureBinding binding;
+    memcpy(&binding, data, TEXTURE_BINDING_BYTES);
+    if (binding.stage >= PROGRAM_STAGES || binding.slot >= TEXTURE_SLOTS)
+        return false;
+    if (pass) {
+        pass->textures[binding.stage][binding.slot] = binding.handle;
+        pass->texture_mask[binding.stage] |= 1u << binding.slot;
+    }
+    return true;
+}
+
+/* A setter in an earlier list wins over a speculative record-time snapshot.
+ * Leave slots without setters unchanged. Never overwrite the cached list. */
+static void apply_texture_bindings(const PassState *pass, unsigned stage, uint64_t *handles, unsigned count)
+{
+    for (uint32_t mask = pass->texture_mask[stage]; mask; mask &= mask - 1) {
+        const unsigned slot = __builtin_ctz(mask);
+        if (slot < count)
+            handles[slot] = pass->textures[stage][slot];
+    }
+}
+
 static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const RecordedList *list, PassState *pass)
 {
     size_t offset = 0;
@@ -5386,6 +5432,11 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             data = (const uint8_t *)&decoded;
             payload = sizeof decoded;
             kind = OP_DRAW;
+        }
+        if (kind == OP_TEXTURE_HANDLE) {
+            if (!update_texture_binding(pass, data))
+                return NVN_FRONT_BOUNDARY;
+            continue;
         }
         if (kind == OP_TEXTURE_POOL || kind == OP_SAMPLER_POOL) {
             if (execute)
@@ -5419,6 +5470,8 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             Draw resolved;
             memcpy(&resolved, data, sizeof resolved);
             bind_pass(pass, &resolved);
+            apply_texture_bindings(pass, NVN_SHADER_VERTEX, resolved.vertex_textures, GENERIC_VERTEX_TEXTURES);
+            apply_texture_bindings(pass, NVN_SHADER_FRAGMENT, resolved.fragment_textures, TEXTURE_SLOTS);
             if (pass->texture_pool)
                 resolved.texture_pool = pass->texture_pool;
             if (pass->sampler_pool)
@@ -5437,6 +5490,11 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             operation.kind = kind;
             memcpy(&operation.data, data, payload);
             if (execute && kind == OP_DISPATCH) {
+                ComputeDispatch *dispatch = &operation.data.dispatch;
+                if (dispatch->generic)
+                    apply_texture_bindings(pass, NVN_SHADER_COMPUTE, dispatch->textures, TEXTURE_SLOTS);
+                else
+                    apply_texture_bindings(pass, NVN_SHADER_COMPUTE, dispatch->texture_handles, 2);
                 if (pass->texture_pool)
                     operation.data.dispatch.texture_pool = pass->texture_pool;
                 if (pass->sampler_pool)
