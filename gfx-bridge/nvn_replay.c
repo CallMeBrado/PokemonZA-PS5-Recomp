@@ -2553,7 +2553,9 @@ static NvnFrontReplyKind record_feedback(NvnReplay *replay, Recording *r, uint32
             goto unsupported;
         const BufferRange in = r->vertex[stream];
         const unsigned stride = r->streams[stream].stride & 0xfff;
-        if (!feedback_range(in) || !stride || attr.offset >= stride || (uint64_t)count * stride > in.size)
+        const unsigned width = nvn_guest_buffer_texel_bytes(attr.format);
+        if (!feedback_range(in) || !width || width > stride || attr.offset > stride - width ||
+            (uint64_t)count * stride > in.size)
             goto unsupported;
         for (unsigned i = 0; i < 3; ++i)
             if (feedback_overlaps(in, d->feedback[i]))
@@ -4104,9 +4106,13 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
             const PokopiaLiveDrawSpan dest = draw_span(config, device, range);
             if (!dest.data || config->write_guest(config->opaque, range.address, range.size) != dest.data)
                 GENERIC_SKIP("feedback: output outside writable pool");
-            for (unsigned u = 0; u < GENERIC_UNIFORM_SLOTS; ++u)
-                if (record->uniforms[0][u].size && feedback_overlaps(range, record->uniforms[0][u]))
+            /* Only uniforms referenced by this shader are inputs. Old inherited slots may alias recycled memory. */
+            for (unsigned u = 0; u < draw.uniform_count; ++u) {
+                const PokopiaLiveDrawSpan uniform = draw.uniforms[u].data;
+                if (uniform.bytes && feedback_overlaps((BufferRange){(uintptr_t)dest.data, dest.bytes},
+                                                      (BufferRange){(uintptr_t)uniform.data, uniform.bytes}))
                     GENERIC_SKIP("feedback: output overlaps uniform");
+            }
             draw.feedback[i] = dest;
         }
     }
