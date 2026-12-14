@@ -3180,7 +3180,9 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
                       .module = c->shader.module, .pName = c->shader.entry},
             .layout = pipeline_layout,
         };
-        result = CreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, NULL, &pipeline);
+        result = CreateComputePipelines(device, adapter->pipelines, 1, &info, NULL, &pipeline);
+        if (result == VK_SUCCESS)
+            ++adapter->pipeline_builds;
         if (result == VK_SUCCESS && compute_cache_count < sizeof compute_cache / sizeof compute_cache[0]) {
             compute_hit = (int)compute_cache_count++;
             compute_cache[compute_hit].key = compute_key;
