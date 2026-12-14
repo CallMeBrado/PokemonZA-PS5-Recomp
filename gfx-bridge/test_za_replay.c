@@ -215,6 +215,27 @@ static void test_sampled_aspects(void)
     assert(sampled_aspect(&d, both, &view) && !view);
 }
 
+static void test_narration_inputs(void)
+{
+    const char *hash = "095e6de36398102d";
+    Draw record = {.fragment_textures = {17, 23, 29, 33}};
+    uint32_t params[2] = {0};
+    PokopiaGenericDraw draw = {.uniform_count = 1, .uniforms = {{22, {params, sizeof params}}}};
+    assert(fragment_sample_handle(&record, &draw, hash, 1) == 17);
+    assert(fragment_sample_handle(&record, &draw, hash, 2) == 17);
+    assert(fragment_sample_handle(&record, &draw, hash, 3) == 33);
+    assert(fragment_sample_handle(&record, &draw, "other", 1) == 23);
+    params[1] = 0x80000000u;
+    assert(fragment_sample_handle(&record, &draw, hash, 1) == 17);
+    params[1] = 0x3f800000u;
+    assert(fragment_sample_handle(&record, &draw, hash, 2) == 29);
+    params[1] = 0;
+    draw.uniforms[0].data.bytes = 4;
+    assert(fragment_sample_handle(&record, &draw, hash, 1) == 23);
+    draw.uniform_count = 0;
+    assert(fragment_sample_handle(&record, &draw, hash, 2) == 29);
+}
+
 static void test_bloom_inputs(void)
 {
     const char *bloom = "0adde9799609e8c4";
@@ -381,6 +402,7 @@ int main(void)
     test_particle_depth();
     test_particle_mesh();
     test_bloom_inputs();
+    test_narration_inputs();
     test_sampled_aspects();
     test_stream_bounds();
     test_scissor_bounds();

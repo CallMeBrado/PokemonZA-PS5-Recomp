@@ -3938,6 +3938,28 @@ static bool expand_particle_mesh(const PokopiaGenericDraw *d, PokopiaGenericDraw
     return true;
 }
 
+/* The narration overlay samples the two neighbouring alpha maps only
+ * when cb3[0].y is nonzero. In the one-image variant those slots can
+ * still hold the 3D grading LUT from the preceding pass. Supply the
+ * bound primary 2D texture for the inactive descriptors only. */
+static uint64_t fragment_sample_handle(const Draw *record, const PokopiaGenericDraw *draw, const char *hash,
+                                       unsigned slot)
+{
+    if ((slot == 1 || slot == 2) && hash && !strcmp(hash, "095e6de36398102d") && record->fragment_textures[0]) {
+        for (unsigned i = 0; i < draw->uniform_count; ++i) {
+            const PokopiaGenericUniform *u = &draw->uniforms[i];
+            if (u->binding == 22 && u->data.data && u->data.bytes >= 8) {
+                uint32_t weight;
+                memcpy(&weight, (const uint8_t *)u->data.data + 4, sizeof weight);
+                if (!(weight & UINT32_C(0x7fffffff)))
+                    return record->fragment_textures[0];
+                break;
+            }
+        }
+    }
+    return record->fragment_textures[slot];
+}
+
 /* The first Z-A bloom upsample levels have no smaller input yet.
  * The shader always reads RGB from both optional slots. Reuse the
  * valid source with a constant black swizzle so it can still produce
@@ -4217,7 +4239,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                 slot >= (stage == NVN_SHADER_VERTEX ? GENERIC_VERTEX_TEXTURES : TEXTURE_SLOTS))
                 GENERIC_SKIP("general draw: too many textures");
             const uint64_t handle = stage == NVN_SHADER_VERTEX ? record->vertex_textures[slot] :
-                                                                  record->fragment_textures[slot];
+                                                                  fragment_sample_handle(record, &draw, stages[stage].hash, slot);
             PokopiaGenericTexture *texture = &draw.textures[draw.texture_count];
             texture->binding = item->binding;
             if (item->kind == GENERIC_TOKEN_BUFFER) {
@@ -4301,7 +4323,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                     slot >= (stage == NVN_SHADER_VERTEX ? GENERIC_VERTEX_TEXTURES : TEXTURE_SLOTS))
                     GENERIC_SKIP("general draw: too many textures");
                 const uint64_t handle = stage == NVN_SHADER_VERTEX ? record->vertex_textures[slot] :
-                                                                      record->fragment_textures[slot];
+                                                                      fragment_sample_handle(record, &draw, stages[stage].hash, slot);
                 PokopiaGenericTexture *texture = &draw.textures[draw.texture_count];
                 texture->binding = binding;
                 if (kind == GENERIC_TOKEN_BUFFER) {
