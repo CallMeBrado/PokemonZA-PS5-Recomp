@@ -65,7 +65,7 @@ typedef struct {
     PassColor color;
     PassDepth depth;
     uint32_t masks;
-    bool color_set, depth_set, masks_set;
+    bool color_set, depth_set, masks_set, alpha_to_coverage;
     uint8_t blend_set;
     PassBlend blend[8];
 } PassRaster;
@@ -97,7 +97,7 @@ typedef struct {
     bool depth_bias; /* R73: polygon offset on filled polygons */
     float depth_bias_values[2];
     uint32_t color_write_masks;
-    bool unsupported_color;
+    bool unsupported_color, alpha_to_coverage;
     /* Only populated on the execution copy. Other slots retain their own
      * blend factors when the caller subsequently changes slot zero. */
     PassBlend more_blends[7];
@@ -182,7 +182,7 @@ typedef struct {
 typedef enum {
     OP_COPY, OP_CLEAR, OP_DEPTH_CLEAR, OP_DRAW, OP_DISPATCH, OP_SYNC, OP_TIMESTAMP, OP_COPY_TEXTURE,
     OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR,
-    OP_PASS_IMAGE, OP_PASS_COLOR, OP_PASS_MASK, OP_PASS_BLEND, OP_PASS_DEPTH, OP_DEPTH_RANGE, OP_UNIFORM,
+    OP_PASS_IMAGE, OP_PASS_COLOR, OP_PASS_MASK, OP_PASS_BLEND, OP_PASS_DEPTH, OP_PASS_COVERAGE, OP_DEPTH_RANGE, OP_UNIFORM,
     OP_TEXTURE_POOL, OP_SAMPLER_POOL, OP_TEXTURE_HANDLE, OP_PACKED_DRAW,
 } OperationKind;
 
@@ -200,6 +200,7 @@ typedef struct {
         TextureBufferCopy copy_to_buffer;
         TextureBinding image;
         PassColor color;
+        uint8_t coverage;
         uint32_t masks;
         PassBlend blend;
         PassDepth depth;
@@ -343,6 +344,7 @@ static size_t operation_payload_size(OperationKind kind)
         [OP_PASS_MASK] = sizeof(uint32_t),
         [OP_PASS_BLEND] = sizeof(PassBlend),
         [OP_PASS_DEPTH] = sizeof(PassDepth),
+        [OP_PASS_COVERAGE] = sizeof(uint8_t),
         [OP_DEPTH_RANGE] = sizeof(float[2]),
         [OP_UNIFORM] = sizeof(UniformBinding),
         [OP_TEXTURE_POOL] = sizeof(uint64_t),
@@ -1901,10 +1903,13 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         NvnFrontMultisampleInfo state;
         if (!r || !nvn_front_read_multisample(front, x[1], &state))
             return NVN_FRONT_INVALID_GUEST;
-        if (!charge_recording(replay, r, state.raster_samples > state.samples ? 92 : 80, 0))
+        /* Single-sample targets still use alpha-to-coverage. It contributes
+         * a one-bit coverage mask. Keep the setter in submission order so
+         * secondary lists can both inherit and turn it off. */
+        const Operation op = {.kind = OP_PASS_COVERAGE, .data.coverage = state.alpha_to_coverage};
+        if (append_metered(replay, r, &op, state.raster_samples > state.samples ? 92 : 80, 0) != NVN_FRONT_HANDLED)
             return NVN_FRONT_BOUNDARY;
-        r->unsupported_multisample = state.enabled || state.alpha_to_coverage ||
-                                     state.samples > 1 || state.raster_samples > 1;
+        r->unsupported_multisample = state.samples > 1 || state.raster_samples > 1;
         if (r->unsupported_multisample) {
             char note[128];
             snprintf(note, sizeof note, "multisample enabled=%u alpha=%u samples=%u raster=%u",
@@ -4305,6 +4310,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     draw.topology = topologies[record->nvn_topology];
     draw.index_type = record->index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
     draw.viewport = state->viewport;
+    draw.alpha_to_coverage = record->alpha_to_coverage && stage_count == 2;
     draw.scissor = clip_draw_scissor(state->scissor, draw.extent);
     if (!isfinite(draw.viewport.x) || !isfinite(draw.viewport.y) || !isfinite(draw.viewport.width) ||
         !isfinite(draw.viewport.height) || !isfinite(draw.viewport.minDepth) || !isfinite(draw.viewport.maxDepth))
@@ -5496,6 +5502,8 @@ static void update_pass(PassState *pass, OperationKind kind, const uint8_t *data
             pass->raster.blend[b.target] = b;
             pass->raster.blend_set |= 1u << b.target;
         }
+    } else if (kind == OP_PASS_COVERAGE) {
+        pass->raster.alpha_to_coverage = data[0] != 0;
     } else if (kind == OP_PASS_DEPTH) {
         memcpy(&pass->raster.depth, data, sizeof pass->raster.depth);
         pass->raster.depth_set = true;
@@ -5509,6 +5517,7 @@ static void update_pass(PassState *pass, OperationKind kind, const uint8_t *data
  * fallback until a setter appears in this submit, including nested lists. */
 static void bind_raster_pass(const PassRaster *r, Draw *draw)
 {
+    draw->alpha_to_coverage = r->alpha_to_coverage;
     if (r->masks_set) {
         draw->color_write_masks = r->masks;
         draw->state.color_write_mask = r->masks & 15u;

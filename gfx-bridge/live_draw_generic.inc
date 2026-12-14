@@ -112,7 +112,7 @@ typedef struct {
     char vertex_hash[24], fragment_hash[24], vertex_entry[16], fragment_entry[16];
     uint32_t binding_count, attribute_count, uniform_count, texture_count, storage_count;
     bool feedback;
-    bool fragment_image;
+    bool fragment_image, alpha_to_coverage;
     uint32_t storage_bindings[POKOPIA_GENERIC_STORAGE];
     VkVertexInputBindingDescription bindings[POKOPIA_GENERIC_STREAMS];
     VkVertexInputAttributeDescription attributes[POKOPIA_GENERIC_ATTRIBUTES];
@@ -1782,6 +1782,7 @@ static void generic_key(const PokopiaGenericDraw *draw, GenericKey *key)
     key->front_face = draw->front_face;
     key->color_write_mask = draw->color_write_mask;
     key->blend_enable = draw->blend_enable;
+    key->alpha_to_coverage = draw->alpha_to_coverage;
     key->color_format = draw->target ? draw->target->format : VK_FORMAT_UNDEFINED;
     PokopiaVkTexture *colors[8] = {0};
     key->color_count = generic_colors(draw, colors);
@@ -1978,6 +1979,7 @@ static VkResult generic_pipeline(PokopiaVkAdapter *adapter, const DrawFunctions 
         .lineWidth = 1.0f,
     };
     const VkPipelineMultisampleStateCreateInfo samples = {
+        .alphaToCoverageEnable = key.alpha_to_coverage,
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
     };
     VkPipelineColorBlendAttachmentState attachments[8];

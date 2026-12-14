@@ -52,6 +52,8 @@ static void test_pass_state(void)
     update_pass(&pass, OP_PASS_MASK, (const uint8_t *)&mask);
     const PassDepth depth = {.test = 1, .write = 1, .func = 4};
     update_pass(&pass, OP_PASS_DEPTH, (const uint8_t *)&depth);
+    uint8_t coverage = 1;
+    update_pass(&pass, OP_PASS_COVERAGE, &coverage);
     Draw a = source;
     bind_pass(&pass, &a);
     assert(!a.target && a.target_count == 4 && a.more_targets[0] == 21 && a.more_targets[2] == 23);
@@ -64,11 +66,15 @@ static void test_pass_state(void)
     update_pass(&pass, OP_PASS_MASK, (const uint8_t *)&zero);
     const PassTargets next = {.count = 1, .colors = {11}};
     update_pass(&pass, OP_TARGETS, (const uint8_t *)&next);
+    assert(a.alpha_to_coverage);
+    coverage = 0;
+    update_pass(&pass, OP_PASS_COVERAGE, &coverage);
     Draw b = source;
     bind_pass(&pass, &b);
     assert(b.fragment_image_mask == 4 && !b.fragment_images[2]);
     assert(!source.fragment_image_mask && a.fragment_images[2] == 123);
     assert(b.target == 11 && b.target_count == 1 && !b.more_targets[0] && !b.depth_target);
+    assert(!b.alpha_to_coverage && a.alpha_to_coverage);
     assert(!b.color_write_masks && !b.state.color_write_mask);
     assert(a.color_write_masks == mask && source.target == 12 && source.color_write_masks == 15);
 }
