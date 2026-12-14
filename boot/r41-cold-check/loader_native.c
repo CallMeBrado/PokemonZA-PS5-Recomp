@@ -5570,7 +5570,22 @@ static void rec_acquire(void)
 {
     if (pthread_mutex_trylock(&rec_mutex) != 0) {
         const uint64_t start = stat_now_ns();
-        pthread_mutex_lock(&rec_mutex);
+        /* Three Z-A workers interleave thousands of short encoder calls per
+         * frame. Avoid a sleep/wakeup round trip on a brief collision. The
+         * owner tag is only a hint, the mutex still serializes every access.
+         * Bound the spin for preempted owners and long queue operations.
+         * Set debug/flags bit 11 to compare with immediate blocking. */
+        unsigned spins = (pokopia_debug_flags & (1u << 11)) ? 0 : 1024;
+        for (;;) {
+            if (!spins--) {
+                pthread_mutex_lock(&rec_mutex);
+                break;
+            }
+            __builtin_ia32_pause();
+            if (!atomic_load_explicit(&rec_owner_id, memory_order_relaxed) &&
+                !pthread_mutex_trylock(&rec_mutex))
+                break;
+        }
         const uint64_t waited = stat_now_ns() - start;
         __atomic_add_fetch(&rec_wait_ns, waited, __ATOMIC_RELAXED);
         __atomic_add_fetch(&rec_wait_count, 1, __ATOMIC_RELAXED);
@@ -5617,6 +5632,7 @@ static void rec_restore(unsigned depth)
 {
     if (depth) {
         rec_acquire();
+        rec_held_since = stat_now_ns();
         rec_depth = depth;
     }
 }
