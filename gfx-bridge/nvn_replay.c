@@ -5523,6 +5523,13 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint32_t cou
             __atomic_add_fetch(&((RecordedList *)batch[i])->pinned, 1, __ATOMIC_RELAXED);
     if (config->enqueue) {
         NvnReplayJob *job = malloc(sizeof *job);
+        if (!job && nvn_replay_error_log) {
+            static unsigned failures;
+            if (++failures <= 3 || !(failures % 256)) {
+                fprintf(nvn_replay_error_log, "Replay job allocation failed n=%u\n", failures);
+                fflush(nvn_replay_error_log);
+            }
+        }
         if (job) {
             *job = (NvnReplayJob){device, count, batch, submit_start};
             if (config->enqueue(config->opaque, job)) {
@@ -5533,6 +5540,11 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint32_t cou
         }
     }
     {
+        static unsigned inline_jobs;
+        if (nvn_replay_error_log && ++inline_jobs <= 3) {
+            fprintf(nvn_replay_error_log, "Replay inline submit enqueue_configured=%d\n", config->enqueue != NULL);
+            fflush(nvn_replay_error_log);
+        }
         NvnReplayJob job = {device, count, batch, submit_start};
         nvn_replay_submit_ns += replay_now_ns() - submit_start;
         return run_job(replay, &job);

@@ -5745,13 +5745,25 @@ static uint64_t replay_enqueue_item(int kind, void *object, const uint64_t *args
     if (!replay_worker_running) {
         pthread_t thread;
         pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 4u << 20);
-        replay_worker_running = !pthread_create(&thread, &attr, replay_worker_main, NULL);
-        pthread_attr_destroy(&attr);
+        /* The platform runtime uses its dedicated stack pool for default
+         * attributes. A native 4 MiB allocation can fail independently. */
+        const int init_rc = pthread_attr_init(&attr);
+        const int size_rc = init_rc ? -1 : pthread_attr_setstacksize(&attr, 4u << 20);
+        const int native_rc = size_rc ? -1 : pthread_create(&thread, &attr, replay_worker_main, NULL);
+        if (!init_rc)
+            pthread_attr_destroy(&attr);
+        const int default_rc = native_rc ? pthread_create(&thread, NULL, replay_worker_main, NULL) : -1;
+        replay_worker_running = !native_rc || !default_rc;
+        const int detach_rc = replay_worker_running ? pthread_detach(thread) : -1;
+        static unsigned attempts;
+        ++attempts;
+        if (probe_log && (replay_worker_running || attempts <= 3 || !(attempts % 256))) {
+            fprintf(probe_log, "Replay thread attempt=%u init=%d size=%d native=%d default=%d detach=%d running=%d\n",
+                    attempts, init_rc, size_rc, native_rc, default_rc, detach_rc, replay_worker_running);
+            fflush(probe_log);
+        }
         if (!replay_worker_running)
             return 0;
-        pthread_detach(thread);
     }
     while (replay_submitted - atomic_load_explicit(&replay_completed, memory_order_acquire) >= REPLAY_QUEUE - 1)
         replay_wait_for(replay_submitted - (REPLAY_QUEUE - 2));
