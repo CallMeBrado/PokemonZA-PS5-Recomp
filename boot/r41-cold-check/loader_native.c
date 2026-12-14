@@ -4871,23 +4871,29 @@ static NvnFrontReplyKind present_nvn_frame(const uint64_t x[32])
         hzn_thread_test_affinity(0, (pokopia_debug_flags & POKOPIA_DEBUG_AFFINITY) != 0);
 #endif
     /* R92/R96: the port menu's frame cap. The game thread sleeps after this
-     * present until a frame period (a little under, so the present still
-     * lands on the vblank it is due for) after the last one, in
+     * present until a frame period after the last one, in
      * dispatch_graphics; FIFO presentation then shows each frame for two
      * (60 fps at 120 Hz, 30 at 60 Hz) or four vblanks. Uncapped (0), and a
      * cap at or above the display's refresh, do not sleep: the game then
      * runs up to the display's refresh. debug/framecap overrides the menu. */
     const unsigned frame_cap = active_frame_cap();
     const uint32_t refresh_mhz = pokopia_present_refresh_mhz ? pokopia_present_refresh_mhz : 59940;
+    static uint64_t cap_due;
+    static unsigned previous_cap;
+    if (frame_cap != previous_cap) {
+        cap_due = 0;
+        previous_cap = frame_cap;
+    }
     if (frame_cap && frame_cap * 1000u < refresh_mhz - 1000u) {
-        static uint64_t cap_due;
-        /* 1.3.4: with frame generation, exactly a whole number of display refreshes: its presents queue up, and a
-         * period a little short of them (33.0 ms against 33.37 at 119.88 Hz) left the real frame one refresh
-         * instead of two every ~20 frames (judder at a 30 cap). */
+        /* At 30, keep a whole number of vblanks on both 59.94 and 119.88 Hz.
+         * A 33 ms period gains a refresh every 23 frames at 119.88 Hz. Use
+         * a wall-clock 30 on displays without a matching refresh multiple. */
         const uint64_t refreshes_per_frame = (refresh_mhz + 500u * frame_cap) / (1000u * frame_cap);
-        const uint64_t frame = live_output.fg_wanted && refreshes_per_frame >= 2
+        const uint64_t target_mhz = 1000u * frame_cap * refreshes_per_frame;
+        const bool aligned = refresh_mhz + 500u >= target_mhz && refresh_mhz <= target_mhz + 500u;
+        const uint64_t frame = (live_output.fg_wanted || (frame_cap == 30 && aligned)) && refreshes_per_frame >= 2
                                    ? refreshes_per_frame * UINT64_C(1000000000000) / refresh_mhz
-                                   : frame_cap == 30 ? UINT64_C(33000000) : UINT64_C(16400000);
+                                   : frame_cap == 30 ? UINT64_C(1000000000) / 30 : UINT64_C(16400000);
         const uint64_t now = stat_now_ns();
         if (cap_due > now) {
             present_pace_until = cap_due;
