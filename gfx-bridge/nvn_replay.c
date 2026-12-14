@@ -4076,14 +4076,15 @@ static bool expand_particle_mesh(const PokopiaGenericDraw *d, PokopiaGenericDraw
     return true;
 }
 
-/* The narration overlay samples the two neighbouring alpha maps only
- * when cb3[0].y is nonzero. In the one-image variant those slots can
+/* The narration overlay and broadcast fade sample the two neighbouring
+ * alpha maps only when cb3[0].y is nonzero. In the one-image variant those slots can
  * still hold the 3D grading LUT from the preceding pass. Supply the
  * bound primary 2D texture for the inactive descriptors only. */
 static uint64_t fragment_sample_handle(const Draw *record, const PokopiaGenericDraw *draw, const char *hash,
                                        unsigned slot)
 {
-    if ((slot == 1 || slot == 2) && hash && !strcmp(hash, "095e6de36398102d") && record->fragment_textures[0]) {
+    if ((slot == 1 || slot == 2) && hash && record->fragment_textures[0] &&
+        (!strcmp(hash, "095e6de36398102d") || !strcmp(hash, "77b663b3b85ee276"))) {
         for (unsigned i = 0; i < draw->uniform_count; ++i) {
             const PokopiaGenericUniform *u = &draw->uniforms[i];
             if (u->binding == 22 && u->data.data && u->data.bytes >= 8) {

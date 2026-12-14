@@ -332,9 +332,8 @@ static void test_cube_placeholder(void)
     assert(neutral_cube_signature(&config, VK_FORMAT_BC7_UNORM_BLOCK));
 }
 
-static void test_narration_inputs(void)
+static void check_narration_inputs(const char *hash)
 {
-    const char *hash = "095e6de36398102d";
     Draw record = {.fragment_textures = {17, 23, 29, 33}};
     uint32_t params[2] = {0};
     PokopiaGenericDraw draw = {.uniform_count = 1, .uniforms = {{22, {params, sizeof params}}}};
@@ -346,11 +345,19 @@ static void test_narration_inputs(void)
     assert(fragment_sample_handle(&record, &draw, hash, 1) == 17);
     params[1] = 0x3f800000u;
     assert(fragment_sample_handle(&record, &draw, hash, 2) == 29);
+    params[1] = 0x7fc00000u;
+    assert(fragment_sample_handle(&record, &draw, hash, 1) == 23);
     params[1] = 0;
     draw.uniforms[0].data.bytes = 4;
     assert(fragment_sample_handle(&record, &draw, hash, 1) == 23);
     draw.uniform_count = 0;
     assert(fragment_sample_handle(&record, &draw, hash, 2) == 29);
+}
+
+static void test_narration_inputs(void)
+{
+    check_narration_inputs("095e6de36398102d");
+    check_narration_inputs("77b663b3b85ee276");
 }
 
 static void test_bloom_inputs(void)
