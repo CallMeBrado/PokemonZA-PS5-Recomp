@@ -443,6 +443,8 @@ void pokopia_vk_texture_close(PokopiaVkAdapter *adapter, PokopiaVkTexture *textu
         for (size_t i = 0; i < sizeof texture->swizzle_views / sizeof texture->swizzle_views[0]; ++i)
             if (texture->swizzle_views[i].view)
                 destroy(adapter->device, texture->swizzle_views[i].view, NULL);
+        if (texture->float_storage_view)
+            destroy(adapter->device, texture->float_storage_view, NULL);
         if (texture->storage_view)
             destroy(adapter->device, texture->storage_view, NULL);
         if (texture->sample_view)
@@ -606,7 +608,11 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
      * attachment usage. Vulkan backing remains optimal for guest linear data. */
     const bool storage = !depth && !block_compressed && (config->flags & TEXTURE_IMAGE) != 0;
     const bool alias = storage && linear_format != format;
-    const VkFormat formats[] = {format, sampled_alias ? sample_alias_format : linear_format};
+    /* A three-layer integer image doubles as a float zero-fill destination.
+     * Both views use the same 32-bit compatibility class. */
+    const bool float_alias = storage && format == VK_FORMAT_R32_UINT && array && config->depth == 3;
+    const VkFormat formats[] = {format, float_alias ? VK_FORMAT_R32_SFLOAT :
+                                        sampled_alias ? sample_alias_format : linear_format};
     const VkImageFormatListCreateInfo format_list = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
         .viewFormatCount = 2, .pViewFormats = formats,
@@ -615,8 +621,8 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     const VkImageUsageFlags view_usage = VK_IMAGE_USAGE_SAMPLED_BIT | attachment;
     VkImageCreateInfo image = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = alias || sampled_alias ? &format_list : NULL,
-        .flags = (alias || sampled_alias ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0) |
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = alias || sampled_alias || float_alias ? &format_list : NULL,
+        .flags = (alias || sampled_alias || float_alias ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0) |
                  (alias ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0) |
                  (cube_compatible || cube_view ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0),
         .imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .format = format,
@@ -633,6 +639,12 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         .usage = image.usage, .flags = image.flags,
     };
     VkResult result = check_image_support(adapter, &query, &image);
+    if (float_alias && result == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+        query.pNext = image.pNext = NULL;
+        image.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        query.flags = image.flags;
+        result = check_image_support(adapter, &query, &image);
+    }
     if (result == VK_ERROR_FORMAT_NOT_SUPPORTED &&
         (format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_X8_D24_UNORM_PACK32)) {
         /* Liverpool exposes float depth attachments. The NVN pool still
@@ -709,6 +721,13 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         writable.layerCount = image.arrayLayers;
         result = open_view(create_view, device, opened.backing.image, sample_type, linear_format, writable,
                            VK_IMAGE_USAGE_STORAGE_BIT, &opened.storage_view);
+        if (result == VK_SUCCESS && float_alias && image.pNext) {
+            /* Optional alternate view. Its absence must not break integer writes. */
+            VkImageView extra = VK_NULL_HANDLE;
+            if (open_view(create_view, device, opened.backing.image, sample_type, VK_FORMAT_R32_SFLOAT,
+                          writable, VK_IMAGE_USAGE_STORAGE_BIT, &extra) == VK_SUCCESS)
+                opened.float_storage_view = extra;
+        }
     }
     if (result != VK_SUCCESS) {
         pokopia_vk_texture_close(adapter, &opened);

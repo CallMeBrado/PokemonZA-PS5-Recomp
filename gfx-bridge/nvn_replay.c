@@ -3278,8 +3278,13 @@ static const char *resolve_fragment_image(const NvnReplayConfig *config, uint64_
     /* Only one module in the current cache declares R32ui. Other active
      * fragment image stores are unformatted floating-point writes. */
     const bool integer = hash && !strcmp(hash, "91693f70713fbd64");
-    if (integer ? t->format != VK_FORMAT_R32_UINT :
+    /* This module only writes float +0 to the three layers. The resulting
+     * bits are also integer zero, unlike an arbitrary float storage write. */
+    const bool zero_fill = t->format == VK_FORMAT_R32_UINT && t->float_storage_view &&
+                           hash && !strcmp(hash, "bd3595f5b8f9b324");
+    if (integer ? t->format != VK_FORMAT_R32_UINT : !zero_fill &&
         (t->format != VK_FORMAT_R8G8B8A8_UNORM && t->format != VK_FORMAT_R8G8B8A8_SRGB &&
+         t->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
          t->format != VK_FORMAT_R16G16B16A16_SFLOAT && t->format != VK_FORMAT_R32G32B32A32_SFLOAT)) {
         if (replay_diagnostic(DIAG_IMAGE, hash, slot))
             fprintf(nvn_replay_error_log, "NVN image mismatch fs=%s slot=%u target=%u need=%s vk=%u nvn=%u extent=%ux%ux%u\n",
@@ -3288,6 +3293,7 @@ static const char *resolve_fragment_image(const NvnReplayConfig *config, uint64_
         return "storage format does not match image type";
     }
     draw->fragment_image = t;
+    draw->float_storage_alias = zero_fill;
     static unsigned logged;
     if (nvn_replay_error_log && logged < 8) {
         ++logged;

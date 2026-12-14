@@ -22,7 +22,7 @@ typedef struct PokopiaVkTexture {
     PokopiaVkImage backing;
     PokopiaVkTexel texel;
     /* Combined depth/stencil and layered 2D images have separate sampled views. */
-    VkImageView view, sample_view, sample_alias_view, storage_view;
+    VkImageView view, sample_view, sample_alias_view, storage_view, float_storage_view;
     VkFormat format, sample_alias_format;
     VkExtent2D extent;
     uint32_t array_layers;

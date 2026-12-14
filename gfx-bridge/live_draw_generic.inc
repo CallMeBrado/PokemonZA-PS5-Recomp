@@ -1618,7 +1618,9 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &work->storage[i],
         };
     if (draw->fragment_image) {
-        storage_image = (VkDescriptorImageInfo){VK_NULL_HANDLE, draw->fragment_image->storage_view, VK_IMAGE_LAYOUT_GENERAL};
+        const VkImageView view = draw->float_storage_alias ? draw->fragment_image->float_storage_view :
+                                                         draw->fragment_image->storage_view;
+        storage_image = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
         writes[count++] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = work->image_set,
             .dstBinding = 32, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -2126,7 +2128,9 @@ static bool generic_fragment_image_valid(const PokopiaVkAdapter *adapter, const 
         return true;
     if (!draw->fragment_shader.module || !image->storage_view || !image->backing.image ||
         !adapter->features.fragmentStoresAndAtomics ||
-        (image->format != VK_FORMAT_R32_UINT && !adapter->features.shaderStorageImageWriteWithoutFormat) ||
+        (draw->float_storage_alias && (!image->float_storage_view || image->format != VK_FORMAT_R32_UINT)) ||
+        ((image->format != VK_FORMAT_R32_UINT || draw->float_storage_alias) &&
+         !adapter->features.shaderStorageImageWriteWithoutFormat) ||
         adapter->properties.limits.maxBoundDescriptorSets < 4 ||
         !adapter->properties.limits.maxPerStageDescriptorStorageImages ||
         !adapter->properties.limits.maxDescriptorSetStorageImages)
