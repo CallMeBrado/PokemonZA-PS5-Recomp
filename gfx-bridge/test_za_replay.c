@@ -1,0 +1,105 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Standalone replay regression test. From the repository root on a Vulkan SDK host:
+ * clang -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Igfx-bridge -I. -Ihorizon \
+ *     gfx-bridge/test_za_replay.c -o /tmp/test_za_replay && /tmp/test_za_replay
+ */
+#include <assert.h>
+#include "nvn_replay.c"
+
+static bool reject_charge;
+
+bool nvn_front_get_command_buffer(NvnFront *front, uint64_t address, NvnFrontCommandBufferInfo *out)
+{
+    (void)front;
+    (void)address;
+    *out = (NvnFrontCommandBufferInfo){.command_size = 262144, .control_size = 1024};
+    return true;
+}
+
+bool nvn_front_charge_command_memory(NvnFront *front, uint64_t address, size_t commands, size_t controls)
+{
+    (void)front;
+    (void)address;
+    (void)commands;
+    (void)controls;
+    return !reject_charge;
+}
+
+static void test_draw_encoding(void)
+{
+    Draw draw = {.generic = true, .target = 19, .target_count = 1, .color_write_masks = 15};
+    draw.uniforms[1][13] = (BufferRange){0x42000, 128};
+    uint64_t packed[DRAW_WORDS];
+    const size_t n = pack_draw(&draw, packed);
+    assert(n && n < sizeof draw);
+    Draw decoded;
+    assert(unpack_draw(&decoded, (const uint8_t *)packed, n));
+    assert(!memcmp(&draw, &decoded, sizeof draw));
+    assert(!unpack_draw(&decoded, (const uint8_t *)packed, n - 8));
+    memset(&draw, 0xff, sizeof draw);
+    assert(!pack_draw(&draw, packed));
+}
+
+static void test_pass_state(void)
+{
+    const Draw source = {.generic = true, .target = 12, .target_count = 1, .color_write_masks = 15};
+    PassState pass = {0};
+    const PassTargets targets = {.count = 4, .colors = {0, 21, 0, 23}, .depth = 31, .depth_layer = 2};
+    update_pass(&pass, OP_TARGETS, (const uint8_t *)&targets);
+    const uint32_t mask = 0xf0f0;
+    update_pass(&pass, OP_PASS_MASK, (const uint8_t *)&mask);
+    const PassDepth depth = {.test = 1, .write = 1, .func = 4};
+    update_pass(&pass, OP_PASS_DEPTH, (const uint8_t *)&depth);
+    Draw a = source;
+    bind_pass(&pass, &a);
+    assert(!a.target && a.target_count == 4 && a.more_targets[0] == 21 && a.more_targets[2] == 23);
+    assert(a.depth_target == 31 && a.depth_layer == 2 && a.depth_func == 4);
+    assert(a.state.depth_test && a.state.depth_write && a.color_write_masks == mask);
+    const uint32_t zero = 0;
+    update_pass(&pass, OP_PASS_MASK, (const uint8_t *)&zero);
+    const PassTargets next = {.count = 1, .colors = {11}};
+    update_pass(&pass, OP_TARGETS, (const uint8_t *)&next);
+    Draw b = source;
+    bind_pass(&pass, &b);
+    assert(b.target == 11 && b.target_count == 1 && !b.more_targets[0] && !b.depth_target);
+    assert(!b.color_write_masks && !b.state.color_write_mask);
+    assert(a.color_write_masks == mask && source.target == 12 && source.color_write_masks == 15);
+}
+
+static void test_uniform_retry(void)
+{
+    NvnReplay *replay = calloc(1, sizeof *replay);
+    assert(replay);
+    Recording recording = {.encoder = 1, .device = 2};
+    const BufferRange buffers[] = {{0x1000, 16}, {0, 0}, {0x3000, 64}};
+    reject_charge = true;
+    assert(!record_uniform_ranges(replay, &recording, NVN_SHADER_FRAGMENT, 3, buffers, 3, 32, 0));
+    assert(!recording.used && !recording.count);
+    reject_charge = false;
+    assert(record_uniform_ranges(replay, &recording, NVN_SHADER_FRAGMENT, 3, buffers, 3, 32, 0));
+    assert(recording.count == 3);
+    RecordedList list = {.operations = recording.stream, .used = recording.used};
+    size_t offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        OperationKind kind;
+        size_t size;
+        const uint8_t *data = next_payload(&list, &offset, &kind, &size);
+        assert(data && kind == OP_UNIFORM && size == sizeof(UniformBinding));
+        UniformBinding b;
+        memcpy(&b, data, size);
+        assert(b.slot == 3 + i && b.stage == NVN_SHADER_FRAGMENT);
+        assert(b.range.address == buffers[i].address && b.range.size == buffers[i].size);
+    }
+    assert(offset == list.used);
+    free(recording.stream);
+    free(replay);
+}
+
+int main(void)
+{
+    test_draw_encoding();
+    test_pass_state();
+    test_uniform_retry();
+    puts("Z-A draw encoding, pass state and uniform retry passed");
+    return 0;
+}
