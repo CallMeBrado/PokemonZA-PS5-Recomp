@@ -528,7 +528,11 @@ static NvnFrontReply lookup(const NvnFront *front, const Proc *proc, uint64_t x[
                 return reply(NVN_FRONT_HANDLED, proc->name);
             }
         }
-        return reply(NVN_FRONT_BOUNDARY, name[0] ? name : proc->name);
+        if (!name[0])
+            return reply(NVN_FRONT_BOUNDARY, proc->name);
+        NvnFrontReply missing = reply(NVN_FRONT_BOUNDARY, name);
+        missing.key = NULL; /* The requested name is local, never a static dispatch key. */
+        return missing;
     }
     return reply(NVN_FRONT_INVALID_GUEST, proc->name);
 }
@@ -2920,17 +2924,31 @@ bool nvn_front_is_pure_call(const NvnFront *front, uint64_t pc)
     return proc && pure_offset(proc->sdk_offset);
 }
 
-NvnFrontReply nvn_front_dispatch_with_floats(NvnFront *front, uint64_t pc, uint64_t x[32], const uint32_t scalar[2])
+const char *nvn_front_dispatch_named(NvnFront *front, uint64_t pc, uint64_t x[32],
+                                     const uint32_t scalar[2], NvnFrontReply *out)
 {
     const Proc *proc = front ? proc_at(front, pc) : NULL;
-    if (!proc)
-        return reply(NVN_FRONT_NOT_OURS, NULL);
+    if (!proc) {
+        *out = reply(NVN_FRONT_NOT_OURS, NULL);
+        return out->name;
+    }
     if (proc->sdk_offset == BOOTSTRAP || proc->sdk_offset == BOOTSTRAP_INTERNAL ||
-        proc->sdk_offset == DEVICE_GET_PROC)
-        return lookup(front, proc, x);
+        proc->sdk_offset == DEVICE_GET_PROC) {
+        *out = lookup(front, proc, x);
+        return out->key ? out->key : out->name;
+    }
     if (front->pending_destroy && !nvn_front_shared && !nvn_front_lock_free)
         destroy_pending_textures(front);
-    return reply(dispatch(front, proc->sdk_offset, x, scalar), proc->name);
+    out->kind = dispatch(front, proc->sdk_offset, x, scalar);
+    out->key = proc->name;
+    return proc->name;
+}
+
+NvnFrontReply nvn_front_dispatch_with_floats(NvnFront *front, uint64_t pc, uint64_t x[32], const uint32_t scalar[2])
+{
+    NvnFrontReply out;
+    nvn_front_dispatch_named(front, pc, x, scalar, &out);
+    return out.key ? reply(out.kind, out.key) : out;
 }
 
 NvnFrontReply nvn_front_dispatch(NvnFront *front, uint64_t pc, uint64_t x[32])

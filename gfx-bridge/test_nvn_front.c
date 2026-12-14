@@ -1266,9 +1266,18 @@ int main(void)
     uint64_t submit = get_proc(front, &probe, loader, 0, "nvnQueueSubmitCommands");
     NvnFrontReply result = nvn_front_dispatch(front, submit, regs);
     assert(result.kind == NVN_FRONT_BOUNDARY && !strcmp(result.name, "nvnQueueSubmitCommands"));
+    const char *name = nvn_front_dispatch_named(front, submit, regs, NULL, &result);
+    assert(result.kind == NVN_FRONT_BOUNDARY && name == result.key);
+    assert(name && name == nvn_front_call_name(front, submit));
     memcpy(guest(&probe, NAME, 16), "nvnUnknownEntry", 16);
     result = nvn_front_dispatch(front, NVN_FRONT_SDK_BOOTSTRAP, regs);
     assert(result.kind == NVN_FRONT_BOUNDARY && !strcmp(result.name, "nvnUnknownEntry"));
+    assert(!result.key);
+    name = nvn_front_dispatch_named(front, NVN_FRONT_SDK_BOOTSTRAP, regs, NULL, &result);
+    assert(result.kind == NVN_FRONT_BOUNDARY && !result.key && name == result.name);
+    assert(!strcmp(name, "nvnUnknownEntry"));
+    name = nvn_front_dispatch_named(front, 0x7500118e90ULL, regs, NULL, &result);
+    assert(result.kind == NVN_FRONT_NOT_OURS && !result.key && name == result.name && !*name);
     regs[0] = BASE + sizeof probe.memory;
     assert(nvn_front_dispatch(front, NVN_FRONT_SDK_BOOTSTRAP, regs).kind == NVN_FRONT_INVALID_GUEST);
 

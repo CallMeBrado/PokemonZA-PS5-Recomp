@@ -229,6 +229,11 @@ NvnFront *nvn_front_create(const NvnFrontConfig *config);
 NvnFrontReply nvn_front_dispatch(NvnFront *front, uint64_t pc, uint64_t x[32]);
 /* Float arguments are the low 32 bits of guest V0 and V1. */
 NvnFrontReply nvn_front_dispatch_with_floats(NvnFront *front, uint64_t pc, uint64_t x[32], const uint32_t scalar[2]);
+/* Same dispatch without copying a static command name. The returned name
+ * is out->key for table entries and out->name for dynamic lookup errors.
+ * Only read out->name when key is NULL. out must be non-null. */
+const char *nvn_front_dispatch_named(NvnFront *front, uint64_t pc, uint64_t x[32],
+                                     const uint32_t scalar[2], NvnFrontReply *out);
 /* Lock-free prefilter: false means dispatch would certainly return NOT_OURS.
  * Reads only configuration fixed at init. */
 bool nvn_front_may_own(const NvnFront *front, uint64_t pc);

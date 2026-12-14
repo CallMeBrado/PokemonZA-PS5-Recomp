@@ -6368,7 +6368,8 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
         const uint32_t pure_scalar[] = { context->v[0].w[0], context->v[1].w[0], context->v[2].w[0] };
         extern _Thread_local bool nvn_front_lock_free;
         guest_lockfree = nvn_front_lock_free = true;
-        const NvnFrontReply pure = nvn_front_dispatch_with_floats(nvn, address, context->x, pure_scalar);
+        NvnFrontReply pure;
+        nvn_front_dispatch_named(nvn, address, context->x, pure_scalar, &pure);
         guest_lockfree = nvn_front_lock_free = false;
         if (pure.kind == NVN_FRONT_HANDLED) {
             STAT_ADD(stat_pure_fast, 1);
@@ -6443,7 +6444,8 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
         return true;
     }
     const uint32_t scalar[] = { context->v[0].w[0], context->v[1].w[0], context->v[2].w[0] };
-    NvnFrontReply reply = nvn_front_dispatch_with_floats(nvn, address, context->x, scalar);
+    NvnFrontReply reply;
+    const char *reply_name = nvn_front_dispatch_named(nvn, address, context->x, scalar, &reply);
 #ifndef _WIN32
     stat_name_call(reply.key ? reply.key : "(nvn)");
 #endif
@@ -6458,34 +6460,34 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
         const size_t route = (size_t)(((uintptr_t)reply.key >> 3) * UINT64_C(0x9e3779b97f4a7c15) >> 56);
         NvnFrontReplyKind window_reply = NVN_FRONT_NOT_OURS;
         if (reply.key && replay_names[route] == reply.key) {
-            reply.kind = dispatch_nvn_replay(context, reply.name, static_key, scalar);
+            reply.kind = dispatch_nvn_replay(context, reply_name, static_key, scalar);
             if (reply.kind == NVN_FRONT_NOT_OURS)
                 reply.kind = NVN_FRONT_BOUNDARY;
-        } else if ((window_reply = nvn_window_dispatch(windows, reply.name, context->x)) != NVN_FRONT_NOT_OURS)
+        } else if ((window_reply = nvn_window_dispatch(windows, reply_name, context->x)) != NVN_FRONT_NOT_OURS)
             reply.kind = window_reply;
         else {
-            NvnFrontReplyKind frame_reply = nvn_frame_control(reply.name, context->x);
+            NvnFrontReplyKind frame_reply = nvn_frame_control(reply_name, context->x);
             /* Z-A: debug labels on any object (memory pools, buffers, textures, ...) change nothing. */
-            if (frame_reply == NVN_FRONT_NOT_OURS && reply.name && strstr(reply.name, "SetDebugLabel"))
+            if (frame_reply == NVN_FRONT_NOT_OURS && reply_name && strstr(reply_name, "SetDebugLabel"))
                 frame_reply = NVN_FRONT_HANDLED;
             if (frame_reply != NVN_FRONT_NOT_OURS)
                 reply.kind = frame_reply;
             else {
-                NvnFrontReplyKind replay_reply = dispatch_nvn_replay(context, reply.name, static_key, scalar);
+                NvnFrontReplyKind replay_reply = dispatch_nvn_replay(context, reply_name, static_key, scalar);
                 if (replay_reply != NVN_FRONT_NOT_OURS) {
                     reply.kind = replay_reply;
                     if (reply.key && !strncmp(reply.key, "nvnCommandBuffer", 16))
                         replay_names[route] = reply.key;
                 } else {
                     NvnFrontReplyKind upload_reply =
-                        pokopia_live_texture_upload_dispatch(&texture_upload, reply.name, context->x);
+                        pokopia_live_texture_upload_dispatch(&texture_upload, reply_name, context->x);
                     if (upload_reply != NVN_FRONT_NOT_OURS)
                         reply.kind = upload_reply;
                 }
             }
         }
         NvnWindowInfo window;
-        if (window_reply == NVN_FRONT_HANDLED && context->x[0] && !strcmp(reply.name, "nvnWindowInitialize") &&
+        if (window_reply == NVN_FRONT_HANDLED && context->x[0] && !strcmp(reply_name, "nvnWindowInitialize") &&
             nvn_window_get(windows, object, &window)) {
             fprintf(probe_log, "NVN window render extent %ux%u textures=%u interval=%u\n",
                     window.width, window.height, window.texture_count, window.present_interval);
@@ -6495,16 +6497,16 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
     if (reply.kind == NVN_FRONT_BOUNDARY || reply.kind == NVN_FRONT_INVALID_GUEST) {
         fprintf(probe_log, "NVN %s %s x0=%#" PRIx64 " x1=%#" PRIx64 "\n",
                 reply.kind == NVN_FRONT_BOUNDARY ? "boundary" : "invalid guest argument",
-                reply.name, context->x[0], context->x[1]);
-        if (!strncmp(reply.name, "nvnCommandBuffer", sizeof "nvnCommandBuffer" - 1))
+                reply_name, context->x[0], context->x[1]);
+        if (!strncmp(reply_name, "nvnCommandBuffer", sizeof "nvnCommandBuffer" - 1))
             fprintf(probe_log, "NVN command arguments x2=%#" PRIx64 " x3=%#" PRIx64
                                " x4=%#" PRIx64 " x5=%#" PRIx64 "\n",
                     context->x[2], context->x[3], context->x[4], context->x[5]);
-        if (!strncmp(reply.name, "nvnTextureWriteTexels", sizeof "nvnTextureWriteTexels" - 1))
+        if (!strncmp(reply_name, "nvnTextureWriteTexels", sizeof "nvnTextureWriteTexels" - 1))
             fprintf(probe_log, "NVN texel write region=%#" PRIx64 " source=%#" PRIx64 "\n",
                     context->x[2], context->x[3]);
         NvnFrontPoolConfig pool;
-        if (reply.kind == NVN_FRONT_BOUNDARY && strcmp(reply.name, "nvnMemoryPoolInitialize") == 0 &&
+        if (reply.kind == NVN_FRONT_BOUNDARY && strcmp(reply_name, "nvnMemoryPoolInitialize") == 0 &&
             nvn_front_read_pool_builder(nvn, context->x[1], &pool)) {
             fprintf(probe_log, "NVN memory pool device=%#" PRIx64 " storage=%#" PRIx64
                     " size=%#" PRIx64 " flags=%#" PRIx32 "\n",
@@ -6512,10 +6514,10 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
         }
         if (reply.kind == NVN_FRONT_BOUNDARY) {
             uint64_t builder = 0;
-            if (!strcmp(reply.name, "nvnTextureBuilderGetStorageAlignment") ||
-                !strcmp(reply.name, "nvnTextureBuilderGetStorageSize"))
+            if (!strcmp(reply_name, "nvnTextureBuilderGetStorageAlignment") ||
+                !strcmp(reply_name, "nvnTextureBuilderGetStorageSize"))
                 builder = context->x[0];
-            else if (!strcmp(reply.name, "nvnTextureInitialize"))
+            else if (!strcmp(reply_name, "nvnTextureInitialize"))
                 builder = context->x[1];
             NvnFrontTextureConfig texture;
             if (builder && nvn_front_read_texture_builder(nvn, builder, &texture)) {
