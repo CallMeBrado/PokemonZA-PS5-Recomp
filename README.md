@@ -90,26 +90,43 @@ The PS5 replay from the station now shows the narrator, billboard, sky,
 tower and trees after the broadcast without reloading the city save.
 The renderer retains compact command lists recorded in large loading
 bursts and the following 4,096 handles within its existing byte budget.
-The single-image narration overlay now supplies valid 2D descriptors for
-its two inactive inputs. All 60 sampled overlay draws completed. The
-opening camera pan uses a neutral cube for a 16x16 BC4 placeholder.
-The broadcast particle variant's disabled depth branch passed the host
-tests. Its effect still needs a separate on-console check.
+Compact lists referenced at least 16 times can also survive an extended
+off-screen interval within the existing reserve. This keeps city geometry
+available when control returns after the broadcast.
+
+The narration overlay and broadcast transition now supply valid 2D
+descriptors for their two inactive inputs when the blend weight is zero.
+All 60 sampled narration draws and all six sampled transition draws
+completed on PS5. The opening pan uses a neutral cube for a 16x16 BC4
+placeholder. During the broadcast, 60 other draw commands were skipped
+at recording because a required vertex stream was missing or beyond
+the supported range. The particle variant's disabled depth branch passed
+host tests. Its appearance still needs an independent on-console check.
 
 ### Native city measurements
 
-The following PS5 runs used 1920 × 1080 with the 60 fps cap and frame
-generation off. Neither timed interval included screenshots or loading.
+The PS5 ran at 1920 × 1080 with the 60 fps cap and frame generation off.
+The timed windows exclude loading, screenshots and active tracing.
+The stationary run used the regular build. Both camera runs used a test
+save after walking through the station door, with additional cache
+diagnostics. Each run included four pairs of turns and camera resets.
 
 | View | Real frames | Time | Average FPS | Five-second range |
 | --- | ---: | ---: | ---: | ---: |
-| Plaza, stationary after loading the city save | 2,706 | 60.118 s | 45.01 | 44.64–45.86 |
-| Four pairs of camera turns after the station exit | 1,035 | 25.055 s | 41.31 | 40.16–42.32 |
+| Plaza after loading the city save | 3,602 | 60.096 s | 59.94 | 59.82–60.06 |
+| Camera turns after the broadcast | 1,643 | 30.048 s | 54.68 | 54.16–55.36 |
+| Repeated camera turns | 1,633 | 30.039 s | 54.36 | 52.80–55.32 |
 
-The city remains below 60 fps. One frame in the turn test took 60.8 ms.
-The replay log reported 3,452 references to unavailable command lists
-during that sample. The number counts calls, including repeated references
-to the same list. Some geometry or effects may still be missing.
+The city still falls short of a stable 60 fps. In the previous build
+the stationary test averaged 45.01 fps and the 25-second camera test
+averaged 41.31 fps. The current camera runs averaged 54.52 fps combined.
+Twelve frame intervals exceeded 33.4 ms during the turns, with a maximum
+of 42.7 ms. The longest stationary frame took 26.2 ms.
+
+There were no missing command list references, evicted submits or failed
+draws in the three timed samples. The earlier camera test had 3,452
+references to unavailable lists. Counts include repeat calls to the same
+list. The counters cannot establish visual correctness for every object.
 
 From the plaza spawn, a 1.05-second backward input ended near the same
 position at the 30 and 60 fps caps. The companion prompt appeared at
