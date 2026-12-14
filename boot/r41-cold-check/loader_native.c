@@ -221,6 +221,10 @@ static const uint64_t guest_pid = 0x51;
 static const uint64_t gfx_driver_address = UINT64_C(0x7e01000000);
 static void *gfx_driver;
 static PokopiaVkAdapter graphics;
+#if defined(__PROSPERO__)
+#include "za_pipeline_cache.h"
+static ZaPipelineCache pipeline_cache;
+#endif
 static NvnFront *nvn;
 static NvnWindowBridge *windows;
 static NvnReplay *replay;
@@ -3795,6 +3799,9 @@ static void report_load_stats(void)
         pokopia_orbis_memory_census(probe_log, "minute");
     }
     nvn_replay_report_skips(probe_log);
+#if defined(__PROSPERO__)
+    za_cache_tick(&pipeline_cache, &graphics);
+#endif
     fprintf(probe_log, "Stats report previous ms=%.2f tid=%" PRIu64 "\n", report_ns * ms, pokopia_trace_guest_tid());
     fflush(probe_log);
     report_ns = stat_now_ns() - now;
@@ -6325,6 +6332,10 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
         bool ready = gfx_driver && pokopia_vk_open(&graphics, probe_log);
 #ifndef _WIN32
         ready = ready && open_live_output();
+#if defined(__PROSPERO__)
+        if (ready)
+            za_cache_open(&pipeline_cache, &graphics);
+#endif
         pokopia_orbis_memory_census(probe_log, "after Vulkan");
 #endif
         if (!ready)
@@ -9304,6 +9315,9 @@ done:
     }
     nvn_shader_cache_close(shaders);
     shaders = NULL;
+#if defined(__PROSPERO__)
+    za_cache_close(&pipeline_cache);
+#endif
     pokopia_vk_close(&graphics);
     pokopia_vk_ledger_report(probe_log, "after teardown");
     if (gfx_driver) {

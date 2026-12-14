@@ -2030,9 +2030,13 @@ static VkResult generic_pipeline(PokopiaVkAdapter *adapter, const DrawFunctions 
         generic_scene_probe(log, draw, work, &key, build);
         fflush(log);
     }
-    VkResult result = fn->CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, NULL, &work->pipeline);
+    const uint64_t begin = pokopia_now_ns ? pokopia_now_ns() : 0;
+    VkResult result = fn->CreateGraphicsPipelines(device, adapter->pipelines, 1, &info, NULL, &work->pipeline);
+    if (result == VK_SUCCESS)
+        ++adapter->pipeline_builds;
     if (log) {
-        fprintf(log, "Pipeline end n=%u result=%d\n", build, (int)result);
+        const double ms = begin ? (pokopia_now_ns() - begin) * 1e-6 : 0;
+        fprintf(log, "Pipeline end n=%u result=%d ms=%.2f\n", build, (int)result, ms);
         fflush(log);
     }
     if (result == VK_SUCCESS && probes < GENERIC_CACHE_SLOTS / 2 && generic_cache_count < GENERIC_CACHE_SLOTS * 3 / 4) {

@@ -88,6 +88,8 @@ typedef struct {
     PokopiaPresent present;
 #endif
     struct PokopiaDepthScale *depth_scale;
+    VkPipelineCache pipelines;
+    uint64_t pipeline_builds;
 } PokopiaVkAdapter;
 
 bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log);
