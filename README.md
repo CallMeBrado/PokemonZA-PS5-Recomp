@@ -5,10 +5,22 @@ the game. See [LEGAL.md](LEGAL.md).
 
 ## Current status
 
-The Nintendo Switch 2 Edition (update 393216) boots on PS5. Controller input works through
-language selection, appearance selection, name entry and confirmation. The opening 3D view
-of Lumiose City renders. There are still visual artifacts and stalls during scene changes.
-Free movement and save loading remain unverified.
+The Nintendo Switch 2 Edition (update 393216) reaches the movement tutorial on
+the platform at Gare de Lumiose on PS5. The game created an autosave there.
+After a restart, pressing A at the title screen loaded that save. Walking and
+camera rotation both worked on the platform.
+
+The tested build uses a local 15,413-entry shader pack. Some effects are missing.
+Adding a later batch of particle shaders caused the app to close during the
+Prism Tower sequence. The tested index leaves that batch out. No translated
+game shaders or save data are included here.
+
+The station uses a temporary ambient lighting pass that combines the original
+base color, occlusion and emission. Define `ZA_ORIGINAL_LIGHTING` to investigate
+the original pass, which rendered most of the platform black. Shadows and
+reflections are incomplete. Expect low frame rates and stalls. A previous
+station run stopped presenting frames after about 90 seconds of gameplay.
+Later areas and battles remain unverified.
 
 This is a development build. The original Switch edition has not been tested.
 See the [bring-up plan](docs/ZA_BRINGUP_PLAN.md) for the original scope.
