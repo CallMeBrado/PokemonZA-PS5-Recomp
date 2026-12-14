@@ -221,6 +221,7 @@ typedef struct RecordedList {
     uint64_t last_use;
     /* R65: owned stream handed over from the recording. */
     uint8_t *operations;
+    unsigned uses; /* references from other command lists */
     unsigned pinned; /* R76: executing; never evicted or freed meanwhile */
     size_t capacity, used; /* allocated and initialized operation bytes */
 } RecordedList;
@@ -352,6 +353,7 @@ struct NvnReplay {
      * draw records) exhausted the heap. Lists are now evicted least recently
      * submitted first once they hold more than LIST_CACHE_BYTES. */
     size_t list_bytes, list_count;
+    uint64_t bootstrap_end; /* handles that predate the first submit */
     uint64_t use_clock;
     RecordedList *tail;    /* Z-A: oldest end of the chain (lists are added at the head) */
     /* Z-A: render targets, viewport and scissor last bound on the device. The game records draws in secondary
@@ -481,12 +483,21 @@ static void remove_list(NvnReplay *replay, RecordedList **link)
  * trim only touches what it frees. Sorting all ~150k lists each time cost ~0.9 s per trim. */
 static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
 {
-    const uint64_t recent = replay->use_clock - (replay->list_count / 4 + 1);
+    const uint64_t age = replay->list_count / 4 + 1;
+    /* Long-lived state setters are made before the first submit, or once
+     * while a scene loads. They are used by many more lists than the one-off
+     * frame batches. Give them a bounded second chance on budget trims only. */
+    size_t reserve = keep_bytes == SIZE_MAX ? 0 : keep_bytes / 3;
     size_t moved = 0;
     while (replay->tail && replay->list_count > LIST_CACHE_KEEP &&
            (replay->list_count > keep_count || replay->list_bytes > keep_bytes) && moved < replay->list_count) {
         RecordedList *list = replay->tail;
-        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || list->last_use > recent) {
+        const uint64_t idle = replay->use_clock - list->last_use;
+        const bool reuse = list->handle && list->bytes <= reserve &&
+            (list->handle < replay->bootstrap_end || (list->uses >= 2 && idle < (UINT64_C(1) << 20)));
+        if (reuse)
+            reserve -= list->bytes;
+        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < age || reuse) {
             if (list == replay->lists)
                 break;
             /* unlink from the tail, relink at the head */
@@ -4951,8 +4962,11 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32], 
         uint64_t handle;
         memcpy(&handle, handles + h * 8u, sizeof handle);
         RecordedList *list = handle ? find_list(replay, handle) : NULL;
-        if (list)
-            list->last_use = ++replay->use_clock;   /* kept like a submitted list */
+        if (list) {
+            list->last_use = ++replay->use_clock;
+            if (list->uses < 2)
+                ++list->uses;
+        }
         if (!list) {
             report_list_miss(replay, handle, copy, h, count);
             continue;
@@ -5175,6 +5189,8 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint32_t cou
     const RecordedList **batch = calloc(count, sizeof *batch);
     if (!batch)
         return NVN_FRONT_BOUNDARY;
+    if (!replay->bootstrap_end)
+        replay->bootstrap_end = replay->next_handle;
     const uint64_t submit_start = replay_now_ns();
     NvnFrontReplyKind result = NVN_FRONT_INVALID_GUEST;
     /* Validate every handle and pool before making any GPU writes. */
