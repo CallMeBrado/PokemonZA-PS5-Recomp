@@ -5033,9 +5033,10 @@ static NvnFrontReplyKind present_nvn_frame(const uint64_t x[32])
             present_pace_until = cap_due;
             STAT_ADD(stat_paced_frames, 1);
         }
-        /* At 60 Hz a single late frame should not move every later deadline.
-         * Drop the accumulated delay after a full missed period. */
-        if (cap_due < now && (frame_cap != 60 || now - cap_due >= frame))
+        /* At 60 fps each frame advances the game by 1/60 second. Carry
+         * short delays across busy turns, but start fresh after a stall
+         * so loading never creates a long burst of catch-up frames. */
+        if (cap_due < now && (frame_cap != 60 || now - cap_due >= 3 * frame))
             cap_due = now;
         cap_due += frame;
     }
