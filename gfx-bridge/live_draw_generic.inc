@@ -216,6 +216,7 @@ typedef struct {
     VkDeviceSize support_offset, uniform_offsets[POKOPIA_GENERIC_UNIFORMS];
     VkDeviceSize stream_offsets[POKOPIA_GENERIC_STREAMS], index_offset;
     uint32_t uniform_bytes[POKOPIA_GENERIC_UNIFORMS];
+    VkImageView depth_view;
     VkImageView layer_views[8]; /* R64: views for array layers above 0; R78: owned by layer_view_cache */
     VkImageView texture_views[POKOPIA_GENERIC_TEXTURES]; /* R66: sampled views, owned by the textures */
     /* Read eligible inputs directly from the imported, coherent guest heap. */
@@ -953,56 +954,72 @@ static void layer_view_forget(VkImage image)
         }
 }
 
-static VkResult generic_layer_views(VkDevice device, const DrawFunctions *fn, const PokopiaGenericDraw *draw,
-                                    GenericWork *work)
+/* Cache one 2D attachment view per selected mip and layer. The default
+ * texture view already denotes level zero, layer zero. */
+static VkResult generic_attachment_view(VkDevice device, const DrawFunctions *fn, const PokopiaVkTexture *texture,
+                                         uint32_t level, uint32_t layer, VkImageView *out)
 {
+    if (layer >= texture->array_layers || level >= 32)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (!level && !layer) {
+        *out = texture->view;
+        return *out ? VK_SUCCESS : VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     if (layer_view_device != device) {
         layer_view_device = device;
         layer_view_destroy = fn->DestroyImageView;
         pokopia_vk_image_forget_hook = layer_view_forget;
     }
+    const VkImageViewUsageCreateInfo usage = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+        .usage = texture->aspects == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT :
+                                                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+    };
+    const VkImageViewCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &usage,
+        .image = texture->backing.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = texture->format,
+        .subresourceRange = {texture->aspects, level, 1, layer, 1},
+    };
+    const uint64_t key = (uint64_t)(uintptr_t)texture->backing.image * UINT64_C(0x9e3779b97f4a7c15) ^
+                         ((uint64_t)level << 32 | layer) ^ (uint64_t)texture->format;
+    unsigned slot = (unsigned)(key ^ key >> 29) & (LAYER_VIEWS - 1), empty = LAYER_VIEWS;
+    for (unsigned probe = 0; probe < 32; ++probe, slot = (slot + 1) & (LAYER_VIEWS - 1)) {
+        if (!layer_view_cache[slot].view) {
+            if (empty == LAYER_VIEWS)
+                empty = slot;
+            continue;
+        }
+        if (layer_view_cache[slot].image == texture->backing.image &&
+            layer_view_cache[slot].format == texture->format &&
+            layer_view_cache[slot].level == level && layer_view_cache[slot].layer == layer) {
+            *out = layer_view_cache[slot].view;
+            return VK_SUCCESS;
+        }
+    }
+    if (empty == LAYER_VIEWS)
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    const VkResult result = fn->CreateImageView(device, &info, NULL, out);
+    if (result == VK_SUCCESS)
+        layer_view_cache[empty] = (__typeof__(layer_view_cache[0])){texture->backing.image, texture->format,
+                                                                    level, layer, *out};
+    return result;
+}
+
+static VkResult generic_layer_views(VkDevice device, const DrawFunctions *fn, const PokopiaGenericDraw *draw,
+                                    GenericWork *work)
+{
     PokopiaVkTexture *colors[8] = {0};
     const uint32_t count = generic_colors(draw, colors);
     for (uint32_t i = 0; i < count; ++i) {
         if (!colors[i] || (!draw->color_layers[i] && !draw->color_levels[i]))
             continue;
-        const VkImageViewUsageCreateInfo usage = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        };
-        const VkImageViewCreateInfo info = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &usage,
-            .image = colors[i]->backing.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = colors[i]->format,
-            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, draw->color_levels[i], 1, draw->color_layers[i], 1},
-        };
-        const uint64_t key = (uint64_t)(uintptr_t)colors[i]->backing.image * UINT64_C(0x9e3779b97f4a7c15) ^
-                             ((uint64_t)draw->color_levels[i] << 32 | draw->color_layers[i]) ^ (uint64_t)colors[i]->format;
-        unsigned slot = (unsigned)(key ^ key >> 29) & (LAYER_VIEWS - 1), empty = LAYER_VIEWS;
-        for (unsigned probe = 0; probe < 32; ++probe, slot = (slot + 1) & (LAYER_VIEWS - 1)) {
-            if (!layer_view_cache[slot].view) {
-                if (empty == LAYER_VIEWS)
-                    empty = slot;
-                continue;
-            }
-            if (layer_view_cache[slot].image == colors[i]->backing.image &&
-                layer_view_cache[slot].format == colors[i]->format &&
-                layer_view_cache[slot].level == draw->color_levels[i] &&
-                layer_view_cache[slot].layer == draw->color_layers[i]) {
-                work->layer_views[i] = layer_view_cache[slot].view;
-                break;
-            }
-        }
-        if (work->layer_views[i])
-            continue;
-        if (empty == LAYER_VIEWS)
-            return VK_ERROR_TOO_MANY_OBJECTS;
-        const VkResult result = fn->CreateImageView(device, &info, NULL, &work->layer_views[i]);
+        const VkResult result = generic_attachment_view(device, fn, colors[i], draw->color_levels[i],
+                                                        draw->color_layers[i], &work->layer_views[i]);
         if (result != VK_SUCCESS)
             return result;
-        layer_view_cache[empty] = (__typeof__(layer_view_cache[0])){colors[i]->backing.image, colors[i]->format,
-                                                                     draw->color_levels[i], draw->color_layers[i],
-                                                                     work->layer_views[i]};
     }
-    return VK_SUCCESS;
+    return draw->depth_target ? generic_attachment_view(device, fn, draw->depth_target, draw->depth_level,
+                                                        draw->depth_layer, &work->depth_view) : VK_SUCCESS;
 }
 
 static size_t generic_align(size_t value, size_t alignment)
@@ -1756,7 +1773,7 @@ static VkResult generic_pipeline(VkDevice device, const DrawFunctions *fn, const
             return VK_SUCCESS;
         }
     ++pokopia_generic_pipeline_misses;
-    const bool has_fragment = key.color_count != 0;
+    const bool has_fragment = draw->fragment_shader.module != VK_NULL_HANDLE;
     const VkPipelineShaderStageCreateInfo shaders[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = draw->vertex_shader.module, .pName = draw->vertex_shader.entry},
@@ -1894,7 +1911,7 @@ static VkResult generic_record(const PokopiaVkAdapter *adapter, const DrawFuncti
     VkImageView target_views[8] = {0};
     for (uint32_t i = 0; i < target_count; ++i)
         target_views[i] = targets[i] ? (work->layer_views[i] ? work->layer_views[i] : targets[i]->view) : VK_NULL_HANDLE;
-    const VkImageView depth_view = draw->depth_target ? draw->depth_target->view : VK_NULL_HANDLE;
+    const VkImageView depth_view = work->depth_view;
     const bool stencil = draw->depth_target && (draw->depth_target->aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     /* R76: stay in the open rendering when the attachments match and no
      * sampled texture needs a transition, clear or barrier. */
@@ -2020,7 +2037,7 @@ static VkResult generic_record(const PokopiaVkAdapter *adapter, const DrawFuncti
         generic_barrier(fn, command, draw->depth_target, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                         depth_stages, depth_access);
         depth = (VkRenderingAttachmentInfo){
-            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = draw->depth_target->view,
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = depth_view,
             .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             .loadOp = draw->depth_target->layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ATTACHMENT_LOAD_OP_DONT_CARE :
                                                                                VK_ATTACHMENT_LOAD_OP_LOAD,
@@ -2160,7 +2177,8 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
     const uint32_t color_count = draw && draw->color_count <= 8 ? generic_colors(draw, colors) : 0;
     if (!draw || !draw->extent.width || !draw->extent.height || (!color_count && !draw->depth_target && !draw->feedback[0].data) ||
         draw->color_count > 8 || !draw->vertex_shader.module || !draw->vertex_shader.entry ||
-        (color_count && (!draw->fragment_shader.module || !draw->fragment_shader.entry)) ||
+        (color_count && !draw->fragment_shader.module) ||
+        (draw->fragment_shader.module && !draw->fragment_shader.entry) ||
         (draw->depth_target && (!draw->depth_target->backing.image || !draw->depth_target->view)) ||
         draw->storage_count > POKOPIA_GENERIC_STORAGE ||
         draw->storage_count > adapter->properties.limits.maxDescriptorSetStorageBuffers ||
@@ -2434,6 +2452,55 @@ VkResult pokopia_live_generic_clear_color(PokopiaVkAdapter *adapter, PokopiaVkTe
 
 /* R78: a whole-image depth/stencil clear recorded into the draw batch (a
  * submit and wait each, ~1 ms once the queue holds batched work). */
+/* Keep the image-wide layout tracker in sync while clearing a single
+ * subresource. A rendering load operation also honors partial scissors. */
+VkResult pokopia_live_clear_depth_view(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, VkRect2D area,
+                                        VkImageAspectFlags aspects, VkClearDepthStencilValue value,
+                                        uint32_t level, uint32_t layer)
+{
+    if (!adapter || !texture || !texture->backing.image || !aspects || (aspects & ~texture->aspects) ||
+        !(texture->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) || adapter->render_serial == UINT64_MAX ||
+        level >= 32 || layer >= texture->array_layers || area.offset.x < 0 || area.offset.y < 0 ||
+        !area.extent.width || !area.extent.height || !generic_functions_load(adapter))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    const uint32_t w = texture->extent.width >> level, h = texture->extent.height >> level;
+    if ((uint64_t)area.offset.x + area.extent.width > (w ? w : 1) ||
+        (uint64_t)area.offset.y + area.extent.height > (h ? h : 1))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    const DrawFunctions *fn = &generic_functions;
+    VkImageView view;
+    VkResult result = generic_attachment_view(adapter->device, fn, texture, level, layer, &view);
+    if (result != VK_SUCCESS)
+        return result;
+    result = generic_batch_open(adapter, fn);
+    if (result != VK_SUCCESS)
+        return result;
+    generic_end_rendering();
+    ++generic_ops_epoch;
+    const VkCommandBuffer command = generic_batch.command;
+    generic_barrier(fn, command, texture, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    depth_stages, depth_access);
+    const VkRenderingAttachmentInfo attachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue.depthStencil = value,
+    };
+    const VkRenderingInfo rendering = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = area, .layerCount = 1,
+        .pDepthAttachment = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? &attachment : NULL,
+        .pStencilAttachment = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? &attachment : NULL,
+    };
+    fn->CmdBeginRendering(command, &rendering);
+    fn->CmdEndRendering(command);
+    texture->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    texture->stages = depth_stages;
+    texture->access = depth_access;
+    texture->host_written = true;
+    ++texture->draw_writes;
+    texture->render_serial = ++adapter->render_serial;
+    return VK_SUCCESS;
+}
+
 VkResult pokopia_live_generic_clear_depth(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture,
                                          VkImageAspectFlags aspects, VkClearDepthStencilValue value)
 {
@@ -2464,6 +2531,8 @@ VkResult pokopia_live_generic_clear_depth(PokopiaVkAdapter *adapter, PokopiaVkTe
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &target);
     const VkImageSubresourceRange cleared = {aspects, 0, 1, 0, 1};
     clear(command, texture->backing.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &cleared);
+    texture->host_written = true;
+    ++texture->draw_writes;
     texture->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     texture->stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
     texture->access = VK_ACCESS_TRANSFER_WRITE_BIT;

@@ -43,6 +43,7 @@ typedef struct {
     VkRect2D area;
     VkImageAspectFlags aspects;
     VkClearDepthStencilValue value;
+    uint32_t level, layer;
 } DepthClear;
 
 /* R75: the world binds compute storage slot 2 and up; NVN allows 16 per stage. */
@@ -72,6 +73,7 @@ typedef struct {
      * target_count 0 means a single target (the pinned recorder leaves it 0). */
     uint64_t more_targets[7];
     uint8_t target_count;
+    uint32_t depth_level, depth_layer;
     uint8_t target_layers[8]; /* R64: array layer per colour target */
     uint8_t target_levels[8]; /* R73: mip level per colour target */
     uint8_t blend_mask;
@@ -121,6 +123,7 @@ typedef struct {
  * CallCommands and CopyCommands already inline this stream in order. */
 typedef struct {
     uint64_t colors[8], depth;
+    uint32_t depth_level, depth_layer;
     uint8_t count, layers[8], levels[8];
     bool unsupported;
 } PassTargets;
@@ -168,6 +171,8 @@ typedef struct Recording {
     bool xfb_active, xfb_discard, xfb_written;
     uint64_t encoder, device;
     uint64_t targets[COLOR_TARGETS];
+    uint32_t depth_level, depth_layer;
+    bool invalid_depth_view;
     uint32_t target_layers[COLOR_TARGETS];
     uint32_t target_levels[COLOR_TARGETS]; /* R73 */
     uint64_t depth_target, texture_pool, sampler_pool;
@@ -362,6 +367,7 @@ struct NvnReplay {
     struct {
         bool targets_valid, viewport_valid, scissor_valid;
         uint64_t device, targets[COLOR_TARGETS], depth_target;
+        uint32_t depth_level, depth_layer;
         uint32_t target_layers[COLOR_TARGETS], target_levels[COLOR_TARGETS], target_count;
         float viewport[4], depth_range[2];
         int32_t scissor[4];
@@ -1081,8 +1087,10 @@ static bool get_depth_target(NvnReplay *replay, uint64_t device, uint64_t addres
     if (!get_attachment(replay, device, address, target))
         return false;
     const NvnFrontTextureConfig *config = &target->create_info.config;
-    return config->target == TARGET_2D && config->depth == 1 &&
-           (config->format == FORMAT_D16 || config->format == FORMAT_D24S8);
+    const PokopiaVkTexture *texture = target->native;
+    return (texture->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+           ((config->target == TARGET_2D && config->depth == 1) ||
+            (config->target == TARGET_2D_ARRAY && config->depth && texture->array_layers == config->depth));
 }
 
 /* R73: a view may also pick one mip level; the intro's bloom/exposure chain
@@ -1167,10 +1175,12 @@ static NvnFrontReplyKind set_render_targets(NvnReplay *replay, const uint64_t x[
             ++present;
         }
     }
+    uint32_t depth_layer = 0, depth_level = 0;
+    bool invalid_depth_view = false;
     if (x[4]) {
-        uint32_t depth_layer, depth_level;
         if (!get_depth_target(replay, recording->device, x[4], &target) ||
-            !select_target_layer(replay, x[5], &target, &depth_layer, &depth_level) || depth_level) {
+            !select_target_layer(replay, x[5], &target, &depth_layer, &depth_level)) {
+            invalid_depth_view = true;
             char note[160];
             const bool known = nvn_front_get_texture(config->front, x[4], &target);
             snprintf(note, sizeof note, "render-target depth %s format=%#x target=%u depth=%u levels=%u view=%d",
@@ -1190,6 +1200,7 @@ static NvnFrontReplyKind set_render_targets(NvnReplay *replay, const uint64_t x[
      * disable commands with 124 bytes, then records its 16-byte control entry. */
     Operation op = {.kind = OP_TARGETS, .data.targets = {
         .count = (uint8_t)count, .depth = x[4], .unsupported = unsupported,
+        .depth_level = depth_level, .depth_layer = depth_layer,
     }};
     memcpy(op.data.targets.colors, targets, sizeof targets);
     for (uint32_t i = 0; i < count; ++i) {
@@ -1206,6 +1217,9 @@ static NvnFrontReplyKind set_render_targets(NvnReplay *replay, const uint64_t x[
     memcpy(recording->target_levels, levels, sizeof levels);
     recording->target_count = count;
     recording->depth_target = x[4];
+    recording->depth_level = depth_level;
+    recording->depth_layer = depth_layer;
+    recording->invalid_depth_view = invalid_depth_view;
     if (present || x[4]) {
         replay->inherit.targets_valid = true;
         replay->inherit.device = recording->device;
@@ -1213,7 +1227,9 @@ static NvnFrontReplyKind set_render_targets(NvnReplay *replay, const uint64_t x[
         memcpy(replay->inherit.target_layers, layers, sizeof layers);
         memcpy(replay->inherit.target_levels, levels, sizeof levels);
         replay->inherit.target_count = count;
-        replay->inherit.depth_target = x[4];
+        replay->inherit.depth_target = invalid_depth_view ? 0 : x[4];
+        replay->inherit.depth_level = depth_level;
+        replay->inherit.depth_layer = depth_layer;
     }
     return NVN_FRONT_HANDLED;
 }
@@ -2340,7 +2356,7 @@ static NvnFrontReplyKind record_depth_clear_strict(NvnReplay *replay, const uint
         return NVN_FRONT_INVALID_GUEST;
     NvnFrontTextureInfo texture;
     NvnFrontDeviceModes modes;
-    if (!replay->config.clear_depth_stencil ||
+    if (recording->invalid_depth_view || !replay->config.clear_depth_stencil ||
         !get_depth_target(replay, recording->device, recording->depth_target, &texture) ||
         !nvn_front_get_device_modes(replay->config.front, recording->device, &modes) ||
         modes.window_origin != NVN_FRONT_WINDOW_ORIGIN_UPPER_LEFT)
@@ -2349,7 +2365,8 @@ static NvnFrontReplyKind record_depth_clear_strict(NvnReplay *replay, const uint
     /* R73: the game clears depth and stencil (mask 0xff) together even on D16
      * targets. D16 has no stencil, so that part is ignored; R53-R72 dropped the
      * whole clear and the intro's D16 depth buffer was never reset. */
-    const bool has_stencil = texture.create_info.config.format != FORMAT_D16;
+    const PokopiaVkTexture *native = texture.native;
+    const bool has_stencil = (native->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
     const uint32_t stencil_mask = has_stencil ? (uint32_t)x[3] & 0xff : 0;
     float depth;
     memcpy(&depth, float_args, sizeof depth);
@@ -2358,11 +2375,18 @@ static NvnFrontReplyKind record_depth_clear_strict(NvnReplay *replay, const uint
         return NVN_FRONT_BOUNDARY;
     const VkImageAspectFlags aspects = ((uint8_t)x[1] ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
                                       (stencil_mask ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
-    const VkRect2D area = clear_area(recording, &texture.create_info.config);
+    NvnFrontTextureConfig view = texture.create_info.config;
+    if (recording->depth_level >= view.levels || recording->depth_layer >= native->array_layers ||
+        ((recording->depth_level || native->array_layers > 1) && !replay->config.clear_depth_view))
+        return NVN_FRONT_BOUNDARY;
+    view.width = mip_size(view.width, recording->depth_level);
+    view.height = mip_size(view.height, recording->depth_level);
+    const VkRect2D area = clear_area(recording, &view);
     if (!aspects || !area.extent.width || !area.extent.height)
         return charge_recording(replay, recording, 0, 24) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
     const Operation operation = {.kind = OP_DEPTH_CLEAR, .data.depth_clear = {
         .address = recording->depth_target, .native = texture.native,
+        .level = recording->depth_level, .layer = recording->depth_layer,
         .area = area, .aspects = aspects, .value = {depth, (uint32_t)x[2] & 0xff},
     }};
     return append_metered(replay, recording, &operation, 0, 24);
@@ -2621,6 +2645,8 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         memcpy(r->target_levels, replay->inherit.target_levels, sizeof r->target_levels);
         r->target_count = replay->inherit.target_count;
         r->depth_target = replay->inherit.depth_target;
+        r->depth_level = replay->inherit.depth_level;
+        r->depth_layer = replay->inherit.depth_layer;
         note_skip("general record: render targets inherited from the last bound (secondary command buffer)");
     }
     if (!r->viewport_set && replay->inherit.viewport_valid) {
@@ -2711,6 +2737,8 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     draw->depth_bias_values[0] = r->polygon_offset[0];
     draw->depth_bias_values[1] = r->polygon_offset[1];
     draw->depth_target = r->depth_target;
+    draw->depth_level = r->depth_level;
+    draw->depth_layer = r->depth_layer;
     draw->program[0] = r->program[NVN_SHADER_VERTEX];
     draw->program[1] = r->program[NVN_SHADER_FRAGMENT];
     draw->texture_pool = r->texture_pool;
@@ -3708,7 +3736,13 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         if (!get_depth_target(replay, device, record->depth_target, &attachment))
             GENERIC_SKIP("general draw: depth target no longer usable");
         draw.depth_target = attachment.native;
-        const uint32_t w = attachment.create_info.config.width, h = attachment.create_info.config.height;
+        draw.depth_level = record->depth_level;
+        draw.depth_layer = record->depth_layer;
+        if (draw.depth_level >= attachment.create_info.config.levels ||
+            draw.depth_layer >= draw.depth_target->array_layers)
+            GENERIC_SKIP("general draw: invalid depth view");
+        const uint32_t w = mip_size(attachment.create_info.config.width, draw.depth_level);
+        const uint32_t h = mip_size(attachment.create_info.config.height, draw.depth_level);
         if (!has_color)
             draw.extent = (VkExtent2D){w, h};
         else if (draw.color_levels[first] ? (w < draw.extent.width || h < draw.extent.height)
@@ -3720,7 +3754,9 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     uint64_t texel_sources[POKOPIA_GENERIC_TEXTURES] = {0};
     const PokopiaVkProgram *programs[2] = {0};
     PokopiaVkProgramStage stages[2] = {0};
-    const unsigned stage_count = has_color ? 2 : 1;
+    /* A depth reduction or alpha test may use a fragment shader without
+     * any colour attachments. Keep the stage and its sampled resources. */
+    const unsigned stage_count = has_color || (record->depth_target && record->program[NVN_SHADER_FRAGMENT]) ? 2 : 1;
     for (unsigned stage = 0; stage < stage_count; ++stage) {
         NvnFrontProgramInfo program;
         if (!require_program_stage(config->front, device, record->program[stage], stage, &program, &stages[stage])) {
@@ -4163,6 +4199,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         for (uint32_t i = 1; i < draw.color_count; ++i)
             trace_texture("rt+", draw.more_targets[i - 1]);
         trace_texture("ds", draw.depth_target);
+        if (draw.depth_target)
+            fprintf(nvn_replay_trace_log, "@L%uA%u", draw.depth_level, draw.depth_layer);
         for (uint32_t i = 0; i < draw.texture_count; ++i) {
             char label[16];
             snprintf(label, sizeof label, "t%u%s%s%s", draw.textures[i].binding, draw.textures[i].shadow ? "S" : "",
@@ -4216,7 +4254,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         }
         if (draw.depth_target) {
             snprintf(path, sizeof path, "/data/pokemon-za/debug/dump-%s-ds.bin", nvn_replay_dump_hash);
-            pokopia_vk_texture_dump(adapter, draw.depth_target, 0, 0, path);
+            pokopia_vk_texture_dump(adapter, draw.depth_target, draw.depth_level, draw.depth_layer, path);
         }
         for (uint32_t i = 0; i < draw.texture_count; ++i) {
             snprintf(path, sizeof path, "/data/pokemon-za/debug/dump-%s-t%u.bin", nvn_replay_dump_hash,
@@ -4795,7 +4833,17 @@ static NvnFrontReplyKind run_operation(NvnReplay *replay, uint64_t device, const
             fprintf(nvn_replay_trace_log, "depth-clear aspects=%#x d=%g s=%u", (unsigned)clear->aspects,
                     (double)clear->value.depth, clear->value.stencil);
             trace_texture("ds", texture.native);
+            fprintf(nvn_replay_trace_log, "@L%uA%u", clear->level, clear->layer);
             fputc('\n', nvn_replay_trace_log);
+        }
+        if (clear->level || texture.create_info.config.depth > 1) {
+            if (!config->clear_depth_view || clear->level >= texture.create_info.config.levels ||
+                clear->layer >= texture.create_info.config.depth)
+                return NVN_FRONT_INVALID_GUEST;
+            if (execute && !config->clear_depth_view(config->opaque, texture.native, clear->area,
+                                                      clear->aspects, clear->value, clear->level, clear->layer))
+                return NVN_FRONT_BOUNDARY;
+            return NVN_FRONT_HANDLED;
         }
         return !execute || config->clear_depth_stencil(config->opaque, texture.native, clear->area,
                                                         clear->aspects, clear->value) ?
@@ -5074,10 +5122,11 @@ static void update_pass(PassState *pass, OperationKind kind, const uint8_t *data
             if (mask)
                 TRACE("sparse MRT slots=%#x\n", mask);
         }
-        TRACE("pass targets count=%u color0=%llx L%u A%u depth=%llx unsupported=%u\n",
+        TRACE("pass targets count=%u color0=%llx L%u A%u depth=%llx L%u A%u unsupported=%u\n",
               (unsigned)pass->targets.count, (unsigned long long)pass->targets.colors[0],
               (unsigned)pass->targets.levels[0], (unsigned)pass->targets.layers[0],
-              (unsigned long long)pass->targets.depth, (unsigned)pass->targets.unsupported);
+              (unsigned long long)pass->targets.depth, pass->targets.depth_level, pass->targets.depth_layer,
+              (unsigned)pass->targets.unsupported);
     } else if (kind == OP_VIEWPORT) {
         memcpy(pass->viewport, data, sizeof pass->viewport);
         pass->viewport_set = true;
@@ -5109,6 +5158,8 @@ static void bind_pass(PassState *pass, Draw *draw)
         }
         draw->target = t->unsupported ? 0 : t->colors[0];
         draw->depth_target = t->unsupported ? 0 : t->depth;
+        draw->depth_level = t->depth_level;
+        draw->depth_layer = t->depth_layer;
         draw->target_count = 0;
         for (unsigned i = 0; !t->unsupported && i < t->count; ++i)
             if (t->colors[i]) {

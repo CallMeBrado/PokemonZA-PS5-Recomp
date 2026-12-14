@@ -86,6 +86,9 @@ typedef struct {
     /* R77: optional. During validation, for every fence sync a queued job will
      * signal; the caller orders waits on it after that job. */
     void (*sync_queued)(void *opaque, void *sync);
+    /* Optional, for a clear of one mip or one array layer. */
+    bool (*clear_depth_view)(void *opaque, void *texture, VkRect2D area, VkImageAspectFlags aspects,
+                             VkClearDepthStencilValue value, uint32_t level, uint32_t layer);
 } NvnReplayConfig;
 
 /* R77: runs (and frees) a job handed to config->enqueue. */

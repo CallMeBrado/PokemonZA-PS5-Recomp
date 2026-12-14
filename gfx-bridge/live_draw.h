@@ -110,6 +110,7 @@ typedef struct {
     uint32_t color_count, color_write_masks, blend_mask;
     uint32_t color_layers[8]; /* R64: array layer rendered per colour target */
     uint32_t color_levels[8]; /* R73: mip level rendered per colour target */
+    uint32_t depth_level, depth_layer;
     VkExtent2D extent;
     PokopiaLiveDrawShader vertex_shader, fragment_shader;
     PokopiaGenericUniform uniforms[POKOPIA_GENERIC_UNIFORMS];
@@ -147,6 +148,10 @@ typedef struct {
     bool depth_bias;
     float depth_bias_factor, depth_bias_units;
 } PokopiaGenericDraw;
+
+VkResult pokopia_live_clear_depth_view(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, VkRect2D area,
+                                        VkImageAspectFlags aspects, VkClearDepthStencilValue value,
+                                        uint32_t level, uint32_t layer);
 
 /* R73: general compute dispatch (see live_draw_generic.inc). */
 /* 1.3.2: 16 storage buffers and 16 textures (one compute shader binds 16 storage buffers, seven bind textures in

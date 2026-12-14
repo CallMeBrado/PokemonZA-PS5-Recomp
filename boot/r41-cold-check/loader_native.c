@@ -4079,6 +4079,12 @@ static bool execute_nvn_clear(void *opaque, void *object, VkRect2D area, const f
     return result == VK_SUCCESS;
 }
 
+static bool execute_nvn_clear_depth_view(void *opaque, void *texture, VkRect2D area, VkImageAspectFlags aspects,
+                                          VkClearDepthStencilValue value, uint32_t level, uint32_t layer)
+{
+    return pokopia_live_clear_depth_view(opaque, texture, area, aspects, value, level, layer) == VK_SUCCESS;
+}
+
 static bool execute_nvn_clear_depth_stencil(void *opaque, void *texture, VkRect2D area,
                                             VkImageAspectFlags aspects, VkClearDepthStencilValue value)
 {
@@ -9014,6 +9020,7 @@ int pokopia_guest_probe(FILE *log)
     const NvnReplayConfig replay_config = {
         .front = nvn, .opaque = &graphics, .read_guest = read_guest, .write_guest = write_guest,
         .copy = execute_nvn_copy, .clear = execute_nvn_clear, .clear_texture = execute_nvn_clear_texture,
+        .clear_depth_view = execute_nvn_clear_depth_view,
         .clear_depth_stencil = execute_nvn_clear_depth_stencil, .draw = execute_nvn_draw,
         .draw_generic = execute_nvn_draw_generic, .compute_generic = execute_nvn_compute_generic,
         .compute = execute_nvn_compute, .sync = execute_nvn_sync, .finish = finish_nvn_queue,
