@@ -5880,9 +5880,23 @@ static void save_missing_shader(const NvnFrontShaderData *shader, const char *ha
     memcpy(&program_bytes, control + 0x38, 4);
     uint32_t version;
     memcpy(&version, control + 4, 4);
-    if (version == 1) {   /* Z-A: NVN1 compact control: size at +0xc; the program is the whole code block */
+    if (version == 1) {
         memcpy(&control_bytes, control + 0xc, 4);
         program_bytes = shader->parsed.code_bytes;
+        /* NVN1 compute metadata extends past the 0x120-byte prefix. Capture only
+         * the fixed control section, never the variable data following it. */
+        if (shader->parsed.stage == NVN_SHADER_COMPUTE && control_bytes == 0x120) {
+            uint32_t fixed, total;
+            memcpy(&fixed, control + 0x14, 4);
+            memcpy(&total, control + 0x20, 4);
+            if (fixed == 0x878 && total >= fixed)
+                control_bytes = fixed;
+        }
+        if (control_bytes < NVN_SHADER_CONTROL_PREFIX_BYTES || control_bytes > 0x10000)
+            return;
+        control = read_guest(NULL, shader->control_address, control_bytes);
+        if (!control)
+            return;
     }
     if (control_bytes < (version == 1 ? 0x20u : NVN_SHADER_CONTROL_PREFIX_BYTES) || control_bytes > 0x10000)
         return;
