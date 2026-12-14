@@ -3799,14 +3799,20 @@ static const ParsedResources *parsed_resources(const char *resources)
 volatile unsigned nvn_replay_world_draws;
 
 /* Particle meshes read positions and packed UVs from a short indexed
- * stream plus separate per-instance data. This variant does not consume
+ * stream plus separate per-instance data. These variants do not consume
  * VertexIndex. Expand its mesh stream in index order for the PS5 fetch
  * path and keep the per-instance bindings intact. */
-static bool expand_particle_mesh(PokopiaGenericDraw *d, PokopiaGenericDraw *out, uint8_t **data)
+static bool expand_particle_mesh(const PokopiaGenericDraw *d, PokopiaGenericDraw *out, uint8_t **data)
 {
-    if (!d->index_count || !d->vertex_shader.hash || strcmp(d->vertex_shader.hash, "3ce33b8eeb056ddc"))
+    if (!d->index_count || !d->vertex_shader.hash)
         return true;
-    if (!d->binding_count || d->bindings[0].binding || d->bindings[0].stride != 20 ||
+    const char *vs = d->vertex_shader.hash;
+    if (strcmp(vs, "3ce33b8eeb056ddc") && strcmp(vs, "972813ea03201cf3") &&
+        strcmp(vs, "fc191c469c5461a8") && strcmp(vs, "413eefe35b70764f") &&
+        strcmp(vs, "583233278c8fd69a") && strcmp(vs, "052cf9c6549b51a0"))
+        return true;
+    const unsigned stride = d->bindings[0].stride;
+    if (!d->binding_count || d->bindings[0].binding || (stride != 20 && stride != 24) ||
         d->bindings[0].inputRate != VK_VERTEX_INPUT_RATE_VERTEX || !d->streams[0].data || !d->indices.data ||
         d->index_count > 65536)
         return false;
@@ -3823,11 +3829,11 @@ static bool expand_particle_mesh(PokopiaGenericDraw *d, PokopiaGenericDraw *out,
         uint32_t index = 0;
         memcpy(&index, (const uint8_t *)d->indices.data + (d->first_index + i) * width, width);
         const int64_t at = (int64_t)index + d->base_vertex;
-        if (at < 0 || (uint64_t)at >= d->streams[0].bytes / 20) {
+        if (at < 0 || (uint64_t)at >= d->streams[0].bytes / stride) {
             free(vertices);
             return false;
         }
-        memcpy(vertices + i * 32, (const uint8_t *)d->streams[0].data + at * 20, 20);
+        memcpy(vertices + i * 32, (const uint8_t *)d->streams[0].data + at * stride, stride);
     }
     *data = vertices;
     *out = *d;

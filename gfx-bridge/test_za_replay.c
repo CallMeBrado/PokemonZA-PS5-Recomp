@@ -235,6 +235,19 @@ static void test_particle_mesh(void)
     assert(!expand_particle_mesh(&d, &out, &data) && !data);
     d.first_index = UINT32_MAX;
     assert(!expand_particle_mesh(&d, &out, &data) && !data);
+    uint32_t wide[] = {1, 0, 1};
+    uint8_t larger[48] = {0};
+    larger[47] = 0x43;
+    d.vertex_shader.hash = "413eefe35b70764f";
+    d.base_vertex = d.first_index = 0;
+    d.indices = (PokopiaLiveDrawSpan){wide, sizeof wide};
+    d.streams[0] = (PokopiaLiveDrawSpan){larger, sizeof larger};
+    d.bindings[0].stride = 24;
+    d.index_type = VK_INDEX_TYPE_UINT32;
+    assert(expand_particle_mesh(&d, &out, &data) && data);
+    assert(data[23] == 0x43 && data[55] == 0 && data[87] == 0x43);
+    free(data);
+    data = NULL;
     d.vertex_shader.hash = "unrelated";
     assert(expand_particle_mesh(&d, &out, &data) && !data);
 }
