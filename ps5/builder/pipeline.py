@@ -389,6 +389,7 @@ class Builder:
                 "gfx-bridge/live_texture_upload.c": ("live_texture_upload",),
                 "gfx-bridge/nvn_front.c": ("nvn_front",),
                 "gfx-bridge/nvn_replay.c": ("nvn_replay",),
+                "gfx-bridge/osk.c": ("osk",),
                 "gfx-bridge/port_settings.c": ("port_settings",),
                 "gfx-bridge/vk_adapter.c": ("vk_adapter",),
                 "gfx-bridge/vk_adapter.h": ("live_compute", "live_draw", "live_texture_upload", "loader_native",

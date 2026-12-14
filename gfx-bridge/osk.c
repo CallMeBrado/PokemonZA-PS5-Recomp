@@ -891,11 +891,15 @@ void pokopia_menu_draw(const PokopiaMenu *menu, uint8_t *pixels, unsigned width,
     const bool restart = menu->values.render_height != pokopia_render_height_running;
     char version_hint[64];
     snprintf(version_hint, sizeof version_hint, "Pokopia PS5 version %s", pokopia_port_version);
+    const bool frame_row = menu->row == POKOPIA_MENU_CAP || menu->row == POKOPIA_MENU_FRAMEGEN;
+    const bool fast = menu->values.frame_cap != 30;
     const char *const hint = menu->updates ? version_hint
-                             : restart     ? "Render resolution applies after restarting the game"
-                                           : "PS5 port only - the game's own settings are unchanged";
+        : frame_row && fast ? "Above 30 fps, Z-A movement speeds up"
+        : frame_row ? "For 60 fps output, use 30 fps, FSR 1 and frame generation"
+        : restart ? "Render resolution applies after restarting the game"
+        : "PS5 port only - the game's own settings are unchanged";
     draw_text(&c, (int)width - (int)(60 * s) - text_width(hint, 0.45f * s), (int)(98 * s), hint, 0.45f * s,
-              restart && !menu->updates ? (Color){255, 214, 120} : (Color){190, 200, 240});
+              (frame_row ? fast : restart) && !menu->updates ? (Color){255, 214, 120} : (Color){190, 200, 240});
     fill(&c, border, border + head, (int)width - 2 * border, (int)height - 2 * border - head, panel);
     if (menu->updates) {
         updates_page_draw(menu, &c, s, border, head);

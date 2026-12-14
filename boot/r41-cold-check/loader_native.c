@@ -3728,7 +3728,7 @@ static void report_load_stats(void)
 {
     static uint64_t intervals[1024];
     static unsigned samples;
-    static uint64_t window_start, fsp_bytes_seen, presents;
+    static uint64_t window_start, fsp_bytes_seen, presents, previous_generated;
     /* Frame times: hitches a 5 s average hides (one 100 ms frame costs only ~0.5 fps of the window's mean). */
     static uint64_t last_frame, frame_max, over33, over50, over100;
     const uint64_t now = stat_now_ns();
@@ -3763,7 +3763,6 @@ static void report_load_stats(void)
         STAT_TAKE(stat_lock_wait_ns) * ms, STAT_TAKE(stat_lock_hold_ns) * ms, STAT_TAKE(stat_lock_hold_max_ns) * ms,
         STAT_TAKE(stat_pager_hold_ns) * ms, (uint64_t)STAT_TAKE(stat_fsp_calls), STAT_TAKE(stat_fsp_ns) * ms,
         fsp_bytes / 1048576.0, (uint64_t)STAT_TAKE(stat_nvn_calls), STAT_TAKE(stat_nvn_ns) * ms);
-    presents = 0;
     /* Each SVC with its call count and total time inside it (summed over threads). */
     for (unsigned number = 0; number < STAT_SVCS; ++number) {
         const uint64_t calls = STAT_TAKE(stat_svc_calls[number]), ns = STAT_TAKE(stat_svc_ns[number]);
@@ -3771,6 +3770,13 @@ static void report_load_stats(void)
             fprintf(probe_log, " %#x=%" PRIu64 "/%.0fms", number, calls, ns * ms);
     }
     fputc('\n', probe_log);
+    /* Count each interpolated image once even if it spans multiple refreshes. */
+    const uint64_t generated = live_output.fg_generated - previous_generated;
+    previous_generated = live_output.fg_generated;
+    if (generated || pokopia_settings.frame_generation)
+        fprintf(probe_log, "Frame output real=%" PRIu64 " generated=%" PRIu64 " game_fps=%.3f output_fps=%.3f\n",
+                presents, generated, presents * 1e9 / window, (presents + generated) * 1e9 / window);
+    presents = 0;
     fprintf(probe_log, "Frame times max_ms=%.1f over33ms=%" PRIu64 " over50ms=%" PRIu64 " over100ms=%" PRIu64 "\n",
             frame_max * ms, over33, over50, over100);
     if (samples && samples <= sizeof intervals / sizeof intervals[0]) {

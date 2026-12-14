@@ -85,7 +85,7 @@ bool pokopia_settings_save(const PokopiaSettings *settings, const char *path)
     if (!file)
         return false;
     fprintf(file,
-            "# Pokopia PS5 port settings (hold the touch pad in game to change them)\n"
+            "# Pokemon Legends Z-A PS5 port settings (hold the touch pad in game to change them)\n"
             "fps_counter = %u\ndebug_info = %u\n"
             "# prompts: 0 PlayStation, 1 Nintendo; confirm: 0 Circle, 1 Cross\n"
             "prompts = %u\nconfirm = %u\n"
@@ -98,8 +98,8 @@ bool pokopia_settings_save(const PokopiaSettings *settings, const char *path)
             "# internet_link_play: 1 lets the game's Link Play reach other players over the internet (PS5 and Recompia\n"
             "# on PC) through Recompia's relay, 0 turns it off\n"
             "internet_link_play = %u\n"
-            "# frame_generation: 1 shows a generated frame between every two (60 fps as 120, 30 as 60; with FSR),\n"
-            "# 0 off\n"
+            "# Keep frame_cap = 30 for normal movement speed. For 60 fps output on a 60 Hz or faster display,\n"
+            "# use frame_generation = 1 with upscaler = 0 (FSR 1). Use 0 to disable frame generation.\n"
             "frame_generation = %u\n"
             "# controller_speaker: Pokemon sounds on the DualSense speaker at 25, 50, 75 or 100 (percent), 0 on the TV\n"
             "controller_speaker = %u\n"
