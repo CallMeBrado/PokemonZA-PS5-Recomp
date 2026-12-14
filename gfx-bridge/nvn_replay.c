@@ -46,7 +46,7 @@ typedef struct {
 } DepthClear;
 
 /* R75: the world binds compute storage slot 2 and up; NVN allows 16 per stage. */
-enum { TEXTURE_SLOTS = 32, COMPUTE_STORAGE_SLOTS = 16 };
+enum { TEXTURE_SLOTS = 32, UNIFORM_BUFFERS = 16, COMPUTE_STORAGE_SLOTS = 16 };
 enum { STENCIL_VALUE_MASK, STENCIL_WRITE_MASK, STENCIL_REFERENCE, STENCIL_VALUE_COUNT };
 
 /* R61: what the general draw path keeps beyond the pinned path's snapshot. */
@@ -87,7 +87,7 @@ typedef struct {
     /* R73: general dispatch: every compute binding, in NVN slot order. */
     bool generic;
     uint64_t sampler_pool, textures[TEXTURE_SLOTS], images[8]; /* 1.3.2: all 32 texture slots */
-    BufferRange uniforms[8], ssbo[COMPUTE_STORAGE_SLOTS];
+    BufferRange uniforms[UNIFORM_BUFFERS], ssbo[COMPUTE_STORAGE_SLOTS];
 } ComputeDispatch;
 
 typedef struct {
@@ -158,7 +158,7 @@ typedef struct {
 
 enum {
     COLOR_TARGETS = 8, VERTEX_BUFFERS = NVN_FRONT_MAX_VERTEX_STREAMS,
-    UNIFORM_BUFFERS = 16, PROGRAM_STAGES = NVN_SHADER_COMPUTE + 1,
+    PROGRAM_STAGES = NVN_SHADER_COMPUTE + 1,
 };
 
 typedef struct Recording {
@@ -2955,10 +2955,8 @@ static NvnFrontReplyKind record_dispatch_strict(NvnReplay *replay, const uint64_
             .sampler_pool = r->sampler_pool, .groups = {groups[0], groups[1], groups[2]},
         }};
         ComputeDispatch *d = &operation.data.dispatch;
-        for (unsigned i = 0; i < 8; ++i) {
-            d->images[i] = r->compute_images[i];
-            d->uniforms[i] = r->uniform[NVN_SHADER_COMPUTE][i];
-        }
+        memcpy(d->images, r->compute_images, sizeof d->images);
+        memcpy(d->uniforms, r->uniform[NVN_SHADER_COMPUTE], sizeof d->uniforms);
         for (unsigned i = 0; i < TEXTURE_SLOTS; ++i)
             d->textures[i] = r->textures[NVN_SHADER_COMPUTE][i];
         for (unsigned i = 0; i < COMPUTE_STORAGE_SLOTS; ++i)
@@ -3193,7 +3191,7 @@ static bool generic_texture_token(const char *token, size_t length, unsigned *sl
 
 /* Maxwell c[0] descriptor offsets in shader metadata are word indices, four words per slot.
  * The NVN fragment stage uses hardware graphics stage four. Compute has a separate layout. */
-enum { NVN1_VERTEX_SB = 0x44, NVN1_FRAGMENT_SB = 0x144, NVN1_COMPUTE_SB = 0xc4 };
+enum { NVN1_VERTEX_SB = 0x44, NVN1_FRAGMENT_SB = 0x144, NVN1_COMPUTE_UB = 0x84, NVN1_COMPUTE_SB = 0xc4 };
 
 /* The NVN1 fragment handle table starts at word 8 of c[2]. Its 32 texture
  * handles are followed by eight images. These are word offsets, not bytes.
@@ -4444,8 +4442,8 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
                 if (a >= 3 && (int)(a - 3) > max_ubo_slot)
                     max_ubo_slot = (int)(a - 3);
             } else if (storage_token(token, length, &a, &b)) {
-                /* The NVN2 table fits below word 0xc4. Maxwell uses a fixed slot base. */
-                nvn1 |= a >= NVN1_COMPUTE_SB;
+                /* The compact NVN2 storage table ends before Maxwell's uniform table. */
+                nvn1 |= a >= NVN1_COMPUTE_UB;
                 tokens[token_count++] = (typeof(tokens[0])){'s', a * 4, b, 0, 0};
                 any_ssbo = true;
                 if (a * 4 > max_ssbo)
@@ -4517,13 +4515,13 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
                 if (!stage->constants)
                     COMPUTE_SKIP("general compute: cb1 without shader constants");
                 u->data = (PokopiaLiveDrawSpan){stage->constants, stage->constants_bytes};
-            } else if (tokens[i].cb >= 3 && tokens[i].cb - 3 < 8) {
+            } else if (tokens[i].cb >= 3 && tokens[i].cb - 3 < UNIFORM_BUFFERS) {
                 u->data = draw_span(config, device, record->uniforms[tokens[i].cb - 3]);
                 if (!u->data.data) {
                     const unsigned slot = tokens[i].cb - 3;
                     if (execute && (replay_diagnostic(DIAG_UNIFORM, hash, slot) || tracing)) {
                         unsigned umask = 0, smask = 0;
-                        for (unsigned j = 0; j < 8; ++j)
+                        for (unsigned j = 0; j < UNIFORM_BUFFERS; ++j)
                             if (record->uniforms[j].address)
                                 umask |= 1u << j;
                         for (unsigned j = 0; j < COMPUTE_STORAGE_SLOTS; ++j)
@@ -4543,16 +4541,29 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
             break;
         }
         case 's': {
+            /* On Maxwell a uniform read via an address is reflected as a storage
+             * descriptor. Words 0x84..0xc0 index the read-only uniform table. */
+            const unsigned word = offset / 4;
+            const bool uniform = nvn1 && word < NVN1_COMPUTE_SB;
+            const unsigned base = !nvn1 ? ubo_end / 4 : uniform ? NVN1_COMPUTE_UB : NVN1_COMPUTE_SB;
             unsigned slot;
-            if (!storage_slot(offset / 4, nvn1 ? NVN1_COMPUTE_SB : ubo_end / 4, &slot) ||
-                c.storage_count == POKOPIA_COMPUTE_STORAGE)
+            if (!storage_slot(word, base, &slot) || c.storage_count == POKOPIA_COMPUTE_STORAGE)
                 COMPUTE_SKIP("general compute: storage buffer slot out of range");
-            const BufferRange range = record->ssbo[slot];
+            const BufferRange range = uniform ? record->uniforms[slot] : record->ssbo[slot];
             const PokopiaLiveDrawSpan span = draw_span(config, device, range);
-            void *data = span.data ? config->write_guest(config->opaque, range.address, range.size) : NULL;
-            if (!data)
-                COMPUTE_SKIP("general compute: storage buffer not bound");
-            c.storage[c.storage_count++] = (PokopiaGenericStorage){tokens[i].binding, data, range.size};
+            if (!span.data)
+                COMPUTE_SKIP(uniform ? "general compute: uniform as storage not bound" :
+                                       "general compute: storage buffer not bound");
+            void *writeback = NULL;
+            if (!uniform) {
+                writeback = config->write_guest(config->opaque, range.address, range.size);
+                if (!writeback)
+                    COMPUTE_SKIP("general compute: storage buffer not writable");
+            }
+            c.storage[c.storage_count++] = (PokopiaGenericStorage){
+                .binding = tokens[i].binding, .data = uniform ? span.data : writeback,
+                .bytes = range.size, .writeback = writeback,
+            };
             const uint32_t size = (uint32_t)range.size;
             memcpy(c0 + offset, &range.address, 8);
             memcpy(c0 + offset + 8, &size, 4);
@@ -4623,8 +4634,11 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
     const bool ok = config->compute_generic(config->opaque, &c);
     pokopia_vk_program_release_module(program->native, &module);
     /* Storage written back to guest memory may back texel buffers. */
-    if (c.storage_count)
-        ++texel_epoch;
+    for (unsigned i = 0; i < c.storage_count; ++i)
+        if (c.storage[i].writeback) {
+            ++texel_epoch;
+            break;
+        }
     TRACE("dispatch %s %ux%ux%u general %s ubo=%u ssbo=%u tex=%u img=%u\n", hash, c.groups[0], c.groups[1],
           c.groups[2], ok ? "ok" : "FAIL", c.uniform_count, c.storage_count, c.texture_count, c.image_count);
     if (!ok) {

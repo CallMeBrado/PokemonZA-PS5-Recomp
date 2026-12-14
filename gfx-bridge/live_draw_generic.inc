@@ -2548,9 +2548,10 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
     bool storage_direct = c->storage_count > 0;
     const size_t storage_align = limits->minStorageBufferOffsetAlignment ? (size_t)limits->minStorageBufferOffsetAlignment : 16;
     for (uint32_t i = 0; i < c->storage_count && storage_direct; ++i)
-        storage_direct = c->storage[i].bytes && c->storage[i].bytes <= limits->maxStorageBufferRange &&
-                         generic_guest_bind(c->storage[i].data, c->storage[i].bytes, storage_align, false, &direct_buffers[i],
-                                            &direct_offsets[i]);
+        /* Keep uniform inputs isolated from shader writes, even on an imported heap. */
+        storage_direct = c->storage[i].writeback &&
+                         generic_guest_bind(c->storage[i].writeback, c->storage[i].bytes, storage_align, false,
+                                            &direct_buffers[i], &direct_offsets[i]);
     if (storage_direct) {
         /* These descriptors refer to the imported windows, not the batch arena. */
         bytes = offsets[1 + c->uniform_count];
@@ -2930,11 +2931,15 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
     if (result == VK_SUCCESS && !in_batch)
         result = pokopia_vk_submit_wait(adapter, command, &retired);
     if (result == VK_SUCCESS) {
-        for (uint32_t i = 0; i < c->storage_count; ++i)
-            if (c->storage[i].bytes)
-                if (!storage_direct)
-                    memcpy(c->storage[i].data, mapped + offsets[1 + c->uniform_count + i], c->storage[i].bytes);
-        if (c->storage_count)
+        bool guest_written = false;
+        for (uint32_t i = 0; i < c->storage_count; ++i) {
+            if (!c->storage[i].writeback)
+                continue;
+            guest_written = true;
+            if (!storage_direct)
+                memcpy(c->storage[i].writeback, mapped + offsets[1 + c->uniform_count + i], c->storage[i].bytes);
+        }
+        if (guest_written)
             ++pokopia_vk_guest_write_epoch; /* direct writes and staged copy-back both change guest memory */
         const uint64_t serial = ++adapter->render_serial;
         for (uint32_t i = 0; i < c->texture_count; ++i) {

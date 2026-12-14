@@ -155,8 +155,9 @@ enum { POKOPIA_COMPUTE_UNIFORMS = 8, POKOPIA_COMPUTE_STORAGE = 16, POKOPIA_COMPU
 
 typedef struct {
     uint32_t binding;
-    void *data; /* canonical guest memory; written back after the dispatch */
+    const void *data;
     size_t bytes;
+    void *writeback; /* same as data for writable guest storage, NULL for a uniform */
 } PokopiaGenericStorage;
 
 typedef struct {
