@@ -163,12 +163,14 @@ typedef struct {
     unsigned draws, bound, rebound, with_depth;
     BufferRange uniforms[NVN_SHADER_COMPUTE + 1][UNIFORM_BUFFERS];
     uint32_t uniform_mask[NVN_SHADER_COMPUTE + 1];
+    uint64_t texture_pool, sampler_pool;
 } PassState;
 
 typedef enum {
     OP_COPY, OP_CLEAR, OP_DEPTH_CLEAR, OP_DRAW, OP_DISPATCH, OP_SYNC, OP_TIMESTAMP, OP_COPY_TEXTURE,
     OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR,
-    OP_PASS_COLOR, OP_PASS_MASK, OP_PASS_BLEND, OP_PASS_DEPTH, OP_DEPTH_RANGE, OP_UNIFORM, OP_PACKED_DRAW,
+    OP_PASS_COLOR, OP_PASS_MASK, OP_PASS_BLEND, OP_PASS_DEPTH, OP_DEPTH_RANGE, OP_UNIFORM,
+    OP_TEXTURE_POOL, OP_SAMPLER_POOL, OP_PACKED_DRAW,
 } OperationKind;
 
 typedef struct {
@@ -189,6 +191,7 @@ typedef struct {
         PassDepth depth;
         PassTargets targets;
         UniformBinding binding;
+        uint64_t pool;
         float viewport[4], depth_range[2];
         int32_t scissor[4];
     } data;
@@ -326,6 +329,8 @@ static size_t operation_payload_size(OperationKind kind)
         [OP_PASS_DEPTH] = sizeof(PassDepth),
         [OP_DEPTH_RANGE] = sizeof(float[2]),
         [OP_UNIFORM] = sizeof(UniformBinding),
+        [OP_TEXTURE_POOL] = sizeof(uint64_t),
+        [OP_SAMPLER_POOL] = sizeof(uint64_t),
     };
     return (unsigned)kind < sizeof sizes / sizeof sizes[0] ? sizes[kind] : 0;
 }
@@ -1298,7 +1303,8 @@ static NvnFrontReplyKind set_descriptor_pool(NvnReplay *replay, const uint64_t x
     if (!recording || !nvn_front_get_descriptor_pool(replay->config.front, x[1], sampler, &pool) ||
         pool.device != recording->device)
         return NVN_FRONT_INVALID_GUEST;
-    if (!charge_recording(replay, recording, 0, 16))
+    const Operation op = {.kind = sampler ? OP_SAMPLER_POOL : OP_TEXTURE_POOL, .data.pool = x[1]};
+    if (append_metered(replay, recording, &op, 0, 16) != NVN_FRONT_HANDLED)
         return NVN_FRONT_BOUNDARY;
     if (sampler)
         recording->sampler_pool = replay->inherit.sampler_pool = x[1];
@@ -3511,6 +3517,8 @@ static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t r
     if (!nvn_front_get_descriptor_pool(front, record->texture_pool, false, &texture_pool) ||
         !nvn_front_get_descriptor_pool(front, record->sampler_pool, true, &sampler_pool) ||
         texture_pool.device != device || sampler_pool.device != device) {
+        TRACE("pool miss texture=%llx sampler=%llx device=%llx\n", (unsigned long long)record_texture_pool,
+              (unsigned long long)record_sampler_pool, (unsigned long long)device);
         note_skip_detail("general draw texture: descriptor pools unknown");
         return false;
     }
@@ -5368,6 +5376,11 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             payload = sizeof decoded;
             kind = OP_DRAW;
         }
+        if (kind == OP_TEXTURE_POOL || kind == OP_SAMPLER_POOL) {
+            if (execute)
+                memcpy(kind == OP_TEXTURE_POOL ? &pass->texture_pool : &pass->sampler_pool, data, sizeof(uint64_t));
+            continue;
+        }
         if (kind == OP_UNIFORM) {
             UniformBinding b;
             memcpy(&b, data, sizeof b);
@@ -5395,6 +5408,10 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             Draw resolved;
             memcpy(&resolved, data, sizeof resolved);
             bind_pass(pass, &resolved);
+            if (pass->texture_pool)
+                resolved.texture_pool = pass->texture_pool;
+            if (pass->sampler_pool)
+                resolved.sampler_pool = pass->sampler_pool;
             for (unsigned stage = 0; stage < 2; ++stage)
                 for (uint32_t m = pass->uniform_mask[stage]; m; m &= m - 1) {
                     const unsigned slot = __builtin_ctz(m);
@@ -5408,6 +5425,12 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             Operation operation;
             operation.kind = kind;
             memcpy(&operation.data, data, payload);
+            if (execute && kind == OP_DISPATCH) {
+                if (pass->texture_pool)
+                    operation.data.dispatch.texture_pool = pass->texture_pool;
+                if (pass->sampler_pool)
+                    operation.data.dispatch.sampler_pool = pass->sampler_pool;
+            }
             if (execute && kind == OP_DISPATCH && operation.data.dispatch.generic)
                 for (uint32_t m = pass->uniform_mask[NVN_SHADER_COMPUTE]; m; m &= m - 1) {
                     const unsigned slot = __builtin_ctz(m);
