@@ -32,10 +32,14 @@ To return to the original timing, choose **30 fps** (the default).
 Uncapped mode can change gameplay speed.
 
 For Switch 2 Edition update 393216, the Windows builder verifies the timing
-function before compiling a modified copy. At the 60 fps cap each update
-uses the elapsed time reported by the game. It normally advances by the
-game's 16,666,667 ns step. Once a full extra display period accumulates,
-it uses the original 33,333,334 ns step for one update. The clock selector
+function before compiling a modified copy. At the 60 fps cap the update
+loop reads the PS5 process counter and its frequency through CNTPCT and
+CNTFRQ. The difference between consecutive reads measures elapsed time.
+The previous input could report 25 ms of work during a 16.7 ms interval
+in the city, causing the simulation to advance too quickly.
+
+Each update normally uses the game's 16,666,667 ns step. Once a full
+extra display period accumulates, it uses the original 33,333,334 ns step for one update. The clock selector
 runs once before the game distributes time to its active channels.
 
 This keeps average movement speed close to the 30 fps baseline between
@@ -128,10 +132,25 @@ draws in the three timed samples. The earlier camera test had 3,452
 references to unavailable lists. Counts include repeat calls to the same
 list. The counters cannot establish visual correctness for every object.
 
-From the plaza spawn, a 1.05-second backward input ended near the same
-position at the 30 and 60 fps caps. The companion prompt appeared at
-different times, and the same 1.30-second camera input ended at different
-angles. These checks do not establish identical battle or physics timing.
+### Checking gameplay speed
+
+On a copy of the plaza save at starter selection, a diagnostic build
+recorded the step consumed by the game and the real time for each group
+of 90 updates. The comparison uses the same 900 consecutive updates
+after discarding the first two groups following the world transition.
+The PS5 was set to 60 fps with frame generation off.
+
+| Timing source | Real seconds | Game seconds | 33.3 ms steps |
+| --- | ---: | ---: | ---: |
+| Previous game estimate | 15.015 | 22.317 | 439 |
+| PS5 process counter | 15.015 | 15.000 | 0 |
+
+From the same starting point, a 1.05-second camera turn and a 1.25-second
+backward input ended at visually similar angles and positions at 30 and
+60 fps. In the first battle, 1,170 updates advanced the game by 19.933
+seconds over 19.949 real seconds (58.65 fps). This measures the shared
+clock during combat. Individual cooldowns and later fights still need
+separate comparisons.
 
 The station exit glow now uses an opacity of one for the missing vertex
 component. The texture still controls the fade. The arch, wall and posters
@@ -156,7 +175,7 @@ These results cover the opening, station and first city plaza. New shader
 compilation and loading can still cause stalls. Some shots in the narrated
 sequence were dark on the earlier pack. The updated pack was verified in
 the plaza, and the full narration still needs a second pass. Later areas,
-battles and the original Switch edition remain untested. See the [bring-up plan](docs/ZA_BRINGUP_PLAN.md)
+later battles and the original Switch edition remain untested. See the [bring-up plan](docs/ZA_BRINGUP_PLAN.md)
 for the original scope.
 
 ## Where the code comes from
