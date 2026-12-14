@@ -10,6 +10,9 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 static void note_skip(const char *text);
 
@@ -845,7 +848,27 @@ static size_t pack_draw(const Draw *draw, uint64_t *out)
 {
     size_t n = DRAW_MASKS + 1;
     memset(out + 1, 0, DRAW_MASKS * 8);
-    for (size_t i = 0; i < DRAW_WORDS; ++i) {
+    size_t i = 0;
+#if defined(__AVX2__)
+    /* Scan the wide binding tables in groups of four. Compare as integers
+     * so every bit (including negative zero) survives the round trip. */
+    for (; i + 4 <= DRAW_WORDS; i += 4) {
+        __m256i words;
+        memcpy(&words, (const uint8_t *)draw + i * 8, sizeof words);
+        const __m256i empty = _mm256_cmpeq_epi64(words, _mm256_setzero_si256());
+        unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(empty)) ^ 15u;
+        if (!mask)
+            continue;
+        out[1 + i / 64] |= (uint64_t)mask << (i % 64);
+        do {
+            if (n >= DRAW_WORDS - 1)
+                return 0;
+            memcpy(out + n++, (const uint8_t *)draw + 8 * (i + __builtin_ctz(mask)), 8);
+            mask &= mask - 1;
+        } while (mask);
+    }
+#endif
+    for (; i < DRAW_WORDS; ++i) {
         uint64_t word;
         memcpy(&word, (const uint8_t *)draw + i * 8, 8);
         if (word) {

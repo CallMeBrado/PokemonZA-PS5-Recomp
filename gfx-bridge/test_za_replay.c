@@ -40,6 +40,19 @@ static void test_draw_encoding(void)
     assert(unpack_draw(&decoded, (const uint8_t *)packed, n));
     assert(!memcmp(&draw, &decoded, sizeof draw));
     assert(!unpack_draw(&decoded, (const uint8_t *)packed, n - 8));
+    /* Exercise each mask bit, including the last partial vector, and
+     * preserve raw patterns that would compare equal as floats. */
+    memset(&draw, 0, sizeof draw);
+    const uint64_t sign = UINT64_C(1) << 63;
+    for (size_t i = 0; i < DRAW_WORDS; ++i) {
+        memcpy((uint8_t *)&draw + i * 8, &sign, 8);
+        size_t size = pack_draw(&draw, packed);
+        assert(size == (DRAW_MASKS + 2) * 8);
+        assert(packed[1 + i / 64] == (UINT64_C(1) << (i % 64)));
+        assert(unpack_draw(&decoded, (const uint8_t *)packed, size));
+        assert(!memcmp(&draw, &decoded, sizeof draw));
+        memset((uint8_t *)&draw + i * 8, 0, 8);
+    }
     memset(&draw, 0xff, sizeof draw);
     assert(!pack_draw(&draw, packed));
 }
