@@ -2379,7 +2379,8 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
         return VK_ERROR_INITIALIZATION_FAILED;
     PokopiaVkTexture *colors[8] = {0};
     const uint32_t color_count = draw && draw->color_count <= 8 ? generic_colors(draw, colors) : 0;
-    if (!draw || !draw->extent.width || !draw->extent.height || (!color_count && !draw->depth_target && !draw->feedback[0].data) ||
+    if (!draw || !draw->extent.width || !draw->extent.height ||
+        (!color_count && !draw->depth_target && !draw->feedback[0].data && !draw->fragment_image) ||
         draw->color_count > 8 || !draw->vertex_shader.module || !draw->vertex_shader.entry ||
         (color_count && !draw->fragment_shader.module) ||
         (draw->fragment_shader.module && !draw->fragment_shader.entry) ||

@@ -252,8 +252,36 @@ static void test_particle_mesh(void)
     assert(expand_particle_mesh(&d, &out, &data) && !data);
 }
 
+static void test_storage_outputs(void)
+{
+    NvnFrontTextureInfo info = {0};
+    info.create_info.config = (NvnFrontTextureConfig){.target = TARGET_2D_ARRAY, .levels = 1,
+        .depth = 3, .format = 0x3f};
+    uint32_t layer = 8, level = 9;
+    assert(select_target_layer(NULL, 0, &info, &layer, &level) && layer == 0 && level == 0);
+    info.create_info.config.depth = 2;
+    assert(!select_target_layer(NULL, 0, &info, &layer, &level));
+    info.create_info.config.depth = 3;
+    info.create_info.config.format = FORMAT_RGBA8;
+    assert(!select_target_layer(NULL, 0, &info, &layer, &level));
+    PokopiaVkTexture array = {.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32, .array_layers = 3};
+    PokopiaGenericDraw draw = {.target = &array, .color_count = 8, .extent = {480, 270},
+        .fragment_image = &array, .fragment_shader.hash = "2a954f5f33551297"};
+    select_storage_output(&draw);
+    assert(draw.target == &array);
+    draw.fragment_shader.hash = "48888f26f34246cf";
+    draw.more_targets[1] = &array;
+    select_storage_output(&draw);
+    assert(draw.target == &array);
+    draw.more_targets[1] = NULL;
+    select_storage_output(&draw);
+    assert(!draw.target && !draw.color_count && draw.fragment_image == &array);
+    assert(draw.extent.width == 480 && draw.extent.height == 270);
+}
+
 int main(void)
 {
+    test_storage_outputs();
     test_particle_mesh();
     test_bloom_inputs();
     test_sampled_aspects();

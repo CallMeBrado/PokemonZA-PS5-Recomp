@@ -1167,8 +1167,15 @@ static bool select_target_layer(NvnReplay *replay, uint64_t address, const NvnFr
     *selected_level = 0;
     if (config->target == TARGET_3D)
         return !address; /* full volume only, with the layer selected by the vertex shader */
-    if (!address)
-        return config->depth == 1;
+    if (!address) {
+        /* Z-A binds its three-slice HDR post-process target without a
+         * view. The fullscreen vertices do not export Layer, so raster
+         * outputs address slice zero. Separate storage writes address all
+         * three slices explicitly. Keep other array targets opt-in. */
+        return config->depth == 1 ||
+               (config->target == TARGET_2D_ARRAY && config->format == 0x3f &&
+                config->depth == 3 && config->levels == 1 && config->samples <= 1);
+    }
     const uint8_t *view = replay->config.read_guest(replay->config.opaque, address, 16);
     if (!view)
         return false;
@@ -3873,6 +3880,24 @@ static bool bloom_zero_input(const PokopiaGenericDraw *draw, const char *hash, u
     return true;
 }
 
+/* These fragment stages only write through a storage image. In particular
+ * the three-layer HDR target can itself be the storage destination. Use its
+ * raster extent, but do not attach it while writing the same subresources. */
+static void select_storage_output(PokopiaGenericDraw *draw)
+{
+    const char *fs = draw->fragment_shader.hash;
+    if (!fs || !draw->fragment_image || !draw->target || draw->depth_target ||
+        draw->target->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 || draw->target->array_layers != 3 ||
+        (strcmp(fs, "bd3595f5b8f9b324") && strcmp(fs, "91693f70713fbd64") && strcmp(fs, "48888f26f34246cf")))
+        return;
+    for (unsigned i = 1; i < draw->color_count; ++i)
+        if (draw->more_targets[i - 1])
+            return;
+    draw->target = NULL;
+    draw->color_count = 0;
+    draw->blend_enable = false;
+}
+
 static void trace_texture_miss(const PokopiaVkProgramStage *stages, unsigned stage, const Draw *record,
                                unsigned slot, uint64_t handle, unsigned target, VkExtent2D size)
 {
@@ -4474,6 +4499,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
               stages[0].hash ? stages[0].hash : "-", stages[1].hash ? stages[1].hash : "-",
               ready, draw.binding_count, draw.texture_count);
     }
+    if (draw.fragment_image)
+        select_storage_output(&draw);
     uint8_t *mesh = NULL;
     PokopiaGenericDraw expanded;
     const bool drawn = ready && expand_particle_mesh(&draw, &expanded, &mesh) &&
