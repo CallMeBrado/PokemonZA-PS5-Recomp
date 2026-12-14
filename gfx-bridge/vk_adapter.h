@@ -62,6 +62,7 @@ typedef struct {
     VkPhysicalDeviceMemoryProperties memory;
     VkPhysicalDeviceFeatures features;
     bool layered_volume_rendering;
+    bool sampler_minmax;
     PFN_vkGetPhysicalDeviceImageFormatProperties2 image_format_properties;
     PFN_vkGetPhysicalDeviceFormatProperties format_properties;
     PFN_vkDestroyInstance destroy_instance;

@@ -252,6 +252,7 @@ typedef struct {
     VkBool32 compare;
     VkCompareOp compare_op;
     VkBorderColor border;
+    VkSamplerReductionMode reduction;
 } GenericSamplerKey;
 
 static struct {
@@ -307,6 +308,12 @@ static VkSampler generic_cached_sampler(VkDevice device, const DrawFunctions *fn
     key.compare = info->compareEnable;
     key.compare_op = info->compareOp;
     key.border = info->borderColor;
+    if (info->pNext) {
+        const VkSamplerReductionModeCreateInfo *ext = info->pNext;
+        if (ext->sType != VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO)
+            return VK_NULL_HANDLE;
+        key.reduction = ext->reductionMode;
+    }
     const size_t slots = sizeof generic_sampler_cache / sizeof generic_sampler_cache[0];
     size_t slot = (size_t)generic_hash(&key, sizeof key) & (slots - 1);
     for (size_t probe = 0; probe < slots; ++probe, slot = (slot + 1) & (slots - 1)) {
@@ -1478,7 +1485,34 @@ static void generic_remember_texture_set(const PokopiaGenericDraw *draw, const G
     }
 }
 
-static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, const PokopiaGenericDraw *draw,
+/* Depth downsampling reads a footprint minimum. Linear averaging is
+ * incorrect here. Only select min/max for formats that advertise it. */
+static bool generic_texture_sampler(PokopiaVkAdapter *adapter, const PokopiaGenericTexture *t,
+                                    VkSamplerCreateInfo *sampler, VkSamplerReductionModeCreateInfo *mode)
+{
+    if (!t->sampler.reduction)
+        return generic_sampler(&t->sampler, t->shadow, sampler);
+    if (!adapter->sampler_minmax || !adapter->format_properties || t->shadow || !t->texture ||
+        t->sampler.reduction > 2 || t->sampler.compare_mode)
+        return false;
+    VkFormatProperties props = {0};
+    const VkFormat format = t->view_format ? t->view_format : t->texture->format;
+    adapter->format_properties(adapter->physical, format, &props);
+    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT))
+        return false;
+    NvnFrontSamplerInfo base = t->sampler;
+    base.reduction = 0;
+    if (!generic_sampler(&base, false, sampler))
+        return false;
+    *mode = (VkSamplerReductionModeCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+        .reductionMode = t->sampler.reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX,
+    };
+    sampler->pNext = mode;
+    return true;
+}
+
+static VkResult generic_descriptors(PokopiaVkAdapter *adapter, VkDevice device, const DrawFunctions *fn, const PokopiaGenericDraw *draw,
                                     GenericWork *work)
 {
     GenericLayoutKey layout_key;
@@ -1665,7 +1699,8 @@ static VkResult generic_descriptors(VkDevice device, const DrawFunctions *fn, co
             continue;
         }
         VkSamplerCreateInfo sampler;
-        if (!generic_sampler(&t->sampler, t->shadow, &sampler))
+        VkSamplerReductionModeCreateInfo mode;
+        if (!generic_texture_sampler(adapter, t, &sampler, &mode))
             GENERIC_REJECT("texture %u sampler cmp=%u reduction=%u min=%u", i, (unsigned)t->sampler.compare_mode,
                            (unsigned)t->sampler.reduction, (unsigned)t->sampler.min_filter);
         work->samplers[i] = generic_cached_sampler(device, fn, &sampler);
@@ -2371,7 +2406,7 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
     result = generic_upload(adapter, &fn, draw, &work);
     GENERIC_PHASE(1);
     if (result == VK_SUCCESS)
-        result = generic_descriptors(device, &fn, draw, &work);
+        result = generic_descriptors(adapter, device, &fn, draw, &work);
     GENERIC_PHASE(2);
     if (result == VK_SUCCESS)
         result = generic_pipeline(adapter, &fn, draw, &work);
@@ -2930,7 +2965,8 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
                 continue;
             }
             VkSamplerCreateInfo sampler;
-            if (!generic_sampler(&t->sampler, t->shadow, &sampler)) {
+            VkSamplerReductionModeCreateInfo mode;
+            if (!generic_texture_sampler(adapter, t, &sampler, &mode)) {
                 snprintf(pokopia_generic_reject, sizeof pokopia_generic_reject, "compute texture %u sampler", i);
                 result = VK_ERROR_FORMAT_NOT_SUPPORTED;
                 break;

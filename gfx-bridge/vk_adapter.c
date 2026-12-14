@@ -1492,6 +1492,8 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
         enabled_13.dynamicRendering = available_13.dynamicRendering;
         enabled_13.synchronization2 = available_13.synchronization2;
         enabled_12.timelineSemaphore = available_12.timelineSemaphore;
+        enabled_12.samplerFilterMinmax = available_12.samplerFilterMinmax;
+        adapter->sampler_minmax = enabled_12.samplerFilterMinmax != 0;
         enabled_11.shaderDrawParameters = available_11.shaderDrawParameters;
         /* The LUT vertex stages write Layer and their fragment stages read it
          * using the SPIR-V Geometry capability. Neither needs a geometry stage. */
