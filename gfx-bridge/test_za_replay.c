@@ -7,6 +7,7 @@
 #include "nvn_replay.c"
 
 static bool reject_charge;
+uint64_t (*pokopia_now_ns)(void);
 
 bool nvn_front_get_command_buffer(NvnFront *front, uint64_t address, NvnFrontCommandBufferInfo *out)
 {
@@ -23,6 +24,41 @@ bool nvn_front_charge_command_memory(NvnFront *front, uint64_t address, size_t c
     (void)commands;
     (void)controls;
     return !reject_charge;
+}
+
+static void test_recording_storage(void)
+{
+    NvnReplay *r = calloc(1, sizeof *r);
+    assert(r);
+    r->next_handle = FIRST_LIST_HANDLE;
+    uint64_t x[32] = {123};
+    assert(begin_recording(r, x[0]) == NVN_FRONT_HANDLED);
+    Recording *first = r->recordings;
+    uint64_t value = UINT64_C(0x200000a55a);
+    assert(append_payload(r, first, OP_TIMESTAMP, &value, sizeof value));
+    first->scissor_set = true;
+    reject_charge = true;
+    assert(end_recording(r, x) == NVN_FRONT_BOUNDARY);
+    assert(r->recordings == first && !r->spare_count && !r->lists);
+    reject_charge = false;
+    assert(end_recording(r, x) == NVN_FRONT_HANDLED);
+    RecordedList *small = find_list(r, x[0]);
+    assert(small && small->operations == (uint8_t *)(small + 1));
+    assert(small->capacity == small->used && small->bytes == sizeof *small + small->used);
+    x[0] = 123;
+    assert(begin_recording(r, x[0]) == NVN_FRONT_HANDLED);
+    assert(r->recordings == first && !first->scissor_set && !first->count && !first->stream);
+    for (unsigned i = 0; i < 1024; ++i)
+        assert(append_payload(r, first, OP_TIMESTAMP, &value, sizeof value));
+    uint8_t *large = first->stream;
+    assert(end_recording(r, x) == NVN_FRONT_HANDLED);
+    assert(find_list(r, x[0])->operations == large);
+    size_t offset = 0, size = 0;
+    OperationKind kind;
+    const uint8_t *data = next_payload(small, &offset, &kind, &size);
+    assert(data && kind == OP_TIMESTAMP && size == sizeof value && !memcmp(data, &value, size));
+    assert(r->list_bytes == small->bytes + sizeof *small + r->lists->capacity);
+    nvn_replay_destroy(r);
 }
 
 static void test_draw_encoding(void)
@@ -525,6 +561,7 @@ int main(void)
     test_stream_bounds();
     test_scissor_bounds();
     test_draw_encoding();
+    test_recording_storage();
     test_pass_state();
     test_uniform_retry();
     test_ordered_textures();

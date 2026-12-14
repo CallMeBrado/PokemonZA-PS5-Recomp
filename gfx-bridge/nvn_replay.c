@@ -452,6 +452,9 @@ struct NvnReplay {
     ReplayDispatchEntry dispatch_cache[256];
     NvnReplayConfig config;
     Recording *recordings;
+    /* The three encoders open hundreds of short lists per frame. */
+    Recording *spare_recordings[8];
+    unsigned spare_count;
     RecordedList *lists;
     NvnReplayMemoryRequest memory_request;
     uint64_t next_handle;
@@ -586,7 +589,8 @@ static void remove_list(NvnReplay *replay, RecordedList **link)
     unindex_list(replay, list);
     replay->list_bytes -= list->bytes;
     --replay->list_count;
-    stream_release(list->operations, list->capacity);
+    if (list->operations != (uint8_t *)(list + 1))
+        stream_release(list->operations, list->capacity);
     nvn_replay_cached_list_bytes = replay->list_bytes;
     nvn_replay_cached_lists = replay->list_count;
     free(list);
@@ -731,6 +735,8 @@ void nvn_replay_destroy(NvnReplay *replay)
         remove_recording(&replay->recordings);
     while (replay->lists)
         remove_list(replay, &replay->lists);
+    while (replay->spare_count)
+        free(replay->spare_recordings[--replay->spare_count]);
     free(replay);
 }
 
@@ -818,7 +824,13 @@ static NvnFrontReplyKind begin_recording(NvnReplay *replay, uint64_t encoder)
         return NVN_FRONT_INVALID_GUEST;
     if (!command.command_size || !command.control_size)
         return NVN_FRONT_BOUNDARY;
-    Recording *recording = calloc(1, sizeof *recording);
+    Recording *recording;
+    if (replay->spare_count) {
+        recording = replay->spare_recordings[--replay->spare_count];
+        memset(recording, 0, sizeof *recording);
+    } else {
+        recording = calloc(1, sizeof *recording);
+    }
     if (!recording)
         return NVN_FRONT_BOUNDARY;
     if (!charge_memory(replay, encoder, 0, 16)) {
@@ -5506,12 +5518,21 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     if (replay->next_handle > UINT64_MAX - 8)
         { nvn_replay_boundary_reason = "end recording: handle space exhausted"; return NVN_FRONT_BOUNDARY; }
 
-    const size_t bytes = sizeof(RecordedList) + (recording->used < recording->capacity / 4 || recording->capacity <= 4096
-                                                     ? recording->used : recording->capacity);
+    /* Put compact operations directly after the list header. A large
+     * recording keeps its original stream, with no extra copy. */
+    bool compact = recording->stream && recording->capacity > 4096 && recording->used < recording->capacity / 4;
+    if (recording->capacity > SIZE_MAX - sizeof(RecordedList))
+        return NVN_FRONT_BOUNDARY;
+    _Static_assert(sizeof(RecordedList) % _Alignof(Draw) == 0, "inline draw alignment");
     const uint64_t t_trim = replay_now_ns();
     trim_lists(replay);
     const uint64_t t_trimmed = replay_now_ns();
-    RecordedList *list = malloc(sizeof *list);
+    RecordedList *list = malloc(sizeof *list + (compact ? recording->used : 0));
+    if (!list && compact) {
+        /* Still allow the list to take ownership of the original stream. */
+        compact = false;
+        list = malloc(sizeof *list);
+    }
     if (!list) {
         evict_lists_for_heap(replay);
         list = malloc(sizeof *list);
@@ -5529,17 +5550,14 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     size_t capacity = recording->capacity; /* R78: kept whole for reuse */
     recording->stream = NULL;
     recording->capacity = 0;
-    /* Z-A: the game keeps ~150k small lists (most well under 1 KiB) in streams of at least 16 KiB: GBs of heap.
-     * A mostly empty stream is copied into an exact-size buffer and goes back to the pool. */
-    if (operations && capacity > 4096 && recording->used < capacity / 4) {
-        uint8_t *exact = malloc(recording->used ? recording->used : 1);
-        if (exact) {
-            memcpy(exact, operations, recording->used);
-            stream_release(operations, capacity);
-            operations = exact;
-            capacity = recording->used;
-        }
+    if (compact) {
+        uint8_t *inline_data = (uint8_t *)(list + 1);
+        memcpy(inline_data, operations, recording->used);
+        stream_release(operations, capacity);
+        operations = inline_data;
+        capacity = recording->used;
     }
+    const size_t bytes = sizeof *list + capacity;
     *list = (RecordedList){ .next = replay->lists, .device = recording->device,
         .handle = replay->next_handle, .count = recording->count, .bytes = bytes,
         .aligned_draws = recording->aligned_draws,
@@ -5548,7 +5566,11 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     ++replay->list_count;
     nvn_replay_cached_list_bytes = replay->list_bytes;
     nvn_replay_cached_lists = replay->list_count;
-    remove_recording(link);
+    *link = recording->next;
+    if (replay->spare_count < sizeof replay->spare_recordings / sizeof *replay->spare_recordings)
+        replay->spare_recordings[replay->spare_count++] = recording;
+    else
+        free(recording);
     list->pprev = &replay->lists;
     if (replay->lists)
         replay->lists->pprev = &list->next;
