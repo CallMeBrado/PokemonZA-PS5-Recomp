@@ -226,6 +226,7 @@ static PokopiaVkAdapter graphics;
 static ZaPipelineCache pipeline_cache;
 #endif
 static NvnFront *nvn;
+static uint64_t first_graphics_target;
 static NvnWindowBridge *windows;
 static NvnReplay *replay;
 static PokopiaLiveTextureUpload texture_upload;
@@ -8550,7 +8551,7 @@ void call_indirect(Ctx *context, uint64_t address)
 {
 #ifdef POKOPIA_BOOT_PROBE
 #ifdef POKOPIA_GFX
-    if (dispatch_graphics(context, address))
+    if ((!address || address >= first_graphics_target) && dispatch_graphics(context, address))
         return;
 #endif
 #ifdef POKOPIA_BOOT_GAME
@@ -9243,6 +9244,20 @@ int pokopia_guest_probe(FILE *log)
         .get_integer = nvn_device_integer,
     };
     nvn = nvn_front_create(&nvn_config);
+    /* Game virtual calls below all configured entry points cannot reach
+     * either adapter. Keep the full check for legacy offset-based SDKs. */
+    if (nvn && nvn_config.bootstrap) {
+        uint64_t first = NVN_FRONT_DEFAULT_THUNK_BASE;
+        const uint64_t sdk_calls[] = { POKOPIA_NV_INITIALIZE, POKOPIA_NV_INITIALIZE_DEFAULT,
+            POKOPIA_NV_INITIALIZE_DEVTOOLS, nvn_config.bootstrap, nvn_config.bootstrap_internal };
+        for (size_t i = 0; i < sizeof sdk_calls / sizeof *sdk_calls; ++i)
+            if (sdk_calls[i] && sdk_calls[i] < first)
+                first = sdk_calls[i];
+        for (size_t i = 0; i < VI_ADAPTER_CALL_COUNT; ++i)
+            if (vi_config.calls[i] && vi_config.calls[i] < first)
+                first = vi_config.calls[i];
+        first_graphics_target = first;
+    }
     texture_upload = (PokopiaLiveTextureUpload){
         .front = nvn, .adapter = &graphics, .read_guest = read_guest, .write_guest = write_guest,
         .log = probe_log,
@@ -9344,6 +9359,7 @@ done:
     if (nvn) {
         nvn_front_destroy(nvn);
         nvn = NULL;
+        first_graphics_target = 0;
     }
     nvn_shader_cache_close(shaders);
     shaders = NULL;

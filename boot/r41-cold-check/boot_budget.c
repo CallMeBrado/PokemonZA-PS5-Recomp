@@ -512,14 +512,16 @@ bool pokopia_boot_svc(Ctx *cpu, uint32_t number, FILE *log)
 }
 
 #ifdef POKOPIA_TARGET_LOOKUP_CACHE
-enum { TARGET_CACHE_SLOTS = 2048 };
+/* Three workers share the city's virtual call targets. A 2K table
+ * repeatedly sent them back through a full module binary search. */
+enum { TARGET_CACHE_SLOTS = 32768 };
 /* Module function tables have process lifetime. A single atomic pointer
  * publishes the address and its target together, even on a slot collision. */
 _Alignas(64) static _Atomic(const FnEntry *) target_cache[TARGET_CACHE_SLOTS];
 
 static size_t target_cache_slot(uint64_t address)
 {
-    return ((address >> 2) ^ (address >> 15)) & (TARGET_CACHE_SLOTS - 1);
+    return ((address >> 2) ^ (address >> 17) ^ (address >> 32)) & (TARGET_CACHE_SLOTS - 1);
 }
 #endif
 
