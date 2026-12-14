@@ -271,6 +271,7 @@ typedef struct Recording {
      * stopped when one long recording failed to double that array. */
     uint8_t *stream;
     size_t count, used, capacity, last_size;
+    bool aligned_draws;
     bool command_segment;
 } Recording;
 
@@ -286,6 +287,7 @@ typedef struct RecordedList {
     uint8_t *operations;
     uint16_t uses; /* references from other command lists, saturates at two */
     bool scene_list; /* recorded during a large burst between queue submits */
+    bool aligned_draws; /* stream contains a native, unpacked Draw */
     unsigned pinned; /* R76: executing; never evicted or freed meanwhile */
     size_t capacity, used; /* allocated and initialized operation bytes */
 } RecordedList;
@@ -942,16 +944,11 @@ static const uint8_t *next_payload(const RecordedList *list, size_t *offset, Ope
     return data;
 }
 
-static bool append_payload(NvnReplay *replay, Recording *recording, OperationKind kind, const void *data, size_t payload)
+static bool reserve_payload(NvnReplay *replay, Recording *recording, size_t need)
 {
-    /* A detached or invalid stream must never pass an unsigned free-space
-     * check. Alignment and the kind byte need at most eight more bytes. */
-    if (!data || !payload || recording->used > recording->capacity ||
-        (!recording->stream && (recording->used || recording->capacity)) ||
-        recording->used > SIZE_MAX - 8 || payload > SIZE_MAX - recording->used - 8)
+    if (recording->used > recording->capacity || need > SIZE_MAX - recording->used ||
+        (!recording->stream && (recording->used || recording->capacity)))
         return false;
-    const size_t data_offset = operation_data_offset(recording->used, kind);
-    const size_t need = data_offset - recording->used + payload;
     if (!recording->stream) {
         size_t pooled = 0;
         uint8_t *data = stream_take(need, &pooled);
@@ -982,11 +979,40 @@ static bool append_payload(NvnReplay *replay, Recording *recording, OperationKin
         recording->stream = stream;
         recording->capacity = capacity;
     }
+    return true;
+}
+
+static bool append_payload(NvnReplay *replay, Recording *recording, OperationKind kind, const void *data, size_t payload)
+{
+    if (!data || !payload || recording->used > SIZE_MAX - 8 || payload > SIZE_MAX - recording->used - 8)
+        return false;
+    const size_t data_offset = operation_data_offset(recording->used, kind);
+    const size_t need = data_offset - recording->used + payload;
+    if (!reserve_payload(replay, recording, need))
+        return false;
+    if (kind == OP_DRAW)
+        recording->aligned_draws = true;
     recording->stream[recording->used] = (uint8_t)kind;
     memcpy(recording->stream + data_offset, data, payload);
     recording->used += need;
     recording->last_size = need;
     ++recording->count;
+    return true;
+}
+
+/* A sealed host stream with only byte-packed payloads is position
+ * independent. Copy it once, including nested lists, and still validate it
+ * in run_list before submitting. Raw draws need offset-dependent padding. */
+static bool append_packed_list(NvnReplay *replay, Recording *r, const RecordedList *list)
+{
+    if (list->aligned_draws || !list->operations || list->used > list->capacity ||
+        !list->count || list->count > list->used || list->count > SIZE_MAX - r->count ||
+        !reserve_payload(replay, r, list->used))
+        return false;
+    memcpy(r->stream + r->used, list->operations, list->used);
+    r->used += list->used;
+    r->count += list->count;
+    r->last_size = 0; /* CallCommands charges its segment before appending. */
     return true;
 }
 
@@ -5489,6 +5515,7 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     }
     *list = (RecordedList){ .next = replay->lists, .device = recording->device,
         .handle = replay->next_handle, .count = recording->count, .bytes = bytes,
+        .aligned_draws = recording->aligned_draws,
         .last_use = ++replay->use_clock, .operations = operations, .capacity = capacity, .used = recording->used };
     replay->list_bytes += bytes;
     ++replay->list_count;
@@ -5629,6 +5656,13 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32], 
     }
     for (size_t h = 0; complete && h < retained; ++h) {
         const RecordedList *list = batch[h];
+        if (list->count && !list->aligned_draws) {
+            if (!append_packed_list(replay, recording, list)) {
+                complete = false;
+                nvn_replay_boundary_reason = "CallCommands: invalid or oversized packed list";
+            }
+            continue;
+        }
         size_t offset = 0;
         for (size_t i = 0; i < list->count; ++i) {
             OperationKind kind;

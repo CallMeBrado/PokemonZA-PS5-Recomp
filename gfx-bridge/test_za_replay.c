@@ -192,6 +192,44 @@ static void test_scissor_bounds(void)
     assert(!r.extent.width && !r.extent.height);
 }
 
+static void test_packed_lists(void)
+{
+    uint8_t a[8192], b[16384];
+    Recording source = {.stream = a, .capacity = sizeof a};
+    Recording dest = {.stream = b, .capacity = sizeof b};
+    uint32_t mask = 0xcd;
+    Operation op = {.kind = OP_DRAW, .data.draw = {.generic = true, .target = 84}};
+    assert(append_payload(NULL, &source, OP_PASS_MASK, &mask, sizeof mask));
+    assert(append_operation(NULL, &source, &op) && !source.aligned_draws);
+    RecordedList list = {.operations = a, .used = source.used, .capacity = source.capacity, .count = source.count};
+    assert(append_payload(NULL, &dest, OP_PASS_MASK, &mask, sizeof mask));
+    assert(append_packed_list(NULL, &dest, &list));
+    assert(append_packed_list(NULL, &dest, &list));
+    assert(dest.count == 5 && dest.used == 5 + 2 * list.used);
+    RecordedList outer = {.operations = b, .used = dest.used, .capacity = dest.capacity, .count = dest.count};
+    size_t pos = 0, bytes = 0;
+    for (size_t i = 0; i < outer.count; ++i) {
+        OperationKind kind;
+        const uint8_t *data = next_payload(&outer, &pos, &kind, &bytes);
+        assert(data);
+        if (i == 2 || i == 4) {
+            Draw decoded;
+            assert(kind == OP_PACKED_DRAW && unpack_draw(&decoded, data, bytes));
+            assert(decoded.generic && decoded.target == 84);
+        } else {
+            assert(kind == OP_PASS_MASK && bytes == sizeof mask && !memcmp(data, &mask, bytes));
+        }
+    }
+    assert(pos == outer.used);
+    assert(append_payload(NULL, &source, OP_DRAW, &op.data.draw, sizeof(Draw)));
+    list.aligned_draws = source.aligned_draws;
+    assert(list.aligned_draws && !append_packed_list(NULL, &dest, &list));
+    list.aligned_draws = false;
+    list.capacity = list.used - 1;
+    assert(!append_packed_list(NULL, &dest, &list));
+    assert(dest.count == 5 && dest.used == pos);
+}
+
 static void test_stream_bounds(void)
 {
     uint8_t bytes[16] = {0};
@@ -466,6 +504,7 @@ int main(void)
     test_cube_placeholder();
     test_narration_inputs();
     test_sampled_aspects();
+    test_packed_lists();
     test_stream_bounds();
     test_scissor_bounds();
     test_draw_encoding();
