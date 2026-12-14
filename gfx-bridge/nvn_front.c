@@ -2824,7 +2824,7 @@ bool nvn_front_may_own(const NvnFront *front, uint64_t pc)
  * passed in (builders and state objects). They never touch the front's object
  * lists, so the loader may run them without its global lock. Audited handlers:
  * device_builder, set/get_pool_builder, set/get_buffer_builder,
- * set_texture_builder, set_sampler_builder, vertex_attrib_state,
+ * set_texture_builder, set_texture_view, set_sampler_builder, vertex_attrib_state,
  * vertex_stream_state, color_state, channel_mask_state, polygon_state,
  * depth_stencil_state, blend_state, multisample_state. texture_query is
  * excluded (find_object). Anything not listed keeps the locked path. */
@@ -2845,6 +2845,9 @@ static bool pure_offset(uint32_t offset)
     case TEXTURE_BUILDER_SET_SAMPLES: case TEXTURE_BUILDER_SET_SWIZZLE: case TEXTURE_BUILDER_SET_DEPTH_STENCIL:
     case TEXTURE_BUILDER_SET_STORAGE: case TEXTURE_BUILDER_SET_GL_NAME: case TEXTURE_BUILDER_SET_STRIDE:
     case TEXTURE_BUILDER_SET_PACKAGED_DATA: case TEXTURE_BUILDER_SET_PACKAGED_LAYOUT:
+    case TEXTURE_VIEW_SET_DEFAULTS: case TEXTURE_VIEW_SET_LEVELS: case TEXTURE_VIEW_SET_LAYERS:
+    case TEXTURE_VIEW_SET_FORMAT: case TEXTURE_VIEW_SET_SWIZZLE: case TEXTURE_VIEW_SET_DEPTH_STENCIL:
+    case TEXTURE_VIEW_SET_TARGET:
     case SAMPLER_BUILDER_SET_DEVICE: case SAMPLER_BUILDER_DEFAULTS: case SAMPLER_BUILDER_SET_FILTER:
     case SAMPLER_BUILDER_SET_WRAP: case SAMPLER_BUILDER_SET_LOD_CLAMP: case SAMPLER_BUILDER_SET_LOD_BIAS:
     case SAMPLER_BUILDER_SET_COMPARE: case SAMPLER_BUILDER_SET_BORDER: case SAMPLER_BUILDER_SET_BORDER_I:
@@ -2881,10 +2884,15 @@ bool nvn_front_is_shared_call(const NvnFront *front, uint64_t pc)
     if (!proc)
         return false;
     switch (proc->sdk_offset) {
+    /* Queries read the immutable device limits and guest counter data. */
+    case DEVICE_GET_INTEGER: case 0x5D68D0:
     case DEVICE_GET_IMAGE_HANDLE: case DEVICE_GET_SEPARATE_SAMPLER_HANDLE: case DEVICE_GET_SEPARATE_TEXTURE_HANDLE:
     case DEVICE_GET_TEXEL_FETCH_HANDLE: case DEVICE_GET_TEXTURE_HANDLE:
     case POOL_MAP: case POOL_FLUSH: case POOL_INVALIDATE: case POOL_GET_BUFFER_ADDRESS: case POOL_GET_SIZE:
     case POOL_GET_FLAGS:
+    /* Replay resolves ranges through the pool index. Only front calls
+     * under the recording lock touch the buffer map or its references. */
+    case BUFFER_INITIALIZE: case BUFFER_FINALIZE:
     case BUFFER_MAP: case BUFFER_GET_ADDRESS: case BUFFER_FLUSH: case BUFFER_INVALIDATE: case BUFFER_GET_POOL:
     case BUFFER_GET_OFFSET: case BUFFER_GET_SIZE:
     case TEXTURE_GET_FLAGS: case TEXTURE_GET_TARGET: case TEXTURE_GET_WIDTH: case TEXTURE_GET_HEIGHT:

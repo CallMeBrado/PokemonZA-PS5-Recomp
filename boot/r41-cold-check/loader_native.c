@@ -6266,8 +6266,10 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
                       (replay_worker_running && !(pokopia_debug_flags & 16) &&
                        (!strcmp(call_name, "nvnWindowAcquireTexture") ||
                         !strcmp(call_name, "nvnQueueAcquireTexture"))) ||
-                      /* R80: window getters (t1 waited ~1.2 s a window behind the worker) */
-                      !strcmp(call_name, "nvnWindowGetPresentInterval") || !strcmp(call_name, "nvnWindowGetCrop");
+                      /* The worker snapshots the window under rec_lock. Updating
+                       * its crop and interval needs no Vulkan or queue access. */
+                      !strcmp(call_name, "nvnWindowGetPresentInterval") || !strcmp(call_name, "nvnWindowGetCrop") ||
+                      !strcmp(call_name, "nvnWindowSetPresentInterval") || !strcmp(call_name, "nvnWindowSetCrop");
     /* Graphics before recording, so a thread waiting out the worker does not
      * hold up the recording threads meanwhile. */
     if (!record_only) {
