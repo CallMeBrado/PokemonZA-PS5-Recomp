@@ -286,7 +286,11 @@ bool pokopia_boot_init(FILE *log, uint64_t mapped_bytes)
         fputs("FAIL guest mappings exceed the measured memory budget\n", log);
         return false;
     }
-    guest_startup_reserve = guest_heap.budget > (UINT64_C(1) << 30) ? UINT64_C(768) << 20 : 0;
+    /* The platform at Gare de Lumiose needs more transient mappings after
+     * the train sequence. Keep 1.5 GiB for scenes on large heaps without
+     * raising the physical limit or reducing the graphics reservation. */
+    guest_startup_reserve = guest_heap.budget >= (UINT64_C(6) << 30) ? UINT64_C(1536) << 20 :
+                            guest_heap.budget > (UINT64_C(1) << 30) ? UINT64_C(768) << 20 : 0;
     update_guest_memory();
 
 #ifdef _WIN32
