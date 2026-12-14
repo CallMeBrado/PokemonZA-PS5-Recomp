@@ -53,6 +53,23 @@ enum { STENCIL_VALUE_MASK, STENCIL_WRITE_MASK, STENCIL_REFERENCE, STENCIL_VALUE_
 /* R61: what the general draw path keeps beyond the pinned path's snapshot. */
 enum { GENERIC_UNIFORM_SLOTS = 14,   /* Z-A: uniform slots up to 13 (c[16]) */ GENERIC_VERTEX_TEXTURES = TEXTURE_SLOTS, GENERIC_STREAM_SLOTS = 8, GENERIC_ATTRIBUTE_SLOTS = 16 };
 
+/* Only state values decoded by the front end, never guest pointers. A
+ * zero mask is a real setter and must be distinguishable from no setter. */
+typedef struct { uint8_t blend_mask, unsupported; } PassColor;
+typedef struct { uint8_t test, write, func; } PassDepth;
+typedef struct {
+    uint8_t target, src_rgb, dst_rgb, src_alpha, dst_alpha, rgb_equation, alpha_equation;
+} PassBlend;
+
+typedef struct {
+    PassColor color;
+    PassDepth depth;
+    uint32_t masks;
+    bool color_set, depth_set, masks_set;
+    uint8_t blend_set;
+    PassBlend blend[8];
+} PassRaster;
+
 typedef struct {
     uint64_t target, depth_target, program[2], texture_pool, sampler_pool;
     uint64_t fragment_textures[TEXTURE_SLOTS];
@@ -80,6 +97,10 @@ typedef struct {
     bool depth_bias; /* R73: polygon offset on filled polygons */
     float depth_bias_values[2];
     uint32_t color_write_masks;
+    bool unsupported_color;
+    /* Only populated on the execution copy. Other slots retain their own
+     * blend factors when the caller subsequently changes slot zero. */
+    PassBlend more_blends[7];
 } Draw;
 
 typedef struct {
@@ -134,6 +155,7 @@ typedef struct {
 } UniformBinding;
 
 typedef struct {
+    PassRaster raster;
     PassTargets targets;
     float viewport[4], depth_range[2];
     int32_t scissor[4];
@@ -145,7 +167,8 @@ typedef struct {
 
 typedef enum {
     OP_COPY, OP_CLEAR, OP_DEPTH_CLEAR, OP_DRAW, OP_DISPATCH, OP_SYNC, OP_TIMESTAMP, OP_COPY_TEXTURE,
-    OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE, OP_UNIFORM, OP_PACKED_DRAW,
+    OP_COPY_TO_BUFFER, OP_TARGETS, OP_VIEWPORT, OP_SCISSOR,
+    OP_PASS_COLOR, OP_PASS_MASK, OP_PASS_BLEND, OP_PASS_DEPTH, OP_DEPTH_RANGE, OP_UNIFORM, OP_PACKED_DRAW,
 } OperationKind;
 
 typedef struct {
@@ -160,6 +183,10 @@ typedef struct {
         uint64_t timestamp_address;
         TextureCopy copy_texture;
         TextureBufferCopy copy_to_buffer;
+        PassColor color;
+        uint32_t masks;
+        PassBlend blend;
+        PassDepth depth;
         PassTargets targets;
         UniformBinding binding;
         float viewport[4], depth_range[2];
@@ -293,6 +320,10 @@ static size_t operation_payload_size(OperationKind kind)
         [OP_TARGETS] = sizeof(PassTargets),
         [OP_VIEWPORT] = sizeof(float[4]),
         [OP_SCISSOR] = sizeof(int32_t[4]),
+        [OP_PASS_COLOR] = sizeof(PassColor),
+        [OP_PASS_MASK] = sizeof(uint32_t),
+        [OP_PASS_BLEND] = sizeof(PassBlend),
+        [OP_PASS_DEPTH] = sizeof(PassDepth),
         [OP_DEPTH_RANGE] = sizeof(float[2]),
         [OP_UNIFORM] = sizeof(UniformBinding),
     };
@@ -1746,7 +1777,10 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         if (!r || !nvn_front_read_color(front, x[1], &state))
             return NVN_FRONT_INVALID_GUEST;
         const size_t bytes = (state.logic_op == 3 ? 8 : 12) + (state.alpha_func == 8 ? 4 : 8);
-        if (!charge_recording(replay, r, bytes, 0))
+        const Operation op = {.kind = OP_PASS_COLOR, .data.color = {
+            (uint8_t)state.blend_mask, state.logic_op != 3 || state.alpha_func != 8,
+        }};
+        if (append_metered(replay, r, &op, bytes, 0) != NVN_FRONT_HANDLED)
             return NVN_FRONT_BOUNDARY;
         r->blend_enable = (state.blend_mask & 1) != 0;
         r->blend_mask = state.blend_mask;
@@ -1760,7 +1794,8 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         uint32_t masks;
         if (!r || !nvn_front_read_channel_masks(front, x[1], &masks))
             return NVN_FRONT_INVALID_GUEST;
-        if (!charge_recording(replay, r, 20, 0))
+        const Operation op = {.kind = OP_PASS_MASK, .data.masks = masks};
+        if (append_metered(replay, r, &op, 20, 0) != NVN_FRONT_HANDLED)
             return NVN_FRONT_BOUNDARY;
         r->color_write_mask = masks & 15;
         r->color_write_masks = masks;
@@ -1794,7 +1829,10 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         if (!r || !nvn_front_read_depth_stencil(front, x[1], &state))
             return NVN_FRONT_INVALID_GUEST;
         const size_t bytes = (state.depth_test ? 12 : 4) + (state.stencil_test ? 8 : 4);
-        if (!charge_recording(replay, r, bytes, 0))
+        const Operation op = {.kind = OP_PASS_DEPTH, .data.depth = {
+            state.depth_test, state.depth_write, (uint8_t)state.depth_func,
+        }};
+        if (append_metered(replay, r, &op, bytes, 0) != NVN_FRONT_HANDLED)
             return NVN_FRONT_BOUNDARY;
         r->depth_test = state.depth_test;
         r->depth_write = state.depth_write;
@@ -1822,7 +1860,13 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         NvnFrontBlendInfo state;
         if (!r || !nvn_front_read_blend(front, x[1], &state))
             return NVN_FRONT_INVALID_GUEST;
-        if (state.advanced_mode || !charge_recording(replay, r, 40, 0))
+        const Operation op = {.kind = OP_PASS_BLEND, .data.blend = {
+            (uint8_t)state.target, (uint8_t)state.src_rgb, (uint8_t)state.dst_rgb,
+            (uint8_t)state.src_alpha, (uint8_t)state.dst_alpha,
+            (uint8_t)state.rgb_equation, (uint8_t)state.alpha_equation,
+        }};
+        if (state.advanced_mode || state.target >= COLOR_TARGETS ||
+            append_metered(replay, r, &op, 40, 0) != NVN_FRONT_HANDLED)
             return NVN_FRONT_BOUNDARY;
         if (!state.target) {
             r->blend = replay->inherit.blend = state;
@@ -2754,8 +2798,6 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         has_color |= r->targets[i] != 0;
     if ((r->raster_bound & 15) != 15)
         { note_skip("general record: colour, mask, polygon or depth state never bound"); return NVN_FRONT_BOUNDARY; }
-    if (r->unsupported_color)
-        { note_skip("general record: logic op or alpha test enabled"); return NVN_FRONT_BOUNDARY; }
     if (r->unsupported_polygon || r->polygon_mode != 2)
         { note_skip("general record: non-fill polygon mode"); return NVN_FRONT_BOUNDARY; }
     if (r->unsupported_multisample)
@@ -2773,6 +2815,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         draw->more_targets[i - 1] = r->targets[i];
     draw->blend_mask = (uint8_t)r->blend_mask;
     draw->color_write_masks = r->color_write_masks;
+    draw->unsupported_color = r->unsupported_color;
     draw->depth_bias = r->polygon_offset_fill && (r->polygon_offset[0] != 0.0f || r->polygon_offset[1] != 0.0f);
     draw->depth_bias_values[0] = r->polygon_offset[0];
     draw->depth_bias_values[1] = r->polygon_offset[1];
@@ -3175,6 +3218,15 @@ static bool resolve_fragment_sample(NvnFront *front, uint64_t device, const Draw
 
 /* R61: NVN blend, compare and face enums to Vulkan. NVN BlendFunc: ZERO 1, ONE 2,
  * SRC_COLOR 3 ... SRC_ALPHA_SATURATE 11, SRC1_* 16-19, CONSTANT_* 97-100. */
+static NvnFrontBlendInfo expand_pass_blend(PassBlend b)
+{
+    return (NvnFrontBlendInfo){
+        .target = b.target, .src_rgb = b.src_rgb, .dst_rgb = b.dst_rgb,
+        .src_alpha = b.src_alpha, .dst_alpha = b.dst_alpha,
+        .rgb_equation = b.rgb_equation, .alpha_equation = b.alpha_equation,
+    };
+}
+
 static bool generic_blend_factor(uint32_t nvn, VkBlendFactor *out)
 {
     static const VkBlendFactor basic[] = {
@@ -3723,6 +3775,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     const bool has_color = first < slots;
     if (!has_color && !record->depth_target && !record->feedback[0].address)
         GENERIC_SKIP("general draw: no usable attachment in current pass");
+    if (has_color && record->unsupported_color)
+        GENERIC_SKIP("general draw: logic op or alpha test enabled");
     if (has_color && !record->program[NVN_SHADER_FRAGMENT])
         GENERIC_SKIP("general draw: colour target without fragment program");
     if (!(record->state.viewport.width > 0) || !record->state.viewport.height ||
@@ -4065,23 +4119,28 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     draw.cull_mode = (VkCullModeFlags)(record->cull & 3); /* NVN Face NONE/FRONT/BACK/FRONT_AND_BACK */
     draw.front_face = state->front_face;
     draw.color_write_mask = state->color_write_mask;
-    draw.blend_enable = state->blend_enable ||
-        (record->target_count > 1 && (record->blend_mask & ((1u << record->target_count) - 1u)));
-    if (draw.blend_enable &&
-        (state->blend.advanced_mode || !generic_blend_factor(state->blend.src_rgb, &draw.src_rgb) ||
-         !generic_blend_factor(state->blend.dst_rgb, &draw.dst_rgb) ||
-         !generic_blend_factor(state->blend.src_alpha, &draw.src_alpha) ||
-         !generic_blend_factor(state->blend.dst_alpha, &draw.dst_alpha) ||
-         !generic_blend_op(state->blend.rgb_equation, &draw.rgb_op) ||
-         !generic_blend_op(state->blend.alpha_equation, &draw.alpha_op))) {
-        const NvnFrontBlendInfo *b = &state->blend;
-        if (execute && (replay_diagnostic(DIAG_BLEND, stages[1].hash, b->target) || tracing))
-            fprintf(tracing ? nvn_replay_trace_log : nvn_replay_error_log,
-                    "NVN blend miss fs=%s rt=%ux%u target=%u factors=%u/%u/%u/%u eq=%u/%u advanced=%u mask=%#x\n",
-                    stages[1].hash ? stages[1].hash : "-", state->extent.width, state->extent.height, b->target,
-                    b->src_rgb, b->dst_rgb, b->src_alpha, b->dst_alpha, b->rgb_equation, b->alpha_equation,
-                    b->advanced_mode, record->blend_mask);
-        GENERIC_SKIP("general draw: blend mode not mapped");
+    /* NVN enables blending per slot. Ignore empty attachments even if the
+     * previous pass left a blend bit set there. In particular, a depth-only
+     * draw has no fragment stage and never needs to resolve blend factors. */
+    for (unsigned i = 0; i < draw.color_count; ++i) {
+        if (!(draw.blend_mask & (1u << i)) || !(i ? draw.more_targets[i - 1] : draw.target))
+            continue;
+        const NvnFrontBlendInfo b = i && record->more_blends[i - 1].target == i ?
+            expand_pass_blend(record->more_blends[i - 1]) : state->blend;
+        PokopiaGenericBlend *out = &draw.blends[i];
+        if (b.advanced_mode || !generic_blend_factor(b.src_rgb, &out->src_rgb) ||
+            !generic_blend_factor(b.dst_rgb, &out->dst_rgb) || !generic_blend_factor(b.src_alpha, &out->src_alpha) ||
+            !generic_blend_factor(b.dst_alpha, &out->dst_alpha) || !generic_blend_op(b.rgb_equation, &out->rgb_op) ||
+            !generic_blend_op(b.alpha_equation, &out->alpha_op)) {
+            if (execute && (replay_diagnostic(DIAG_BLEND, stages[1].hash, i) || tracing))
+                fprintf(tracing ? nvn_replay_trace_log : nvn_replay_error_log,
+                        "NVN blend miss fs=%s rt=%ux%u target=%u factors=%u/%u/%u/%u eq=%u/%u advanced=%u mask=%#x\n",
+                        stages[1].hash ? stages[1].hash : "-", draw.extent.width, draw.extent.height, i,
+                        b.src_rgb, b.dst_rgb, b.src_alpha, b.dst_alpha, b.rgb_equation, b.alpha_equation,
+                        b.advanced_mode, draw.blend_mask);
+            GENERIC_SKIP("general draw: blend mode not mapped");
+        }
+        draw.blend_enable = true;
     }
     draw.depth_test = state->depth_test;
     draw.depth_write = state->depth_write;
@@ -5181,9 +5240,50 @@ static void update_pass(PassState *pass, OperationKind kind, const uint8_t *data
     } else if (kind == OP_SCISSOR) {
         memcpy(pass->scissor, data, sizeof pass->scissor);
         pass->scissor_set = true;
+    } else if (kind == OP_PASS_COLOR) {
+        memcpy(&pass->raster.color, data, sizeof pass->raster.color);
+        pass->raster.color_set = true;
+    } else if (kind == OP_PASS_MASK) {
+        memcpy(&pass->raster.masks, data, sizeof pass->raster.masks);
+        pass->raster.masks_set = true;
+    } else if (kind == OP_PASS_BLEND) {
+        PassBlend b;
+        memcpy(&b, data, sizeof b);
+        if (b.target < COLOR_TARGETS) {
+            pass->raster.blend[b.target] = b;
+            pass->raster.blend_set |= 1u << b.target;
+        }
+    } else if (kind == OP_PASS_DEPTH) {
+        memcpy(&pass->raster.depth, data, sizeof pass->raster.depth);
+        pass->raster.depth_set = true;
     } else if (kind == OP_DEPTH_RANGE) {
         memcpy(pass->depth_range, data, sizeof pass->depth_range);
         pass->depth_range_set = true;
+    }
+}
+
+/* Each setter replaces only its own state. Recorded values remain the
+ * fallback until a setter appears in this submit, including nested lists. */
+static void bind_raster_pass(const PassRaster *r, Draw *draw)
+{
+    if (r->masks_set) {
+        draw->color_write_masks = r->masks;
+        draw->state.color_write_mask = r->masks & 15u;
+    }
+    if (r->color_set) {
+        draw->blend_mask = r->color.blend_mask;
+        draw->state.blend_enable = (r->color.blend_mask & 1u) != 0;
+        draw->unsupported_color = r->color.unsupported != 0;
+    }
+    if (r->blend_set & 1u)
+        draw->state.blend = expand_pass_blend(r->blend[0]);
+    for (unsigned i = 1; i < COLOR_TARGETS; ++i)
+        if (r->blend_set & (1u << i))
+            draw->more_blends[i - 1] = r->blend[i];
+    if (r->depth_set) {
+        draw->state.depth_test = r->depth.test != 0;
+        draw->state.depth_write = r->depth.write != 0;
+        draw->depth_func = r->depth.func;
     }
 }
 
@@ -5218,6 +5318,7 @@ static void bind_pass(PassState *pass, Draw *draw)
         memcpy(draw->target_levels, t->levels, sizeof draw->target_levels);
         memcpy(draw->target_layers, t->layers, sizeof draw->target_layers);
     }
+    bind_raster_pass(&pass->raster, draw);
     if (draw->depth_target)
         ++pass->with_depth;
     VkViewport *v = &draw->state.viewport;

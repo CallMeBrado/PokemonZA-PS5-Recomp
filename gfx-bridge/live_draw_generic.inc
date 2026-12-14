@@ -123,8 +123,8 @@ typedef struct {
     uint32_t blend_enable, depth_test, depth_write, stencil_test, has_target, has_depth;
     uint32_t depth_bias; /* R73 */
     float depth_bias_factor, depth_bias_units;
-    VkBlendFactor factors[4];
-    VkBlendOp ops[2];
+    /* Only core blend factors (0..18) and ops (0..4) are mapped. */
+    uint8_t factors[8][4], ops[8][2];
     VkCompareOp depth_compare;
     VkStencilOpState stencil[2];
     VkFormat color_format, depth_format;
@@ -1704,14 +1704,6 @@ static void generic_key(const PokopiaGenericDraw *draw, GenericKey *key)
     key->front_face = draw->front_face;
     key->color_write_mask = draw->color_write_mask;
     key->blend_enable = draw->blend_enable;
-    if (draw->blend_enable) {
-        key->factors[0] = draw->src_rgb;
-        key->factors[1] = draw->dst_rgb;
-        key->factors[2] = draw->src_alpha;
-        key->factors[3] = draw->dst_alpha;
-        key->ops[0] = draw->rgb_op;
-        key->ops[1] = draw->alpha_op;
-    }
     key->color_format = draw->target ? draw->target->format : VK_FORMAT_UNDEFINED;
     PokopiaVkTexture *colors[8] = {0};
     key->color_count = generic_colors(draw, colors);
@@ -1719,7 +1711,16 @@ static void generic_key(const PokopiaGenericDraw *draw, GenericKey *key)
     for (uint32_t i = 0; i < key->color_count; ++i) {
         key->color_formats[i] = colors[i] ? colors[i]->format : VK_FORMAT_UNDEFINED;
         key->color_masks[i] = colors[i] ? generic_color_mask(draw, i) : 0;
-        key->blend_bits |= (colors[i] && generic_blend_on(draw, i)) ? 1u << i : 0u;
+        if (colors[i] && generic_blend_on(draw, i)) {
+            const PokopiaGenericBlend *b = &draw->blends[i];
+            key->blend_bits |= 1u << i;
+            key->factors[i][0] = (uint8_t)b->src_rgb;
+            key->factors[i][1] = (uint8_t)b->dst_rgb;
+            key->factors[i][2] = (uint8_t)b->src_alpha;
+            key->factors[i][3] = (uint8_t)b->dst_alpha;
+            key->ops[i][0] = (uint8_t)b->rgb_op;
+            key->ops[i][1] = (uint8_t)b->alpha_op;
+        }
     }
     key->has_depth = draw->depth_target != NULL;
     key->depth_bias = draw->depth_bias;
@@ -1812,9 +1813,9 @@ static VkResult generic_pipeline(VkDevice device, const DrawFunctions *fn, const
     for (uint32_t i = 0; i < key.color_count; ++i)
         attachments[i] = (VkPipelineColorBlendAttachmentState){
             .blendEnable = (key.blend_bits >> i) & 1u, .colorWriteMask = key.color_masks[i],
-            .srcColorBlendFactor = key.factors[0], .dstColorBlendFactor = key.factors[1],
-            .srcAlphaBlendFactor = key.factors[2], .dstAlphaBlendFactor = key.factors[3],
-            .colorBlendOp = key.ops[0], .alphaBlendOp = key.ops[1],
+            .srcColorBlendFactor = key.factors[i][0], .dstColorBlendFactor = key.factors[i][1],
+            .srcAlphaBlendFactor = key.factors[i][2], .dstAlphaBlendFactor = key.factors[i][3],
+            .colorBlendOp = key.ops[i][0], .alphaBlendOp = key.ops[i][1],
         };
     const VkPipelineColorBlendStateCreateInfo color = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,

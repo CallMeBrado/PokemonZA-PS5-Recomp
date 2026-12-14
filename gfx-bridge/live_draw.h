@@ -102,6 +102,11 @@ typedef struct {
 } PokopiaGenericTexture;
 
 typedef struct {
+    VkBlendFactor src_rgb, dst_rgb, src_alpha, dst_alpha;
+    VkBlendOp rgb_op, alpha_op;
+} PokopiaGenericBlend;
+
+typedef struct {
     PokopiaVkTexture *target, *depth_target;
     /* R63: color(i+1) for multiple render targets; NULL slots are unused.
      * color_count 0 or 1 means only target. color_write_masks packs 4 bits per
@@ -137,8 +142,7 @@ typedef struct {
     VkFrontFace front_face;
     VkColorComponentFlags color_write_mask;
     bool blend_enable, depth_test, depth_write, stencil_test;
-    VkBlendFactor src_rgb, dst_rgb, src_alpha, dst_alpha;
-    VkBlendOp rgb_op, alpha_op;
+    PokopiaGenericBlend blends[8];
     VkCompareOp depth_compare;
     VkStencilOpState stencil[2];
     uint32_t vertex_count, first_vertex, index_count, first_index;
