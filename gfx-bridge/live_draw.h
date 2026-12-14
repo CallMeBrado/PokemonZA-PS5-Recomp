@@ -59,17 +59,24 @@ VkResult pokopia_live_draw(PokopiaVkAdapter *adapter, const PokopiaLiveDraw *dra
 
 /* R61 general draw: any translated vertex/fragment pair, described by its
  * own resource bindings (Ryujinx's Vulkan scheme: set 0 uniform buffers with
- * binding 0 the support buffer, set 2 combined image samplers) and the
+ * binding 0 the support buffer, set 1 storage, set 2 combined image samplers) and the
  * recorded NVN state already converted to Vulkan terms. */
 enum {
     POKOPIA_GENERIC_UNIFORMS = 16, POKOPIA_GENERIC_TEXTURES = 40, /* R73: lit shaders bind up to 29 */
     POKOPIA_GENERIC_STREAMS = 8, POKOPIA_GENERIC_ATTRIBUTES = 16,
+    POKOPIA_GENERIC_STORAGE = 32, /* 16 per graphics stage */
 };
 
 typedef struct {
     uint32_t binding;
     PokopiaLiveDrawSpan data;
 } PokopiaGenericUniform;
+
+typedef struct {
+    uint32_t binding;
+    VkShaderStageFlags stage;
+    PokopiaLiveDrawSpan data; /* imported guest memory, including shader writes */
+} PokopiaDrawStorage;
 
 typedef struct {
     uint32_t binding;
@@ -103,6 +110,8 @@ typedef struct {
     PokopiaLiveDrawShader vertex_shader, fragment_shader;
     PokopiaGenericUniform uniforms[POKOPIA_GENERIC_UNIFORMS];
     uint32_t uniform_count;
+    PokopiaDrawStorage storage[POKOPIA_GENERIC_STORAGE];
+    uint32_t storage_count;
     PokopiaGenericTexture textures[POKOPIA_GENERIC_TEXTURES];
     uint32_t texture_count;
     VkVertexInputBindingDescription bindings[POKOPIA_GENERIC_STREAMS];

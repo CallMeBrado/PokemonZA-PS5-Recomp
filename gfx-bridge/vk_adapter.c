@@ -1271,9 +1271,12 @@ static bool select_device(PokopiaVkAdapter *adapter, PFN_vkGetInstanceProcAddr p
     memory(adapter->physical, &adapter->memory);
     VkPhysicalDeviceFeatures available;
     features(adapter->physical, &available);
+    adapter->features.robustBufferAccess = available.robustBufferAccess;
     adapter->features.imageCubeArray = available.imageCubeArray;
     adapter->features.samplerAnisotropy = available.samplerAnisotropy;
     adapter->features.shaderFloat64 = available.shaderFloat64;
+    adapter->features.vertexPipelineStoresAndAtomics = available.vertexPipelineStoresAndAtomics;
+    adapter->features.fragmentStoresAndAtomics = available.fragmentStoresAndAtomics;
     adapter->features.shaderImageGatherExtended = available.shaderImageGatherExtended;
     adapter->features.textureCompressionBC = available.textureCompressionBC;
     adapter->features.textureCompressionETC2 = available.textureCompressionETC2;

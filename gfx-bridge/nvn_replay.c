@@ -49,7 +49,7 @@ enum { TEXTURE_SLOTS = 32, COMPUTE_STORAGE_SLOTS = 16 };
 enum { STENCIL_VALUE_MASK, STENCIL_WRITE_MASK, STENCIL_REFERENCE, STENCIL_VALUE_COUNT };
 
 /* R61: what the general draw path keeps beyond the pinned path's snapshot. */
-enum { GENERIC_UNIFORM_SLOTS = 14,   /* Z-A: uniform slots up to 13 (c[16]) */ GENERIC_VERTEX_TEXTURES = 16, GENERIC_STREAM_SLOTS = 8, GENERIC_ATTRIBUTE_SLOTS = 16 };
+enum { GENERIC_UNIFORM_SLOTS = 14,   /* Z-A: uniform slots up to 13 (c[16]) */ GENERIC_VERTEX_TEXTURES = TEXTURE_SLOTS, GENERIC_STREAM_SLOTS = 8, GENERIC_ATTRIBUTE_SLOTS = 16 };
 
 typedef struct {
     uint64_t target, depth_target, program[2], texture_pool, sampler_pool;
@@ -60,6 +60,7 @@ typedef struct {
     uint8_t nvn_topology, index_size, attribute_count;
     uint32_t cull, depth_func;
     uint64_t vertex_textures[GENERIC_VERTEX_TEXTURES];
+    BufferRange graphics_storage[2][COMPUTE_STORAGE_SLOTS];
     BufferRange uniforms[2][GENERIC_UNIFORM_SLOTS], streams[GENERIC_STREAM_SLOTS];
     NvnFrontVertexAttribInfo attributes[GENERIC_ATTRIBUTE_SLOTS];
     NvnFrontVertexStreamInfo stream_info[GENERIC_STREAM_SLOTS];
@@ -148,6 +149,8 @@ typedef struct Recording {
     uint64_t textures[PROGRAM_STAGES][TEXTURE_SLOTS];
     BufferRange vertex[VERTEX_BUFFERS], uniform[PROGRAM_STAGES][UNIFORM_BUFFERS];
     BufferRange compute_storage[COMPUTE_STORAGE_SLOTS];
+    BufferRange graphics_storage[2][COMPUTE_STORAGE_SLOTS];
+    uint16_t graphics_storage_bound[2]; /* an explicit unbind must override inherited state */
     uint64_t compute_images[8]; /* R73: BindImage handles for the compute stage */
     NvnFrontVertexAttribInfo attributes[NVN_FRONT_MAX_VERTEX_ATTRIBS];
     NvnFrontVertexStreamInfo streams[NVN_FRONT_MAX_VERTEX_STREAMS];
@@ -311,6 +314,7 @@ struct NvnReplay {
         bool depth_test, depth_write, stencil_test;
         uint32_t blend_mask, color_write_mask, color_write_masks, cull, front_face, polygon_mode, depth_func;
         NvnFrontStencilInfo stencil_faces[2];
+        BufferRange graphics_storage[2][COMPUTE_STORAGE_SLOTS];
         BufferRange uniform[NVN_SHADER_COMPUTE][UNIFORM_BUFFERS];   /* graphics stages */
         uint64_t texture_pool, sampler_pool, textures[NVN_SHADER_COMPUTE][TEXTURE_SLOTS];
     } inherit;
@@ -1284,6 +1288,64 @@ static NvnFrontReplyKind bind_compute_buffer(NvnReplay *replay, Recording *recor
     return NVN_FRONT_HANDLED;
 }
 
+/* Keep the guest's slots distinct from the translator's Vulkan binding numbers. */
+static NvnFrontReplyKind bind_storage_buffers(NvnReplay *replay, const uint64_t x[32], bool array)
+{
+    Recording *r = *find_recording(replay, x[0]);
+    const uint32_t stage = (uint32_t)x[1], first = (uint32_t)x[2], count = array ? (uint32_t)x[3] : 1;
+    if (!r || stage >= PROGRAM_STAGES || first > COMPUTE_STORAGE_SLOTS || count > COMPUTE_STORAGE_SLOTS - first)
+        return NVN_FRONT_INVALID_GUEST;
+    if (stage == NVN_SHADER_COMPUTE && !array)
+        return bind_compute_buffer(replay, r, x, false);
+    BufferRange pending[COMPUTE_STORAGE_SLOTS];
+    if (array && count) {
+        const uint8_t *ranges = replay->config.read_guest(replay->config.opaque, x[4], count * 16u);
+        if (!ranges)
+            return NVN_FRONT_INVALID_GUEST;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t address, size;
+            memcpy(&address, ranges + i * 16u, 8);
+            memcpy(&size, ranges + i * 16u + 8, 8);
+            if (size > UINT32_MAX)
+                return NVN_FRONT_INVALID_GUEST;
+            pending[i] = (BufferRange){address, (size_t)size};
+        }
+    } else if (!array) {
+        if (x[4] > UINT32_MAX)
+            return NVN_FRONT_INVALID_GUEST;
+        pending[0] = (BufferRange){x[3], (size_t)x[4]};
+    }
+    /* Keep the existing graphics command charge. A compute array records one range per slot. */
+    size_t command = 16u * count, control = 0;
+    if (stage == NVN_SHADER_COMPUTE && count) {
+        const uint8_t *encoder = replay->config.read_guest(replay->config.opaque, r->encoder, 0xa9);
+        if (!encoder)
+            return NVN_FRONT_INVALID_GUEST;
+        command = encoder[NVN_FRONT_CB_DEVICE_FLAG] ? 20u * count : 0;
+        control = command ? 0 : 24u * count;
+    }
+    if (count && !charge_recording(replay, r, command, control))
+        return NVN_FRONT_BOUNDARY;
+    if (stage == NVN_SHADER_COMPUTE) {
+        memcpy(r->compute_storage + first, pending, count * sizeof pending[0]);
+    } else if (stage <= NVN_SHADER_FRAGMENT) {
+        memcpy(r->graphics_storage[stage] + first, pending, count * sizeof pending[0]);
+        memcpy(replay->inherit.graphics_storage[stage] + first, pending, count * sizeof pending[0]);
+        r->graphics_storage_bound[stage] |= (uint16_t)(((1u << count) - 1u) << first);
+    } else {
+        note_skip("storage binding for unsupported graphics stage");
+    }
+    return NVN_FRONT_HANDLED;
+}
+
+static void snapshot_draw_storage(const NvnReplay *replay, const Recording *r, Draw *draw)
+{
+    for (unsigned stage = 0; stage < 2; ++stage)
+        for (unsigned i = 0; i < COMPUTE_STORAGE_SLOTS; ++i)
+            draw->graphics_storage[stage][i] = (r->graphics_storage_bound[stage] & (1u << i)) ?
+                r->graphics_storage[stage][i] : replay->inherit.graphics_storage[stage][i];
+}
+
 static NvnFrontReplyKind bind_buffers(NvnReplay *replay, const uint64_t x[32], bool uniform, bool array)
 {
     Recording *recording = *find_recording(replay, x[0]);
@@ -2229,6 +2291,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     memcpy(draw->vertex_textures, r->textures[NVN_SHADER_VERTEX], sizeof draw->vertex_textures);
     for (unsigned stage = 0; stage < 2; ++stage)
         memcpy(draw->uniforms[stage], r->uniform[stage], sizeof draw->uniforms[stage]);
+    snapshot_draw_storage(replay, r, draw);
     memcpy(draw->streams, r->vertex, sizeof draw->streams);
     for (unsigned i = 0; i < r->attribute_count; ++i) {
         const NvnFrontVertexAttribInfo *attribute = &r->attributes[i];
@@ -2391,6 +2454,7 @@ static NvnFrontReplyKind record_draw_strict(NvnReplay *replay, const uint64_t x[
     memcpy(fallback->vertex_textures, r->textures[NVN_SHADER_VERTEX], sizeof fallback->vertex_textures);
     for (unsigned stage = 0; stage < 2; ++stage)
         memcpy(fallback->uniforms[stage], r->uniform[stage], sizeof fallback->uniforms[stage]);
+    snapshot_draw_storage(replay, r, fallback);
     memcpy(fallback->streams, r->vertex, sizeof fallback->streams);
     const unsigned fallback_attributes = r->attribute_count < GENERIC_ATTRIBUTE_SLOTS ?
                                          r->attribute_count : GENERIC_ATTRIBUTE_SLOTS;
@@ -2700,12 +2764,71 @@ static bool generic_texture_token(const char *token, size_t length, unsigned *sl
     return false;
 }
 
-/* R66: detailed notes for draws the general path skips, capped so they never
- * crowd out the other notes. */
-/* Z-A: NVN1 Maxwell shaders read the driver's c[0]; the only word seen is +0x644, the draw's base instance
- * (gl_InstanceIndex - gl_BaseInstance + c[0][0x644]). All zero: right for draws with base instance 0. */
-static const uint8_t nvn1_driver_constants[0x1000];
+/* Maxwell c[0] descriptor offsets in shader metadata are word indices, four words per slot.
+ * The NVN fragment stage uses hardware graphics stage four. Compute has a separate layout. */
+enum { NVN1_VERTEX_SB = 0x44, NVN1_FRAGMENT_SB = 0x144, NVN1_COMPUTE_SB = 0xc4 };
 
+static bool storage_token(const char *token, size_t length, unsigned *word, unsigned *binding)
+{
+    if (length < 14 || strncmp(token, "sb[c0+0x", 8))
+        return false;
+    char *end;
+    const unsigned long index = strtoul(token + 8, &end, 16);
+    if (end == token + 8 || index > 0x3ff || strncmp(end, "]=s1b", 5))
+        return false;
+    char *tail;
+    const unsigned long b = strtoul(end + 5, &tail, 10);
+    if (tail == end + 5 || (size_t)(tail - token) != length || b > UINT32_MAX)
+        return false;
+    *word = (unsigned)index;
+    *binding = (unsigned)b;
+    return true;
+}
+
+static bool storage_slot(unsigned word, unsigned base, unsigned *slot)
+{
+    if (word < base || (word - base) % 4 || (word - base) / 4 >= COMPUTE_STORAGE_SLOTS)
+        return false;
+    *slot = (word - base) / 4;
+    return true;
+}
+
+static bool resolve_draw_storage(const NvnReplayConfig *config, uint64_t device, const Draw *record,
+                                 unsigned stage, unsigned word, unsigned binding, PokopiaGenericDraw *draw)
+{
+    unsigned slot;
+    if (draw->storage_count >= POKOPIA_GENERIC_STORAGE ||
+        !storage_slot(word, stage == NVN_SHADER_VERTEX ? NVN1_VERTEX_SB : NVN1_FRAGMENT_SB, &slot))
+        return false;
+    for (unsigned i = 0; i < draw->storage_count; ++i)
+        if (draw->storage[i].binding == binding)
+            return false; /* conflicting declarations cannot share a descriptor */
+    const BufferRange range = record->graphics_storage[stage][slot];
+    const PokopiaLiveDrawSpan span = draw_span(config, device, range);
+    if (!span.data || config->write_guest(config->opaque, range.address, range.size) != span.data)
+        return false;
+    draw->storage[draw->storage_count++] = (PokopiaDrawStorage){
+        binding, stage == NVN_SHADER_VERTEX ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT, span};
+    return true;
+}
+
+/* c[0] is borrowed only until draw_generic returns, like the per-draw screen constants. */
+static PokopiaLiveDrawSpan draw_driver_constants(const Draw *record, unsigned stage, uint8_t *c0)
+{
+    const unsigned base = stage == NVN_SHADER_VERTEX ? NVN1_VERTEX_SB : NVN1_FRAGMENT_SB;
+    memset(c0, 0, 0x1000);
+    for (unsigned i = 0; i < COMPUTE_STORAGE_SLOTS; ++i) {
+        const BufferRange range = record->graphics_storage[stage][i];
+        const uint32_t size = (uint32_t)range.size;
+        memcpy(c0 + base * 4 + i * 16, &range.address, 8);
+        memcpy(c0 + base * 4 + i * 16 + 8, &size, 4);
+    }
+    if (stage == NVN_SHADER_VERTEX)
+        memcpy(c0 + 0x644, &record->state.first_instance, 4);
+    return (PokopiaLiveDrawSpan){c0, 0x1000};
+}
+
+/* R66: detailed notes for draws the general path skips, capped so they never crowd out the other notes. */
 static void note_skip_detail(const char *text)
 {
     if (skip_note_count < SKIP_NOTES - 24)
@@ -2869,7 +2992,7 @@ bool pokopia_live_generic_texel_direct(const void *data, size_t bytes);
 /* R80: a shader's resource list parsed once (it was re-parsed with strcspn and
  * strtoul for every draw). Entries hold a copy of the string they parsed. */
 typedef struct {
-    uint8_t texture; /* 0: uniform buffer cbN, 1: texture token */
+    uint8_t texture, storage; /* neither: uniform buffer cbN */
     uint8_t kind;
     unsigned cb, binding, slot;
     uint32_t nvn_target;
@@ -2917,6 +3040,9 @@ static const ParsedResources *parsed_resources(const char *resources)
             unsigned kind = 0;
             ok = generic_texture_token(token, length, &item.slot, &item.binding, &item.nvn_target, &kind);
             item.kind = (uint8_t)kind;
+        } else if (length > 3 && !strncmp(token, "sb[", 3)) {
+            item.storage = 1;
+            ok = storage_token(token, length, &item.slot, &item.binding);
         } else if (length) {
             ok = false;
         }
@@ -2947,6 +3073,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     if (!config->draw_generic)
         GENERIC_SKIP(NULL);
     PokopiaGenericDraw draw = {0};
+    uint8_t driver_constants[2][0x1000];
     bool vertex_uniform[POKOPIA_GENERIC_UNIFORMS] = {0};
     NvnFrontTextureInfo attachment;
     /* R63: a target released or re-created since recording skips the draw
@@ -3013,6 +3140,11 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         const ParsedResources *parsed = parsed_resources(resources);
         for (unsigned item_at = 0; parsed && item_at < parsed->count; ++item_at) {
             const ParsedResource *item = &parsed->items[item_at];
+            if (item->storage) {
+                if (!resolve_draw_storage(config, device, record, stage, item->slot, item->binding, &draw))
+                    GENERIC_SKIP("general draw: storage buffer slot invalid or not bound");
+                continue;
+            }
             if (!item->texture) {
                 const unsigned long cb = item->cb;
                 if (cb == 1 && stages[stage].constants && stages[stage].constants_bytes) {
@@ -3024,7 +3156,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                     if (draw.uniform_count >= POKOPIA_GENERIC_UNIFORMS)
                         GENERIC_SKIP("general draw: uniform slot out of range");
                     draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
-                        item->binding, {nvn1_driver_constants, sizeof nvn1_driver_constants}};
+                        item->binding, draw_driver_constants(record, stage, driver_constants[stage])};
                 } else if (cb < 3) {
                     GENERIC_SKIP("general draw: shader reads a driver constant buffer (cb0-cb2)");
                 } else {
@@ -3081,7 +3213,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                     if (draw.uniform_count >= POKOPIA_GENERIC_UNIFORMS)
                         GENERIC_SKIP("general draw: uniform slot out of range");
                     draw.uniforms[draw.uniform_count++] = (PokopiaGenericUniform){
-                        binding, {nvn1_driver_constants, sizeof nvn1_driver_constants}};
+                        binding, draw_driver_constants(record, stage, driver_constants[stage])};
                 } else if (cb < 3) {
                     {
                         char note[160];
@@ -3127,8 +3259,12 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                 }
                 texture->shadow = kind == GENERIC_TOKEN_SHADOW;
                 ++draw.texture_count;
+            } else if (length > 3 && !strncmp(token, "sb[", 3)) {
+                if (!storage_token(token, length, &slot, &binding) ||
+                    !resolve_draw_storage(config, device, record, stage, slot, binding, &draw))
+                    GENERIC_SKIP("general draw: storage buffer slot invalid or not bound");
             } else if (length) {
-                GENERIC_SKIP("general draw: storage buffers or images not supported yet");
+                GENERIC_SKIP("general draw: unsupported resource or storage image");
             }
             token += length;
             if (*token)
@@ -3334,6 +3470,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         }
     }
     const bool drawn = ready && config->draw_generic(config->opaque, &draw);
+    if (drawn && draw.storage_count)
+        ++texel_epoch; /* a vertex shader may have produced a later texel buffer */
     if (drawn && draw.depth_target && draw.depth_write && draw.extent.width >= 1024 && draw.extent.height >= 576)
         __atomic_fetch_add(&nvn_replay_world_draws, 1, __ATOMIC_RELAXED);
     if (tracing) {
@@ -3619,7 +3757,7 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
     unsigned token_count = 0;
     int max_ubo_slot = -1;
     unsigned max_ssbo = 0, max_tex = 0, max_byte = 0;
-    bool any_ssbo = false, any_tex = false;
+    bool any_ssbo = false, any_tex = false, nvn1 = false;
     for (const char *token = stage->resources; *token;) {
         const size_t length = strcspn(token, " ");
         if (length) {
@@ -3633,12 +3771,24 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
                 tokens[token_count++] = (typeof(tokens[0])){'u', 0, b, a, 0};
                 if (a >= 3 && (int)(a - 3) > max_ubo_slot)
                     max_ubo_slot = (int)(a - 3);
-            } else if (sscanf(text, "sb[c0+0x%x]=s1b%u", &a, &b) == 2) {
+            } else if (storage_token(token, length, &a, &b)) {
+                /* The NVN2 table fits below word 0xc4. Maxwell uses a fixed slot base. */
+                nvn1 |= a >= NVN1_COMPUTE_SB;
                 tokens[token_count++] = (typeof(tokens[0])){'s', a * 4, b, 0, 0};
                 any_ssbo = true;
                 if (a * 4 > max_ssbo)
                     max_ssbo = a * 4;
+            } else if (!strncmp(text, "tex", 3) && strstr(text, "[c-1:")) {
+                unsigned kind;
+                uint32_t target;
+                if (!generic_texture_token(token, length, &a, &b, &target, &kind) || kind == GENERIC_TOKEN_SHADOW)
+                    COMPUTE_SKIP("general compute: invalid NVN1 texture token");
+                /* NVN1 uses the same separate texture table as graphics, not a c[0] offset. */
+                nvn1 = true;
+                tokens[token_count++] = (typeof(tokens[0])){kind == GENERIC_TOKEN_BUFFER ? 'B' : 'T', 0, b, a, target};
             } else if (sscanf(text, "%47[^[][c0:%u]=s%*1[23]b%u", type, &a, &b) == 3) {
+                if (a > 0xff)
+                    COMPUTE_SKIP("general compute: invalid resource offset");
                 static const struct { const char *name; char kind; uint32_t target; } kinds[] = {
                     {"texTexture2D", 't', 1}, {"texTexture3D", 't', 2}, {"texTextureCube", 't', 8},
                     {"texTexture2D|Array", 't', 4}, {"texTextureBuffer", 'b', 0xa},
@@ -3675,7 +3825,7 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
     const unsigned tex_end = any_tex ? max_tex + 8 : ssbo_end;
 
     PokopiaGenericCompute c = {.groups = {record->groups[0], record->groups[1], record->groups[2]}};
-    uint8_t c0[0x400] = {0};
+    uint8_t c0[(NVN1_COMPUTE_SB + 4 * COMPUTE_STORAGE_SLOTS) * 4] = {0};
     if (max_byte > sizeof c0)
         COMPUTE_SKIP("general compute: c[0] larger than expected");
     NvnFrontTextureInfo infos[POKOPIA_COMPUTE_TEXTURES];
@@ -3706,8 +3856,8 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
             break;
         }
         case 's': {
-            const unsigned slot = (offset - ubo_end) / 16;
-            if (offset < ubo_end || (offset - ubo_end) % 16 || slot >= COMPUTE_STORAGE_SLOTS ||
+            unsigned slot;
+            if (!storage_slot(offset / 4, nvn1 ? NVN1_COMPUTE_SB : ubo_end / 4, &slot) ||
                 c.storage_count == POKOPIA_COMPUTE_STORAGE)
                 COMPUTE_SKIP("general compute: storage buffer slot out of range");
             const BufferRange range = record->ssbo[slot];
@@ -3721,17 +3871,21 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
             memcpy(c0 + offset + 8, &size, 4);
             break;
         }
+        case 'T':
+        case 'B':
         case 't':
         case 'b': {
-            const unsigned slot = (offset - ssbo_end) / 8;
-            if (offset < ssbo_end || (offset - ssbo_end) % 8 || slot >= TEXTURE_SLOTS ||
-                c.texture_count == POKOPIA_COMPUTE_TEXTURES)
+            const bool separate = tokens[i].kind == 'T' || tokens[i].kind == 'B';
+            const unsigned slot = separate ? tokens[i].cb : (offset - ssbo_end) / 8;
+            if ((!separate && (nvn1 || offset < ssbo_end || (offset - ssbo_end) % 8)) ||
+                slot >= TEXTURE_SLOTS || c.texture_count == POKOPIA_COMPUTE_TEXTURES)
                 COMPUTE_SKIP("general compute: texture slot out of range");
             const uint64_t handle = record->textures[slot];
-            memcpy(c0 + offset, &handle, 8);
+            if (!separate)
+                memcpy(c0 + offset, &handle, 8);
             PokopiaGenericTexture *t = &c.textures[c.texture_count];
             t->binding = tokens[i].binding;
-            if (tokens[i].kind == 'b') {
+            if (tokens[i].kind == 'b' || tokens[i].kind == 'B') {
                 if (!generic_resolve_texel(config, device, record->texture_pool, handle, t,
                                            &texel_sources[c.texture_count], execute))
                     COMPUTE_SKIP("general compute: texture buffer did not resolve");
@@ -3743,6 +3897,8 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
             break;
         }
         case 'i': {
+            if (nvn1)
+                COMPUTE_SKIP("general compute: NVN1 image layout unknown");
             const unsigned slot = (offset - tex_end) / 8;
             if (offset < tex_end || (offset - tex_end) % 8 || slot >= 8 || c.image_count == POKOPIA_COMPUTE_IMAGES)
                 COMPUTE_SKIP("general compute: image slot out of range");
@@ -4398,18 +4554,10 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
             return NVN_FRONT_BOUNDARY;
         return NVN_FRONT_HANDLED;
     }
-    if (NAME_IS("nvnCommandBufferBindStorageBuffer") && (uint32_t)x[1] == NVN_SHADER_COMPUTE)
-        return bind_compute_buffer(replay, *find_recording(replay, x[0]), x, false);
-    if (NAME_IS("nvnCommandBufferBindStorageBuffer") || NAME_IS("nvnCommandBufferBindStorageBuffers")) {
-        /* Z-A: graphics-stage storage buffers are not bound yet (needed once its shaders are translated). */
-        Recording *recording = *find_recording(replay, x[0]);
-        if (!recording)
-            return NVN_FRONT_INVALID_GUEST;
-        if (!charge_recording(replay, recording, 16, 0))
-            return NVN_FRONT_BOUNDARY;
-        note_skip("graphics storage buffer binding ignored (not modelled yet)");
-        return NVN_FRONT_HANDLED;
-    }
+    if (NAME_IS("nvnCommandBufferBindStorageBuffer"))
+        return bind_storage_buffers(replay, x, false);
+    if (NAME_IS("nvnCommandBufferBindStorageBuffers"))
+        return bind_storage_buffers(replay, x, true);
     if (NAME_IS("nvnCommandBufferSetViewport"))
         return set_rectangle(replay, x, true, false);
     if (NAME_IS("nvnCommandBufferSetViewports"))
