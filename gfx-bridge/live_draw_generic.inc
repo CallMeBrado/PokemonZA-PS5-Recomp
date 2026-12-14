@@ -137,15 +137,16 @@ typedef struct {
 /* R63: the colour attachments in slot order; NULL marks an unused slot. */
 static uint32_t generic_colors(const PokopiaGenericDraw *draw, PokopiaVkTexture *colors[8])
 {
-    if (!draw->target)
-        return 0;
     uint32_t count = draw->color_count > 1 ? draw->color_count : 1;
     if (count > 8)
         count = 8;
     colors[0] = draw->target;
-    for (uint32_t i = 1; i < count; ++i)
+    bool any = colors[0] != NULL;
+    for (uint32_t i = 1; i < count; ++i) {
         colors[i] = draw->more_targets[i - 1];
-    return count;
+        any |= colors[i] != NULL;
+    }
+    return any ? count : 0;
 }
 
 static VkColorComponentFlags generic_color_mask(const PokopiaGenericDraw *draw, uint32_t i)
@@ -1692,10 +1693,10 @@ static void generic_key(const PokopiaGenericDraw *draw, GenericKey *key)
         key->ops[0] = draw->rgb_op;
         key->ops[1] = draw->alpha_op;
     }
-    key->has_target = draw->target != NULL;
     key->color_format = draw->target ? draw->target->format : VK_FORMAT_UNDEFINED;
     PokopiaVkTexture *colors[8] = {0};
     key->color_count = generic_colors(draw, colors);
+    key->has_target = key->color_count != 0;
     for (uint32_t i = 0; i < key->color_count; ++i) {
         key->color_formats[i] = colors[i] ? colors[i]->format : VK_FORMAT_UNDEFINED;
         key->color_masks[i] = colors[i] ? generic_color_mask(draw, i) : 0;
@@ -1753,7 +1754,7 @@ static VkResult generic_pipeline(VkDevice device, const DrawFunctions *fn, const
             return VK_SUCCESS;
         }
     ++pokopia_generic_pipeline_misses;
-    const bool has_fragment = draw->target != NULL;
+    const bool has_fragment = key.color_count != 0;
     const VkPipelineShaderStageCreateInfo shaders[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = draw->vertex_shader.module, .pName = draw->vertex_shader.entry},
@@ -2123,7 +2124,7 @@ static bool generic_fragment_image_valid(const PokopiaVkAdapter *adapter, const 
     const PokopiaVkTexture *image = draw->fragment_image;
     if (!image)
         return true;
-    if (!draw->target || !image->storage_view || !image->backing.image ||
+    if (!draw->fragment_shader.module || !image->storage_view || !image->backing.image ||
         !adapter->features.fragmentStoresAndAtomics ||
         (image->format != VK_FORMAT_R32_UINT && !adapter->features.shaderStorageImageWriteWithoutFormat) ||
         adapter->properties.limits.maxBoundDescriptorSets < 4 ||
@@ -2151,11 +2152,11 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
     if (!adapter || !adapter->device || !adapter->queue || !adapter->get_device_proc ||
         !completed_render_serial || adapter->render_serial == UINT64_MAX)
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (!draw || !draw->extent.width || !draw->extent.height || (!draw->target && !draw->depth_target && !draw->feedback[0].data) ||
-        !draw->vertex_shader.module || !draw->vertex_shader.entry ||
-        (draw->target && (!draw->fragment_shader.module || !draw->fragment_shader.entry ||
-                          !draw->target->backing.image || !draw->target->view ||
-                          draw->target->aspects != VK_IMAGE_ASPECT_COLOR_BIT)) ||
+    PokopiaVkTexture *colors[8] = {0};
+    const uint32_t color_count = draw && draw->color_count <= 8 ? generic_colors(draw, colors) : 0;
+    if (!draw || !draw->extent.width || !draw->extent.height || (!color_count && !draw->depth_target && !draw->feedback[0].data) ||
+        draw->color_count > 8 || !draw->vertex_shader.module || !draw->vertex_shader.entry ||
+        (color_count && (!draw->fragment_shader.module || !draw->fragment_shader.entry)) ||
         (draw->depth_target && (!draw->depth_target->backing.image || !draw->depth_target->view)) ||
         draw->storage_count > POKOPIA_GENERIC_STORAGE ||
         draw->storage_count > adapter->properties.limits.maxDescriptorSetStorageBuffers ||
@@ -2166,10 +2167,9 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
     pokopia_generic_reject[0] = 0;
     if (!generic_fragment_image_valid(adapter, draw))
         GENERIC_REJECT("fragment storage image unsupported or aliases an input/attachment");
-    PokopiaVkTexture *colors[8] = {0};
-    const uint32_t color_count = generic_colors(draw, colors);
-    for (uint32_t i = 1; i < color_count; ++i)
+    for (uint32_t i = 0; i < color_count; ++i)
         if (colors[i] && (!colors[i]->backing.image || !colors[i]->view ||
+                          draw->color_levels[i] >= 32 || draw->color_layers[i] >= colors[i]->array_layers ||
                           colors[i]->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
                           ((colors[i]->extent.width >> draw->color_levels[i]) ?
                                colors[i]->extent.width >> draw->color_levels[i] : 1) < draw->extent.width ||

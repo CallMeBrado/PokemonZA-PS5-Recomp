@@ -2681,7 +2681,9 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
      * particular a depth-only list may be recorded while a colour target
      * happens to be current on another encoder. */
     const uint32_t target_count = r->target_count > 8 ? 8 : r->target_count;
-    const bool has_color = target_count >= 1 && r->targets[0];
+    bool has_color = false;
+    for (uint32_t i = 0; i < target_count; ++i)
+        has_color |= r->targets[i] != 0;
     if ((r->raster_bound & 15) != 15)
         { note_skip("general record: colour, mask, polygon or depth state never bound"); return NVN_FRONT_BOUNDARY; }
     if (r->unsupported_color)
@@ -3636,13 +3638,27 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                                return NVN_FRONT_HANDLED; } while (0)
     if (!config->draw_generic)
         GENERIC_SKIP(NULL);
-    if (!record->target && !record->depth_target && !record->feedback[0].address)
+    /* Keep holes: fragment output locations map to NVN slot numbers. The
+     * G-buffer binds color1..4 and depth while leaving color0 empty. */
+    const uint32_t slots = record->target_count ? record->target_count : (record->target ? 1u : 0u);
+    if (slots > COLOR_TARGETS)
+        GENERIC_SKIP("general draw: too many colour targets");
+    uint32_t first = 0;
+    while (first < slots && !(first ? record->more_targets[first - 1] : record->target))
+        ++first;
+    const bool has_color = first < slots;
+    if (!has_color && !record->depth_target && !record->feedback[0].address)
         GENERIC_SKIP("general draw: no usable attachment in current pass");
-    if (record->target && !record->program[NVN_SHADER_FRAGMENT])
+    if (has_color && !record->program[NVN_SHADER_FRAGMENT])
         GENERIC_SKIP("general draw: colour target without fragment program");
     if (!(record->state.viewport.width > 0) || !record->state.viewport.height ||
-        !record->state.scissor.extent.width || !record->state.scissor.extent.height)
+        !record->state.scissor.extent.width || !record->state.scissor.extent.height) {
+        TRACE("empty rect vp=%g,%g,%gx%g sc=%d,%d,%ux%u\n", (double)record->state.viewport.x,
+              (double)record->state.viewport.y, (double)record->state.viewport.width,
+              (double)record->state.viewport.height, record->state.scissor.offset.x, record->state.scissor.offset.y,
+              record->state.scissor.extent.width, record->state.scissor.extent.height);
         GENERIC_SKIP("general draw: empty viewport or scissor");
+    }
     PokopiaGenericDraw draw = {0};
     if (record->feedback[0].address)
         draw.extent = record->state.extent;
@@ -3652,35 +3668,31 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     NvnFrontTextureInfo attachment;
     /* R63: a target released or re-created since recording skips the draw
      * instead of stopping the game. */
-    if (record->target) {
-        if (!get_layered_color_target(replay, device, record->target, &attachment))
-            GENERIC_SKIP("general draw: color target no longer renderable");
-        draw.target = attachment.native;
-        draw.color_count = record->target_count > 1 ? record->target_count : 1;
-        draw.color_layers[0] = record->target_count ? record->target_layers[0] : record->state.target_layer;
-        draw.color_levels[0] = record->target_count ? record->target_levels[0] : 0;
-        if (draw.color_levels[0] >= attachment.create_info.config.levels)
-            GENERIC_SKIP("general draw: target level beyond the texture");
-        draw.extent = (VkExtent2D){mip_size(attachment.create_info.config.width, draw.color_levels[0]),
-                                   mip_size(attachment.create_info.config.height, draw.color_levels[0])};
-        for (uint32_t i = 1; i < draw.color_count; ++i) {
-            if (!record->more_targets[i - 1])
+    if (has_color) {
+        draw.color_count = slots;
+        for (uint32_t i = first; i < slots; ++i) {
+            const uint64_t address = i ? record->more_targets[i - 1] : record->target;
+            if (!address)
                 continue;
-            if (!get_layered_color_target(replay, device, record->more_targets[i - 1], &attachment))
-                GENERIC_SKIP("general draw: MRT target no longer renderable");
-            draw.more_targets[i - 1] = attachment.native;
-            draw.color_layers[i] = record->target_layers[i];
-            draw.color_levels[i] = record->target_levels[i];
+            if (!get_layered_color_target(replay, device, address, &attachment))
+                GENERIC_SKIP("general draw: color target no longer renderable");
+            PokopiaVkTexture *color = attachment.native;
+            if (i)
+                draw.more_targets[i - 1] = color;
+            else
+                draw.target = color;
+            draw.color_layers[i] = record->target_count ? record->target_layers[i] : record->state.target_layer;
+            draw.color_levels[i] = record->target_count ? record->target_levels[i] : 0;
             if (draw.color_levels[i] >= attachment.create_info.config.levels)
                 GENERIC_SKIP("general draw: target level beyond the texture");
-            if (mip_size(attachment.create_info.config.width, draw.color_levels[i]) != draw.extent.width ||
-                mip_size(attachment.create_info.config.height, draw.color_levels[i]) != draw.extent.height)
-                GENERIC_SKIP("general draw: MRT targets differ in size");
-        }
-        for (uint32_t i = 0; i < draw.color_count; ++i) {
-            const PokopiaVkTexture *color = i ? draw.more_targets[i - 1] : draw.target;
-            if (color && draw.color_layers[i] >= color->array_layers)
+            if (draw.color_layers[i] >= color->array_layers)
                 GENERIC_SKIP("general draw: target layer beyond the texture");
+            const uint32_t w = mip_size(attachment.create_info.config.width, draw.color_levels[i]);
+            const uint32_t h = mip_size(attachment.create_info.config.height, draw.color_levels[i]);
+            if (i == first)
+                draw.extent = (VkExtent2D){w, h};
+            else if (w != draw.extent.width || h != draw.extent.height)
+                GENERIC_SKIP("general draw: MRT targets differ in size");
         }
         draw.color_write_masks = record->target_count ? record->color_write_masks :
                                                         (uint32_t)record->state.color_write_mask;
@@ -3691,9 +3703,9 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
             GENERIC_SKIP("general draw: depth target no longer usable");
         draw.depth_target = attachment.native;
         const uint32_t w = attachment.create_info.config.width, h = attachment.create_info.config.height;
-        if (!record->target)
+        if (!has_color)
             draw.extent = (VkExtent2D){w, h};
-        else if (draw.color_levels[0] ? (w < draw.extent.width || h < draw.extent.height)
+        else if (draw.color_levels[first] ? (w < draw.extent.width || h < draw.extent.height)
                                       : (w != draw.extent.width || h != draw.extent.height))
             GENERIC_SKIP("general draw: depth target size differs from color target");
     }
@@ -3702,7 +3714,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     uint64_t texel_sources[POKOPIA_GENERIC_TEXTURES] = {0};
     const PokopiaVkProgram *programs[2] = {0};
     PokopiaVkProgramStage stages[2] = {0};
-    const unsigned stage_count = record->target ? 2 : 1;
+    const unsigned stage_count = has_color ? 2 : 1;
     for (unsigned stage = 0; stage < stage_count; ++stage) {
         NvnFrontProgramInfo program;
         if (!require_program_stage(config->front, device, record->program[stage], stage, &program, &stages[stage])) {
@@ -3937,7 +3949,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
      * whole target of another size take that size (none change at 1080p). */
     float screen_constants[POKOPIA_GENERIC_UNIFORMS][4];
     {
-        const PokopiaVkTexture *sized = draw.target ? draw.target : draw.depth_target;
+        const PokopiaVkTexture *sized = !has_color ? draw.depth_target :
+                                         first ? draw.more_targets[first - 1] : draw.target;
         const float vw = draw.viewport.width;
         const float vh = draw.viewport.height < 0 ? -draw.viewport.height : draw.viewport.height;
         const bool full = sized && draw.viewport.x == 0 && vw == (float)sized->extent.width &&
@@ -4183,7 +4196,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         nvn_replay_dump_pending = 0;
         PokopiaVkAdapter *adapter = config->opaque;
         char path[256];
-        for (uint32_t i = 0; i < (draw.target ? (draw.color_count ? draw.color_count : 1) : 0); ++i) {
+        for (uint32_t i = 0; i < draw.color_count; ++i) {
             PokopiaVkTexture *color = i ? draw.more_targets[i - 1] : draw.target;
             if (!color)
                 continue;
@@ -5027,6 +5040,14 @@ static void update_pass(PassState *pass, OperationKind kind, const uint8_t *data
     if (kind == OP_TARGETS) {
         memcpy(&pass->targets, data, sizeof pass->targets);
         pass->targets_set = true;
+        if (tracing && !pass->targets.colors[0]) {
+            unsigned mask = 0;
+            for (unsigned i = 1; i < pass->targets.count; ++i)
+                if (pass->targets.colors[i])
+                    mask |= 1u << i;
+            if (mask)
+                TRACE("sparse MRT slots=%#x\n", mask);
+        }
         TRACE("pass targets count=%u color0=%llx L%u A%u depth=%llx unsupported=%u\n",
               (unsigned)pass->targets.count, (unsigned long long)pass->targets.colors[0],
               (unsigned)pass->targets.levels[0], (unsigned)pass->targets.layers[0],
@@ -5062,14 +5083,15 @@ static void bind_pass(PassState *pass, Draw *draw)
         }
         draw->target = t->unsupported ? 0 : t->colors[0];
         draw->depth_target = t->unsupported ? 0 : t->depth;
-        draw->target_count = draw->target ? t->count : 0;
+        draw->target_count = 0;
+        for (unsigned i = 0; !t->unsupported && i < t->count; ++i)
+            if (t->colors[i]) {
+                draw->target_count = t->count;
+                break;
+            }
         memcpy(draw->more_targets, t->colors + 1, sizeof draw->more_targets);
         memcpy(draw->target_levels, t->levels, sizeof draw->target_levels);
         memcpy(draw->target_layers, t->layers, sizeof draw->target_layers);
-        if (!draw->target)
-            for (unsigned i = 1; i < t->count; ++i)
-                if (t->colors[i])
-                    draw->depth_target = 0; /* sparse MRT without color0 is unsupported */
     }
     if (draw->depth_target)
         ++pass->with_depth;
