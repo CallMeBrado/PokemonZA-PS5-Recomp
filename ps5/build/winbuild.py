@@ -75,6 +75,15 @@ def link_or_copy(source, dest):
         shutil.copy2(source, dest)
 
 
+def copy_framegen(out):
+    """Ship the interpolation model with every title containing the renderer."""
+    dest = out / "framegen"
+    dest.mkdir()
+    source = REPO / "third_party/mihawkgen"
+    shutil.copy2(source / "models/network.fgw", dest / "network.fgw")
+    shutil.copy2(source / "LICENSE.md", dest / "LICENSE.md")
+
+
 def log(*parts):
     print(time.strftime("%H:%M:%S"), *parts, flush=True)
 
@@ -374,6 +383,7 @@ class Build:
             link_or_copy(c["shader_cache"] / name, out / "shaders" / name)
         shutil.copy2(REPO / "upstream/opus-1.6.1/COPYING", out / "opus-license.txt")
         self.run([str(c["native_tool"]), "self", "--inspect", "--file", str(out / "eboot.bin")], "inspect")
+        copy_framegen(out)
         log(f"title: {out}")
         return out
 
@@ -395,10 +405,7 @@ class Build:
             shutil.copy2(c["icon"], out / "sce_sys/icon0.png")
         shutil.copy2(c["vk_libc_prx"], out / "sce_module/libc.prx")
         shutil.copy2(REPO / "upstream/opus-1.6.1/COPYING", out / "opus-license.txt")
-        # 1.3.3: MihawkGen's trained weights for frame generation (live_present.c reads /app0/framegen/network.fgw)
-        (out / "framegen").mkdir()
-        shutil.copy2(REPO / "third_party/mihawkgen/models/network.fgw", out / "framegen/network.fgw")
-        shutil.copy2(REPO / "third_party/mihawkgen/LICENSE.md", out / "framegen/LICENSE.md")
+        copy_framegen(out)
         # 1.3.4: the 4K launch splash (gfx-bridge/splash.c reads /app0/splash.qoi first)
         shutil.copy2(REPO / "ps5/title/splash/splash.qoi", out / "splash.qoi")
         self.run([str(c["native_tool"]), "self", "--inspect", "--file", str(out / "eboot.bin")], "inspect")
