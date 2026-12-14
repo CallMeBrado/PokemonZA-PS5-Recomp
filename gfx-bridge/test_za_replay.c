@@ -95,11 +95,58 @@ static void test_uniform_retry(void)
     free(replay);
 }
 
+static const void *test_read_guest(void *opaque, uint64_t address, size_t size)
+{
+    (void)opaque;
+    (void)size;
+    return (const void *)(uintptr_t)address;
+}
+
+static void test_ordered_textures(void)
+{
+    NvnReplay *replay = calloc(1, sizeof *replay);
+    assert(replay);
+    replay->config.read_guest = test_read_guest;
+    uint8_t encoder[0xb0] = {0};
+    Recording rec = {.encoder = (uintptr_t)encoder, .device = 2};
+    replay->recordings = &rec;
+    const uint64_t h = UINT64_C(0x123456789abcdef0);
+    uint64_t args[32] = {rec.encoder, NVN_SHADER_FRAGMENT, 17, h};
+    assert(bind_texture(replay, args) == NVN_FRONT_HANDLED);
+    const size_t previous = rec.used;
+    args[3] = 0;
+    reject_charge = true;
+    assert(bind_texture(replay, args) == NVN_FRONT_BOUNDARY);
+    assert(rec.used == previous && rec.count == 1 && rec.textures[NVN_SHADER_FRAGMENT][17] == h);
+    reject_charge = false;
+    assert(bind_texture(replay, args) == NVN_FRONT_HANDLED);
+    assert(rec.count == 2 && rec.textures_bound[NVN_SHADER_FRAGMENT] == (1u << 17));
+    RecordedList list = {.operations = rec.stream, .used = rec.used};
+    PassState pass = {0};
+    size_t offset = 0;
+    for (unsigned i = 0; i < rec.count; ++i) {
+        OperationKind kind;
+        size_t size;
+        const uint8_t *data = next_payload(&list, &offset, &kind, &size);
+        assert(data && kind == OP_TEXTURE_HANDLE && size == TEXTURE_BINDING_BYTES);
+        assert(update_texture_binding(NULL, data) && update_texture_binding(&pass, data));
+        uint64_t handles[TEXTURE_SLOTS] = {[1] = 77, [17] = 99};
+        apply_texture_bindings(&pass, NVN_SHADER_VERTEX, handles, TEXTURE_SLOTS);
+        assert(handles[17] == 99);
+        apply_texture_bindings(&pass, NVN_SHADER_FRAGMENT, handles, TEXTURE_SLOTS);
+        assert(handles[1] == 77 && handles[17] == (i ? 0 : h));
+    }
+    assert(offset == list.used);
+    free(rec.stream);
+    free(replay);
+}
+
 int main(void)
 {
     test_draw_encoding();
     test_pass_state();
     test_uniform_retry();
-    puts("Z-A draw encoding, pass state and uniform retry passed");
+    test_ordered_textures();
+    puts("Z-A draw encoding, pass state, uniform retry and ordered textures passed");
     return 0;
 }
