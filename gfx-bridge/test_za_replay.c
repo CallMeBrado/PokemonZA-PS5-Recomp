@@ -452,8 +452,8 @@ static void test_particle_depth(void)
 {
     uint32_t words[24] = {0};
     PokopiaLiveDrawSpan params = {words, sizeof words};
-    const char *emitters[] = {"c0e69084a52b85b7", "be98bba3e9aefe6f"};
-    for (unsigned i = 0; i < 2; ++i) {
+    const char *emitters[] = {"c0e69084a52b85b7", "be98bba3e9aefe6f", "475261485f949ec6"};
+    for (unsigned i = 0; i < sizeof emitters / sizeof *emitters; ++i) {
         words[23] = 5;
         assert(inactive_particle_depth(emitters[i], params));
         words[23] |= 2;

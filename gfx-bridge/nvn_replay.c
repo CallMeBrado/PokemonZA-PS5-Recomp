@@ -5005,13 +5005,14 @@ static bool resolve_compute_texel(const NvnReplayConfig *config, uint64_t device
     return true;
 }
 
-/* In these two emitter shaders the entire depth collision block (camera
+/* In these three emitter shaders the entire depth collision block (camera
  * constants at c[0]+0x98 and both 2D samplers) is dominated by a test of
  * bit 1 of word 23 at c[0]+0x9c. No other shader or flag layout is implied. */
 static bool inactive_particle_depth(const char *hash, PokopiaLiveDrawSpan params)
 {
     if (!params.data || params.bytes < 24 * sizeof(uint32_t) ||
-        (strcmp(hash, "c0e69084a52b85b7") && strcmp(hash, "be98bba3e9aefe6f")))
+        (strcmp(hash, "c0e69084a52b85b7") && strcmp(hash, "be98bba3e9aefe6f") &&
+         strcmp(hash, "475261485f949ec6")))
         return false;
     uint32_t flags;
     memcpy(&flags, (const uint8_t *)params.data + 23 * sizeof flags, sizeof flags);
