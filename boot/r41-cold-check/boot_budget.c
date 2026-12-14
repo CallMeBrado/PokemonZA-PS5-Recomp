@@ -68,6 +68,21 @@ static BootExport *exports;
 static size_t export_count;
 static HznGetInfoProcess guest;
 static HznHeap guest_heap;
+static uint64_t guest_startup_reserve;
+
+/* The initial allocator takes all GetInfo free bytes. Temporarily count a
+ * reserve as used, then release it once that initial space is consumed.
+ * Keep total constant and charge actual backing, including partially
+ * completed maps. The highest mapped address can span large holes. */
+static void update_guest_memory(void)
+{
+    const uint64_t backed = guest_heap.committed ? guest_heap.committed : guest_heap.size;
+    const uint64_t remaining = guest_heap.budget - backed;
+    if (remaining <= guest_startup_reserve)
+        guest_startup_reserve = 0;
+    guest.used_memory = guest.total_memory - (remaining - guest_startup_reserve);
+}
+
 static const uint64_t guest_tick_hz = 31250000;
 static uint64_t host_tick_hz;
 
@@ -266,14 +281,13 @@ bool pokopia_boot_init(FILE *log, uint64_t mapped_bytes)
     }
 #endif
 #endif
-    /* Z-A maps one block of (total - used) early and still maps more later: report 512 MiB less than the heap can
-     * back, so those later maps fit. */
-    const uint64_t headroom = guest_budget > (UINT64_C(1) << 30) ? UINT64_C(512) << 20 : 0;
-    if (!hzn_get_info_memory(&guest, guest_budget - headroom, mapped_bytes) ||
+    if (!hzn_get_info_memory(&guest, guest_budget, mapped_bytes) ||
         !hzn_heap_init(&guest_heap, POKOPIA_BOOT_HEAP_BASE, guest_budget - mapped_bytes)) {
         fputs("FAIL guest mappings exceed the measured memory budget\n", log);
         return false;
     }
+    guest_startup_reserve = guest_heap.budget > (UINT64_C(1) << 30) ? UINT64_C(768) << 20 : 0;
+    update_guest_memory();
 
 #ifdef _WIN32
     LARGE_INTEGER frequency;
@@ -424,8 +438,8 @@ bool pokopia_boot_svc(Ctx *cpu, uint32_t number, FILE *log)
         pokopia_orbis_memory_census(log, "before guest heap");
 #endif
         uint32_t result = hzn_heap_set_size(&guest_heap, size, &address);
-        if (!result)
-            guest.used_memory = guest.used_memory - previous_size + guest_heap.size;
+        if (!result && guest_heap.size != previous_size)
+            update_guest_memory();
         fprintf(log, "SetHeapSize size=%#" PRIx64 " base=%#" PRIx64 " result=%#" PRIx32
                 " host=%#" PRIx32 "\n", size, address, result, (uint32_t)guest_heap.last_host_error);
         fflush(log);
@@ -448,9 +462,8 @@ bool pokopia_boot_svc(Ctx *cpu, uint32_t number, FILE *log)
             address + size > POKOPIA_BOOT_HEAP_BASE + POKOPIA_BOOT_ALIAS_SIZE || address + size < address) {
             result = 0xcc01; /* InvalidMemoryRegion */
         } else if (number == 0x2c) {
-            const uint64_t before = guest_heap.committed;
             result = hzn_heap_map(&guest_heap, address - POKOPIA_BOOT_HEAP_BASE, size);
-            guest.used_memory += guest_heap.committed - before;
+            update_guest_memory();
         } else {
             /* Kept mapped; a later map sees zeroes. Only backed granules are touched. */
             for (uint64_t at = address; at < address + size;) {

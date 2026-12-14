@@ -165,6 +165,10 @@ uint32_t hzn_heap_map(HznHeap *heap, uint64_t offset, uint64_t size)
 {
     if (!heap || !heap->base || !size || offset + size < offset)
         return HZN_HEAP_INVALID_MEMORY_STATE;
+    /* SetHeapSize owns a contiguous allocation at the same base. Do not
+     * start a second, independently budgeted mapping in that window. */
+    if (heap->backing_size)
+        return HZN_HEAP_INVALID_MEMORY_STATE;
     const uint64_t first = offset / HZN_HEAP_GRANULE;
     const uint64_t last = (offset + size - 1) / HZN_HEAP_GRANULE;
     if (last >= HZN_HEAP_SPARSE_GRANULES)
@@ -173,8 +177,8 @@ uint32_t hzn_heap_map(HznHeap *heap, uint64_t offset, uint64_t size)
     for (uint64_t g = first; g <= last; ++g)
         if (!(heap->granules[g / 8] & (1u << (g % 8))))
             needed += HZN_HEAP_GRANULE;
-    /* Requests are 4 KiB-aligned; 2 MiB granules can add up to two partial granules per request. */
-    if (heap->committed + needed > heap->budget + 4 * HZN_HEAP_GRANULE)
+    /* Charge entire granules, including padding, within the physical cap. */
+    if (heap->committed > heap->budget || needed > heap->budget - heap->committed)
         return HZN_HEAP_OUT_OF_MEMORY;
     for (uint64_t g = first; g <= last; ++g) {
         if (heap->granules[g / 8] & (1u << (g % 8)))
