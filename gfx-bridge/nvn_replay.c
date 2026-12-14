@@ -788,7 +788,7 @@ static bool unpack_draw(Draw *draw, const uint8_t *data, size_t size)
 
 static const uint8_t *next_payload(const RecordedList *list, size_t *offset, OperationKind *kind, size_t *payload)
 {
-    if (*offset >= list->used)
+    if (!list->operations || *offset >= list->used || *offset > SIZE_MAX - 8)
         return NULL;
     *kind = (OperationKind)list->operations[*offset];
     size_t start = operation_data_offset(*offset, *kind);
@@ -814,7 +814,11 @@ static const uint8_t *next_payload(const RecordedList *list, size_t *offset, Ope
 
 static bool append_payload(NvnReplay *replay, Recording *recording, OperationKind kind, const void *data, size_t payload)
 {
-    if (!payload)
+    /* A detached or invalid stream must never pass an unsigned free-space
+     * check. Alignment and the kind byte need at most eight more bytes. */
+    if (!data || !payload || recording->used > recording->capacity ||
+        (!recording->stream && (recording->used || recording->capacity)) ||
+        recording->used > SIZE_MAX - 8 || payload > SIZE_MAX - recording->used - 8)
         return false;
     const size_t data_offset = operation_data_offset(recording->used, kind);
     const size_t need = data_offset - recording->used + payload;
@@ -827,7 +831,7 @@ static bool append_payload(NvnReplay *replay, Recording *recording, OperationKin
             recording->used = 0;
         }
     }
-    if (recording->capacity - recording->used < need) {
+    if (!recording->stream || recording->capacity - recording->used < need) {
         if (recording->capacity > SIZE_MAX / 4)
             return false;
         /* Grow by half: a long recording's doubling needed twice its size at once. */
@@ -839,7 +843,7 @@ static bool append_payload(NvnReplay *replay, Recording *recording, OperationKin
             evict_lists_for_heap(replay);
             stream = realloc(recording->stream, capacity);
         }
-        if (!stream && recording->used + need * 64 < capacity) {
+        if (!stream && need <= (SIZE_MAX - recording->used) / 64 && recording->used + need * 64 < capacity) {
             capacity = recording->used + need * 64;
             stream = realloc(recording->stream, capacity);
         }

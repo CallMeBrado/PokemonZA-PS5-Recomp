@@ -154,13 +154,31 @@ static void test_scissor_bounds(void)
     assert(!r.extent.width && !r.extent.height);
 }
 
+static void test_stream_bounds(void)
+{
+    uint8_t bytes[16] = {0};
+    Recording r = {.used = sizeof bytes + 1, .capacity = sizeof bytes, .stream = bytes};
+    uint32_t mask = 1;
+    assert(!append_payload(NULL, &r, OP_PASS_MASK, &mask, sizeof mask));
+    r.used = 0;
+    assert(!append_payload(NULL, &r, OP_PASS_MASK, &mask, SIZE_MAX));
+    r.stream = NULL;
+    assert(!append_payload(NULL, &r, OP_PASS_MASK, &mask, sizeof mask));
+    assert(!r.count && !r.used && !r.stream);
+    RecordedList list = {.used = 8};
+    size_t pos = 0, size = 0;
+    OperationKind kind;
+    assert(!next_payload(&list, &pos, &kind, &size) && !pos);
+}
+
 int main(void)
 {
+    test_stream_bounds();
     test_scissor_bounds();
     test_draw_encoding();
     test_pass_state();
     test_uniform_retry();
     test_ordered_textures();
-    puts("Z-A scissor, draw encoding, pass state, uniform retry and ordered textures passed");
+    puts("Z-A stream bounds, scissor, draw encoding, pass state, uniform retry and ordered textures passed");
     return 0;
 }
