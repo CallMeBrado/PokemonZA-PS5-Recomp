@@ -285,7 +285,7 @@ typedef struct RecordedList {
     uint64_t last_use;
     /* R65: owned stream handed over from the recording. */
     uint8_t *operations;
-    uint16_t uses; /* references from other command lists, saturates at two */
+    uint16_t uses; /* references from other command lists, saturates at REUSE_THRESHOLD */
     bool scene_list; /* recorded during a large burst between queue submits */
     bool aligned_draws; /* stream contains a native, unpacked Draw */
     unsigned pinned; /* R76: executing; never evicted or freed meanwhile */
@@ -651,6 +651,17 @@ static bool retain_small_list(const RecordedList *list, uint64_t next_handle)
            (first == OP_UNIFORM && list->count == 2);
 }
 
+/* The broadcast can keep the city off screen for millions of list
+ * references. A frequently called compact list gets another chance even
+ * after that idle period, within the usual byte reserve. Limit this to
+ * recent scenes so that old assets eventually leave the cache. */
+enum { REUSE_THRESHOLD = 16 };
+static bool retain_frequent_list(const RecordedList *list, uint64_t next_handle)
+{
+    return list->uses >= REUSE_THRESHOLD && list->count && list->bytes <= 4096 &&
+           handle_sequence(next_handle) - handle_sequence(list->handle) <= (UINT64_C(1) << 23);
+}
+
 /* Z-A: evicts from the oldest end of the chain until at most keep_count lists and keep_bytes bytes remain.
  * A list used recently (or pinned) goes back to the head instead, so the chain stays in rough LRU order and a
  * trim only touches what it frees. Sorting all ~150k lists each time cost ~0.9 s per trim. */
@@ -674,7 +685,8 @@ static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
             scene_reserve -= list->bytes;
         const bool reuse = !scene && list->handle && list->bytes <= reserve &&
             (list->handle < replay->bootstrap_end || retain_small_list(list, replay->next_handle) ||
-             (list->uses >= 2 && idle < (UINT64_C(1) << 23)));
+             (list->uses >= 2 && idle < (UINT64_C(1) << 23)) ||
+             retain_frequent_list(list, replay->next_handle));
         if (reuse)
             reserve -= list->bytes;
         if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < age || scene || reuse) {
@@ -5694,7 +5706,7 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32], 
         RecordedList *list = handle ? find_list(replay, handle) : NULL;
         if (list) {
             list->last_use = ++replay->use_clock;
-            if (list->uses < 2)
+            if (list->uses < REUSE_THRESHOLD)
                 ++list->uses;
         }
         if (!list) {

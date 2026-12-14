@@ -479,6 +479,17 @@ static void test_delayed_second_call(void)
     assert(!retain_small_list(&list, late));
     list.count = 0;
     assert(!retain_small_list(&list, FIRST_LIST_HANDLE + 8));
+    const uint64_t after_broadcast = FIRST_LIST_HANDLE + UINT64_C(8) * 4142063;
+    list.uses = REUSE_THRESHOLD;
+    assert(!retain_frequent_list(&list, after_broadcast));
+    list.count = 2;
+    assert(retain_frequent_list(&list, after_broadcast));
+    assert(!retain_frequent_list(&list, FIRST_LIST_HANDLE + (UINT64_C(8) << 23) + 8));
+    list.bytes = 4097;
+    assert(!retain_frequent_list(&list, after_broadcast));
+    list.bytes = 4096;
+    --list.uses;
+    assert(!retain_frequent_list(&list, after_broadcast));
 }
 
 static void test_compute_submit(void)
