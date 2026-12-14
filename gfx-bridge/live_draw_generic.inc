@@ -1297,7 +1297,15 @@ static VkResult generic_upload(const PokopiaVkAdapter *adapter, const DrawFuncti
     /* Uniform blocks read in place from the imported guest heap (as the GPU reads them on the Switch), so the
      * replay need not snapshot them; also what lets replay run ahead of submit. Debug flags bit 17: copy, as
      * before 1.3.1 (bit 27 was the opt-in then). Inline updates (recorded copies) are not in the heap: copied. */
-    const bool direct_uniforms = !(pokopia_debug_flags & (1u << 17));
+    /* Z-A particle streams are small, interleaved with per-instance
+     * state and reused across passes. Snapshot all the draw inputs into
+     * one batch lifetime instead of mixing transient and direct spans. */
+    unsigned instance_streams = 0;
+    for (uint32_t i = 0; i < draw->binding_count; ++i)
+        instance_streams += draw->bindings[i].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+    const bool particle = instance_streams >= 4 && draw->binding_count <= instance_streams + 1 &&
+                          draw->uniform_count >= 5 && draw->uniform_count <= 9;
+    const bool direct_uniforms = !particle && !(pokopia_debug_flags & (1u << 17));
     for (uint32_t i = 0; i < draw->uniform_count; ++i) {
         const PokopiaLiveDrawSpan *data = &draw->uniforms[i].data;
         const uint32_t count = (uint32_t)(data->bytes < uniform_limit ? data->bytes : uniform_limit);
@@ -1312,7 +1320,7 @@ static VkResult generic_upload(const PokopiaVkAdapter *adapter, const DrawFuncti
     }
     for (uint32_t i = 0; i < draw->binding_count; ++i) {
         work->stream_buffers[i] = VK_NULL_HANDLE;
-        if (generic_guest_bind(draw->streams[i].data, draw->streams[i].bytes, 4, false, &work->stream_buffers[i],
+        if (!particle && generic_guest_bind(draw->streams[i].data, draw->streams[i].bytes, 4, false, &work->stream_buffers[i],
                                &work->stream_offsets[i]))
             continue;
         bytes = generic_align(bytes, 16);
@@ -1321,7 +1329,7 @@ static VkResult generic_upload(const PokopiaVkAdapter *adapter, const DrawFuncti
         pokopia_generic_upload_bytes[1] += draw->streams[i].bytes;
     }
     work->index_buffer = VK_NULL_HANDLE;
-    if (!generic_guest_bind(draw->indices.data, draw->indices.bytes, draw->index_type == VK_INDEX_TYPE_UINT32 ? 4 : 2, false,
+    if (particle || !generic_guest_bind(draw->indices.data, draw->indices.bytes, draw->index_type == VK_INDEX_TYPE_UINT32 ? 4 : 2, false,
                             &work->index_buffer, &work->index_offset)) {
         bytes = generic_align(bytes, 16);
         work->index_offset = bytes;
@@ -1874,7 +1882,8 @@ static void generic_scene_probe(FILE *log, const PokopiaGenericDraw *d, const Ge
         const int64_t last = instance ? (int64_t)d->first_instance + (d->instance_count ? d->instance_count : 1) - 1 : high;
         const bool outside = (instance || low <= high) && ((!instance && low < 0) ||
                              (b.stride && (uint64_t)last > (d->streams[i].bytes ? d->streams[i].bytes - 1 : 0) / b.stride));
-        fprintf(log, " vb%u=%zu/%u%s", b.binding, d->streams[i].bytes, b.stride, outside ? "!start" : "");
+        fprintf(log, " vb%u=%zu/%u%s%s", b.binding, d->streams[i].bytes, b.stride,
+                work->stream_buffers[i] ? "d" : "", outside ? "!start" : "");
     }
     for (unsigned i = 0; i < d->attribute_count; ++i) {
         const VkVertexInputAttributeDescription a = d->attributes[i];
