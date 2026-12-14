@@ -445,6 +445,59 @@ static int overlay_gpu_draw_percent = -1;
 static HznDebugPad debug_pad;
 static atomic_flag debug_pad_polling = ATOMIC_FLAG_INIT;
 static uint64_t debug_pad_next_poll_ms;
+
+/* Claiming, deleting and acknowledging a virtual pad file takes about 20 ms on
+ * PS5. Never do that while the guest holds the graphics and kernel locks.
+ * The worker owns the mailbox. One pending command changes hands at a time,
+ * and its hold timer starts on the first real pad sample. */
+enum { PAD_IDLE, PAD_READY, PAD_APPLIED, PAD_INVALID };
+static HznDebugPadCommand pad_pending;
+static atomic_int pad_pending_state;
+static atomic_bool pad_io_stop;
+static bool pad_io_started;
+static pthread_t pad_io_thread;
+
+static void *debug_pad_io(void *unused)
+{
+    (void)unused;
+    PokopiaDebugMailbox mailbox = {.directory = POKOPIA_DEBUG_DIRECTORY};
+    while (!atomic_load_explicit(&pad_io_stop, memory_order_relaxed)) {
+        const int state = atomic_load_explicit(&pad_pending_state, memory_order_acquire);
+        if (state == PAD_APPLIED || state == PAD_INVALID) {
+            if (state == PAD_APPLIED)
+                pokopia_debug_ack_pad(&mailbox, pad_pending.seq);
+            atomic_store_explicit(&pad_pending_state, PAD_IDLE, memory_order_release);
+        }
+        if (state != PAD_READY && pokopia_debug_pad(&mailbox, &pad_pending))
+            atomic_store_explicit(&pad_pending_state, PAD_READY, memory_order_release);
+        nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
+    }
+    return NULL;
+}
+
+static void debug_pad_start(void)
+{
+    pad_io_started = pthread_create(&pad_io_thread, NULL, debug_pad_io, NULL) == 0;
+}
+
+static bool debug_pad_consume(uint64_t now, HznDebugPadCommand *command)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, debug_pad_start);
+    if (!pad_io_started) {
+        if (!pokopia_debug_pad(&live_capture.mailbox, command) ||
+            hzn_debug_pad_apply(&debug_pad, command, now) != HZN_DEBUG_PAD_APPLIED)
+            return false;
+        pokopia_debug_ack_pad(&live_capture.mailbox, command->seq);
+        return true;
+    }
+    if (atomic_load_explicit(&pad_pending_state, memory_order_acquire) != PAD_READY)
+        return false;
+    *command = pad_pending;
+    const bool applied = hzn_debug_pad_apply(&debug_pad, command, now) == HZN_DEBUG_PAD_APPLIED;
+    atomic_store_explicit(&pad_pending_state, applied ? PAD_APPLIED : PAD_INVALID, memory_order_release);
+    return applied;
+}
 #endif
 
 static void update_guest_pad(void)
@@ -596,9 +649,7 @@ static void update_guest_pad(void)
                 }
             }
             HznDebugPadCommand request;
-            if (pokopia_debug_pad(&live_capture.mailbox, &request) &&
-                hzn_debug_pad_apply(&debug_pad, &request, now) == HZN_DEBUG_PAD_APPLIED) {
-                pokopia_debug_ack_pad(&live_capture.mailbox, request.seq);
+            if (debug_pad_consume(now, &request)) {
                 fprintf(probe_log, "Virtual controller seq=%" PRIu64 " buttons=%#" PRIx64 " hold=%ums\n",
                         request.seq, request.buttons, request.hold_ms);
             }
@@ -9236,6 +9287,12 @@ done:
     if (live_present_command) {
         graphics.wait_idle(graphics.device);
         pokopia_live_present_close(&live_output);
+#if defined(__PROSPERO__)
+        if (pad_io_started) {
+            atomic_store_explicit(&pad_io_stop, true, memory_order_relaxed);
+            pthread_join(pad_io_thread, NULL);
+        }
+#endif
         pokopia_game_capture_close(&live_capture);
         pokopia_vk_command_buffer_close(&graphics, live_present_command);
         live_present_command = VK_NULL_HANDLE;
