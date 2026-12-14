@@ -2095,6 +2095,12 @@ static VkResult generic_record(const PokopiaVkAdapter *adapter, const DrawFuncti
                                                                       VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         };
+        /* The shifted LUT producer leaves slice zero untouched. Initialize a
+         * fresh volume once, retaining existing contents on subsequent draws. */
+        if (colors[i]->volume_layers && colors[i]->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            color[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            color[i].clearValue.color.float32[3] = 1.0f;
+        }
     }
     const bool has_stencil = draw->depth_target && (draw->depth_target->aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     if (draw->depth_target) {
@@ -2263,18 +2269,30 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
                           ((colors[i]->extent.height >> draw->color_levels[i]) ?
                                colors[i]->extent.height >> draw->color_levels[i] : 1) < draw->extent.height))
             GENERIC_REJECT("MRT color%u unusable", i);
+    PokopiaGenericDraw patched;
+    bool patching = false;
     if (colors[0] && colors[0]->volume_layers) {
         /* These two vertex shaders use InstanceIndex - BaseInstance + c0[0x644],
          * with one additional slice for the second shader. */
         const char *vs = draw->vertex_shader.hash;
         const bool shifted = vs && !strcmp(vs, "09d911a1423a6b44");
-        const uint64_t last = (uint64_t)draw->first_instance + (draw->instance_count ? draw->instance_count : 1) + shifted;
+        uint32_t instances = draw->instance_count ? draw->instance_count : 1;
+        /* This full-screen draw requests layers 1..32 on a 32-slice target.
+         * The final instance has no destination. Keep the original Layer
+         * calculation for the 31 valid instances and the ordinary bounds check. */
+        if (shifted && draw->fragment_shader.hash && !strcmp(draw->fragment_shader.hash, "31437e66932fcf66") &&
+            colors[0]->volume_layers == 32 && draw->first_instance == 0 && instances == 32 &&
+            draw->vertex_count == 3 && !draw->index_count) {
+            patched = *draw;
+            instances = 31;
+            patched.instance_count = instances;
+            patching = true;
+        }
+        const uint64_t last = (uint64_t)draw->first_instance + instances + shifted;
         if (color_count != 1 || draw->depth_target || !vs || (!shifted && strcmp(vs, "a25d520942e3222e")) ||
             last > colors[0]->volume_layers)
             GENERIC_REJECT("LUT layers %s first=%u instances=%u", vs ? vs : "-", draw->first_instance, draw->instance_count);
     }
-    PokopiaGenericDraw patched;
-    bool patching = false;
     for (uint32_t i = 0; i < draw->texture_count; ++i) {
         const PokopiaGenericTexture *t = &draw->textures[i];
         if (t->neutral_cube) {
