@@ -34,6 +34,7 @@ typedef struct {
     float rgba[4];
     uint32_t mask;
     VkRect2D area;
+    uint32_t level, layer, layers; /* layers > 0: whole subresource clear */
 } Clear;
 
 typedef struct {
@@ -1861,13 +1862,13 @@ static bool resolve_copy_side(NvnReplay *replay, uint64_t device, uint64_t textu
             side->level = view[4];
         if (fields & 2u)
             side->layer = layer;
+        if (side->level >= 32 || side->level >= (config->levels ? config->levels : 1))
+            return false;
         if ((fields & 4u) && format != config->format) {
             *reason = "copy texture: view changes the format";
             return true;
         }
     }
-    if (side->level >= (config->levels ? config->levels : 1))
-        return false;
     const int32_t width = (int32_t)(config->width >> side->level ? config->width >> side->level : 1);
     const int32_t height = (int32_t)(config->height >> side->level ? config->height >> side->level : 1);
     const int32_t depth = side->volume ? (int32_t)(config->depth >> side->level ? config->depth >> side->level : 1) : 1;
@@ -1894,11 +1895,58 @@ static bool resolve_copy_side(NvnReplay *replay, uint64_t device, uint64_t textu
         side->depth = 1;
         side->layer += (uint32_t)region[2];
         side->layers = region[5] ? (uint32_t)region[5] : 1;
-        const uint32_t available = config->depth ? config->depth : 1;
+        const uint32_t available = config->target == TARGET_CUBE ? 6 : (config->depth ? config->depth : 1);
         if (side->layer >= available || side->layers > available - side->layer)
             return false;
     }
     return true;
+}
+
+/* ClearTexture addresses the image directly. Unlike ClearColor it is
+ * independent of the bound framebuffer and current scissor. */
+static NvnFrontReplyKind record_clear_texture(NvnReplay *replay, const uint64_t x[32])
+{
+    Recording *r = *find_recording(replay, x[0]);
+    if (!r || (uint32_t)x[5] > 15)
+        return NVN_FRONT_INVALID_GUEST;
+    if (!(uint32_t)x[5])
+        return NVN_FRONT_HANDLED;
+    NvnReplayTextureCopySide side;
+    const char *reason = NULL;
+    if (!resolve_copy_side(replay, r->device, x[1], x[2], x[3], &side, &reason))
+        return NVN_FRONT_INVALID_GUEST;
+    const NvnFrontTextureConfig *c = &side.texture.create_info.config;
+    const PokopiaVkTexture *native = side.texture.native;
+    const uint32_t w = c->width >> side.level, h = c->height >> side.level;
+    const bool whole = !side.x && !side.y && (uint32_t)side.width == (w ? w : 1) && (uint32_t)side.height == (h ? h : 1);
+    const bool range = whole && !side.volume && (uint32_t)x[5] == 15 && replay->config.clear_texture;
+    static unsigned logged;
+    if (nvn_replay_error_log && logged < 8) {
+        ++logged;
+        fprintf(nvn_replay_error_log, "ClearTexture fmt=%u target=%u mip=%u layer=%u+%u rect=%d,%d %dx%d mask=%u\n",
+                c->format, c->target, side.level, side.layer, side.layers, side.x, side.y,
+                side.width, side.height, (unsigned)x[5]);
+    }
+    if (reason || !native || !native->backing.image || native->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+        (native->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && native->format <= VK_FORMAT_BC7_SRGB_BLOCK) ||
+        (!range && (side.volume || side.level || side.layer || side.layers != 1 ||
+                    c->target != TARGET_2D || (uint32_t)x[5] != 15))) {
+        note_skip("ClearTexture: unsupported color subregion, mask or format");
+        ++skip_counts[SKIP_CLEAR];
+        return charge_recording(replay, r, 56, 0) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
+    }
+    if (!side.width || !side.height)
+        return NVN_FRONT_HANDLED;
+    Operation op = {.kind = OP_CLEAR, .data.clear = {
+        .native = side.texture.native, .address = x[1], .mask = (uint32_t)x[5],
+        .area = {{side.x, side.y}, {side.width, side.height}},
+        .level = side.level, .layer = side.layer, .layers = range ? side.layers : 0,
+    }};
+    const void *value = replay->config.read_guest(replay->config.opaque, x[4], sizeof op.data.clear.rgba);
+    if (!value)
+        return NVN_FRONT_INVALID_GUEST;
+    memcpy(op.data.clear.rgba, value, sizeof op.data.clear.rgba);
+    return append_metered(replay, r, &op, 56, 0);
 }
 
 static NvnFrontReplyKind record_copy_texture(NvnReplay *replay, const uint64_t x[32])
@@ -4250,6 +4298,19 @@ static NvnFrontReplyKind run_operation(NvnReplay *replay, uint64_t device, const
     }
     const Clear *clear = &operation->data.clear;
     NvnFrontTextureInfo texture;
+    if (clear->layers) {
+        if (!nvn_front_get_texture(config->front, clear->address, &texture) || texture.native != clear->native ||
+            texture.create_info.config.device != device || !config->clear_texture)
+            return NVN_FRONT_INVALID_GUEST;
+        const NvnFrontTextureConfig *c = &texture.create_info.config;
+        const uint32_t available = c->target == TARGET_CUBE ? 6 : (c->depth ? c->depth : 1);
+        if (clear->level >= (c->levels ? c->levels : 1) ||
+            clear->layer >= available || clear->layers > available - clear->layer)
+            return NVN_FRONT_INVALID_GUEST;
+        return !execute || config->clear_texture(config->opaque, texture.native, clear->rgba,
+                                                  clear->level, clear->layer, clear->layers) ?
+               NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
+    }
     if (!get_color_target(replay, device, clear->address, &texture) || texture.native != clear->native)
         return NVN_FRONT_INVALID_GUEST;
     if (execute && tracing) {
@@ -4774,6 +4835,9 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         if (raster != NVN_FRONT_NOT_OURS)
             return raster;
     }
+    if (NAME_IS("nvnCommandBufferClearTexture") || NAME_IS("nvnCommandBufferClearTexturei") ||
+        NAME_IS("nvnCommandBufferClearTextureui"))
+        return record_clear_texture(replay, x);
     if (NAME_IS("nvnCommandBufferClearColor"))
         return record_clear(replay, x);
     if (NAME_IS("nvnCommandBufferClearDepthStencil"))

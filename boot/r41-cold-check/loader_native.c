@@ -4047,6 +4047,14 @@ static bool execute_nvn_copy_to_buffer(void *opaque, uint64_t device, const NvnR
     return result == VK_SUCCESS;
 }
 
+static bool execute_nvn_clear_texture(void *opaque, void *object, const float rgba[4],
+                                      uint32_t level, uint32_t layer, uint32_t layers)
+{
+    extern VkResult pokopia_live_clear_range(PokopiaVkAdapter *, PokopiaVkTexture *, const float[4],
+                                              uint32_t, uint32_t, uint32_t);
+    return pokopia_live_clear_range(opaque, object, rgba, level, layer, layers) == VK_SUCCESS;
+}
+
 static bool execute_nvn_clear(void *opaque, void *object, VkRect2D area, const float rgba[4], uint32_t mask)
 {
     PokopiaVkTexture *texture = object;
@@ -9001,7 +9009,7 @@ int pokopia_guest_probe(FILE *log)
     }
     const NvnReplayConfig replay_config = {
         .front = nvn, .opaque = &graphics, .read_guest = read_guest, .write_guest = write_guest,
-        .copy = execute_nvn_copy, .clear = execute_nvn_clear,
+        .copy = execute_nvn_copy, .clear = execute_nvn_clear, .clear_texture = execute_nvn_clear_texture,
         .clear_depth_stencil = execute_nvn_clear_depth_stencil, .draw = execute_nvn_draw,
         .draw_generic = execute_nvn_draw_generic, .compute_generic = execute_nvn_compute_generic,
         .compute = execute_nvn_compute, .sync = execute_nvn_sync, .finish = finish_nvn_queue,

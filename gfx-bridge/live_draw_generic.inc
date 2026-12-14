@@ -2338,12 +2338,12 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
     return result;
 }
 
-/* R78: a whole-image colour clear recorded into the draw batch (each was its
- * own submit and wait: ~0.8 ms, 3 a frame). Level 0, layer 0, like
- * pokopia_vk_clear_color. */
-VkResult pokopia_live_generic_clear_color(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, const float rgba[4])
+/* Transitions track the entire image but the clear writes only the selected mip and layers. */
+VkResult pokopia_live_clear_range(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, const float rgba[4],
+                                  uint32_t level, uint32_t layer, uint32_t layers)
 {
     if (!adapter || !texture || !texture->backing.image || texture->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+        !layers || layer >= texture->array_layers || layers > texture->array_layers - layer ||
         adapter->render_serial == UINT64_MAX || !generic_functions_load(adapter))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     const DrawFunctions *fn = &generic_functions;
@@ -2358,19 +2358,27 @@ VkResult pokopia_live_generic_clear_color(PokopiaVkAdapter *adapter, PokopiaVkTe
         .srcAccessMask = texture->access, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .oldLayout = texture->layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = texture->backing.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        .image = texture->backing.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS},
     };
     fn->CmdPipelineBarrier(command, texture->stages ? texture->stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &target);
     VkClearColorValue value;
     memcpy(value.float32, rgba, sizeof value.float32);
+    const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, layers};
     fn->CmdClearColorImage(command, texture->backing.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1,
-                           &target.subresourceRange);
+                           &range);
     texture->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     texture->stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
     texture->access = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ++texture->draw_writes;
+    texture->host_written = true;
     texture->render_serial = ++adapter->render_serial;
     return VK_SUCCESS;
+}
+
+VkResult pokopia_live_generic_clear_color(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, const float rgba[4])
+{
+    return pokopia_live_clear_range(adapter, texture, rgba, 0, 0, 1);
 }
 
 /* R78: a whole-image depth/stencil clear recorded into the draw batch (a

@@ -48,6 +48,8 @@ typedef struct {
     /* Copy commits to canonical guest memory after GPU completion. */
     bool (*copy)(void *opaque, const void *source, void *destination, size_t bytes);
     bool (*clear)(void *opaque, void *texture, VkRect2D area, const float rgba[4], uint32_t mask);
+    bool (*clear_texture)(void *opaque, void *texture, const float rgba[4],
+                          uint32_t level, uint32_t layer, uint32_t layers);
     bool (*clear_depth_stencil)(void *opaque, void *texture, VkRect2D area,
                                 VkImageAspectFlags aspects, VkClearDepthStencilValue value);
     bool (*draw)(void *opaque, const PokopiaLiveDraw *draw);
