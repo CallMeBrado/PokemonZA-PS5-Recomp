@@ -2628,11 +2628,13 @@ static bool resolve_sampled_view(const NvnFrontTextureDescriptorInfo *descriptor
     memcpy(&layer, view, sizeof layer);
     memcpy(&layers, view + 2, sizeof layers);
     memcpy(&format, view + 8, sizeof format);
-    const bool all_levels = !view[4] && (view[5] == 1 || view[5] == config->levels);
+    /* Zero counts span the rest of the image. Only whole ranges from zero
+     * can use the default sampled view. */
+    const bool all_levels = !view[4] && (!view[5] || view[5] == 1 || view[5] == config->levels);
     /* R66: a view of every layer of an array texture is the whole texture. */
     const uint32_t texture_layers = config->target == 4 || config->target == 9 ? config->depth :
                                     config->target == 8 ? 6 : 1;
-    const bool all_layers = !layer && (layers == 1 || layers == texture_layers);
+    const bool all_layers = !layer && (!layers || layers == 1 || layers == texture_layers);
     if (((fields & 1u) && !all_levels) ||
         ((fields & 2u) && !all_layers) ||
         ((fields & 32u) && view[6] != config->target))
@@ -2883,6 +2885,12 @@ static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t r
      * 2D array binding through a one-layer array view; otherwise the targets
      * must agree. The game binds 8x8 and 128x128 2D placeholders to array slots. */
     const bool as_array = expected_target == 4 && target == 1;
+    const PokopiaVkTexture *native = desc.texture.native;
+    const bool as_cube = expected_target == TARGET_CUBE && target == TARGET_2D_ARRAY &&
+        config->depth == 6 && config->width == config->height &&
+        native->array_layers == 6 && native->aspects == VK_IMAGE_ASPECT_COLOR_BIT;
+    if (as_cube && desc.has_view && (desc.view[7] & 32u) && desc.view[6] == TARGET_CUBE)
+        desc.view[6] = TARGET_2D_ARRAY; /* validated override on this local descriptor copy */
     /* R87: a shader sampling a 3D texture where the game bound its small 2D
      * placeholder (8x8 RGBA8; ~13 draws a frame outdoors, among them the sky's)
      * gets a 1x1x1 volume of the placeholder's first texel; the GPU would have
@@ -2903,7 +2911,7 @@ static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t r
             return true;
         }
     }
-    if (target != expected_target && !(expected_target == 8 && target == 9) && !as_array) {
+    if (target != expected_target && !(expected_target == 8 && target == 9) && !as_array && !as_cube) {
         snprintf(note, sizeof note, "general draw texture: shader wants target %u, texture is %u fmt=%u %ux%ux%u view=%d",
                  expected_target, target, config->format, config->width, config->height, config->depth,
                  desc.has_view ? desc.view[7] : -1);
@@ -2930,6 +2938,7 @@ static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t r
     out->guest_info = info;
     out->view_format = sample.view_format;
     out->as_array = as_array;
+    out->as_cube = as_cube;
     return true;
 }
 

@@ -558,6 +558,9 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
     const bool cube = config->target == TEXTURE_CUBE;
     const bool cube_array = config->target == TEXTURE_CUBE_ARRAY;
     const bool cube_compatible = cube || cube_array;
+    /* Keep the default array view for rendering and array samplers. A cube
+     * sampler needs a second view and the flag must be set at image creation. */
+    const bool cube_view = array && !depth && config->depth == CUBE_FACES && config->width == config->height;
     const bool layered = array || cube_compatible;
     const bool pitch_linear = (config->flags & TEXTURE_LINEAR) != 0;
     const VkImageViewType view_type = volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
@@ -615,7 +618,7 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = alias || sampled_alias ? &format_list : NULL,
         .flags = (alias || sampled_alias ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0) |
                  (alias ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0) |
-                 (cube_compatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0),
+                 (cube_compatible || cube_view ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0),
         .imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .format = format,
         .extent = {config->width, config->height, volume ? config->depth : 1},
         .mipLevels = config->levels, .arrayLayers = cube ? CUBE_FACES : layered ? config->depth : 1,
@@ -1484,6 +1487,9 @@ VkImageView pokopia_vk_texture_typed_view(PokopiaVkAdapter *adapter, PokopiaVkTe
     if (!adapter || !texture || !texture->backing.image || texture->deferred ||
         texture->aspects != VK_IMAGE_ASPECT_COLOR_BIT || swizzle[0] > 5 || swizzle[1] > 5 ||
         swizzle[2] > 5 || swizzle[3] > 5 || (unsigned)view_type > 6)
+        return VK_NULL_HANDLE;
+    if (view_type == VK_IMAGE_VIEW_TYPE_CUBE &&
+        (texture->array_layers != 6 || texture->extent.width != texture->extent.height))
         return VK_NULL_HANDLE;
     const VkFormat format = view_format == VK_FORMAT_UNDEFINED ? texture->format : view_format;
     if (format != texture->format && format != texture->sample_alias_format)

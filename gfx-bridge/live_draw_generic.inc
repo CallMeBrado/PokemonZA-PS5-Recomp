@@ -42,6 +42,17 @@ static VkSamplerAddressMode generic_wrap(uint32_t wrap)
     }
 }
 
+static VkImageView generic_sampled_view(PokopiaVkAdapter *adapter, const PokopiaGenericTexture *t)
+{
+    const bool swizzled = t->swizzle[0] | t->swizzle[1] | t->swizzle[2] | t->swizzle[3];
+    static const uint8_t identity[4] = {2, 3, 4, 5};
+    if (t->as_array || t->as_cube)
+        return pokopia_vk_texture_typed_view(adapter, t->texture, t->view_format, swizzled ? t->swizzle : identity,
+                                             t->as_cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+    return swizzled ? pokopia_vk_texture_swizzle_view(adapter, t->texture, t->view_format, t->swizzle) :
+                      sampled_view(t->texture, t->view_format);
+}
+
 static bool generic_sampler(const NvnFrontSamplerInfo *s, bool shadow, VkSamplerCreateInfo *out)
 {
     /* R73: depth comparison applies only to shadow bindings; other bindings
@@ -2148,13 +2159,7 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
         const PokopiaGenericTexture *t = &draw->textures[i];
         if (t->texel)
             continue;
-        const bool swizzled = t->swizzle[0] | t->swizzle[1] | t->swizzle[2] | t->swizzle[3];
-        static const uint8_t identity[4] = {2, 3, 4, 5}; /* NVN TextureSwizzle R, G, B, A */
-        work.texture_views[i] = t->as_array ?
-            pokopia_vk_texture_typed_view(adapter, t->texture, t->view_format, swizzled ? t->swizzle : identity,
-                                          VK_IMAGE_VIEW_TYPE_2D_ARRAY) :
-            swizzled ? pokopia_vk_texture_swizzle_view(adapter, t->texture, t->view_format, t->swizzle) :
-            sampled_view(t->texture, t->view_format);
+        work.texture_views[i] = generic_sampled_view(adapter, t);
         if (!work.texture_views[i]) {
             snprintf(pokopia_generic_reject, sizeof pokopia_generic_reject,
                      "texture %u swizzled view failed fmt=%d swz=%u%u%u%u", i, (int)t->texture->format,
@@ -2671,7 +2676,12 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
             bool written = false;
             for (uint32_t j = 0; j < c->image_count; ++j)
                 written |= c->images[j].texture == t->texture;
-            images[i] = (VkDescriptorImageInfo){samplers[i], sampled_view(t->texture, t->view_format),
+            const VkImageView view = generic_sampled_view(adapter, t);
+            if (!view) {
+                result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                break;
+            }
+            images[i] = (VkDescriptorImageInfo){samplers[i], view,
                 written ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             writes[count++] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[2], .dstBinding = t->binding,

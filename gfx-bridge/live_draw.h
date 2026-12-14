@@ -89,6 +89,8 @@ typedef struct {
     bool shadow;
     /* R73: a 2D texture bound where the shader declares a 2D array. */
     bool as_array;
+    /* A square six-layer image can also be sampled with a cube binding. */
+    bool as_cube;
     /* R73: a texTextureBuffer binding is a uniform texel buffer; texture is
      * the NVN buffer texture and the image fields are unused. */
     PokopiaVkTexel *texel;
