@@ -146,7 +146,8 @@ VkResult pokopia_vk_copy_texture(PokopiaVkAdapter *adapter, PokopiaVkTexture *so
 VkImageView pokopia_vk_texture_swizzle_view(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture,
                                             VkFormat view_format, const uint8_t swizzle[4]);
 VkImageView pokopia_vk_texture_typed_view(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture,
-                                          VkFormat view_format, const uint8_t swizzle[4], VkImageViewType view_type);
+                                          VkFormat view_format, const uint8_t swizzle[4], VkImageViewType view_type,
+                                          VkImageAspectFlags aspect);
 /* R73: debug readback of one level and layer to a raw "PDMP" file. */
 VkResult pokopia_vk_texture_dump(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, uint32_t level,
                                  uint32_t layer, const char *path);

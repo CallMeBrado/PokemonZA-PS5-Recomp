@@ -3532,6 +3532,25 @@ PokopiaVkTexture *(*nvn_replay_texel_placeholder)(uint64_t bytes);
 /* R87: set by the loader (see pokopia_vk_volume_placeholder). */
 void *(*nvn_replay_volume_placeholder)(const NvnFrontTextureConfig *like, uint32_t rgba8);
 
+/* A view can override the plane set by the texture builder. Z-A binds
+ * a D32S8 image twice to fetch material flags and depth independently.
+ * Zero selects the original view, which also covers color descriptors
+ * whose view builders unconditionally set a depth/stencil mode. */
+static bool sampled_aspect(const NvnFrontTextureDescriptorInfo *desc, VkImageAspectFlags aspects,
+                           VkImageAspectFlags *out)
+{
+    *out = 0;
+    if (!desc->has_view || !(desc->view[7] & 16u) || !(aspects & VK_IMAGE_ASPECT_DEPTH_BIT))
+        return true;
+    const unsigned mode = desc->view[7] >> 6;
+    const VkImageAspectFlags aspect = mode ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (mode > 1 || !(aspects & aspect))
+        return false;
+    if (mode != desc->texture.create_info.config.depth_stencil_mode)
+        *out = aspect;
+    return true;
+}
+
 static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t record_texture_pool,
                                     uint64_t record_sampler_pool, uint64_t handle,
                                     uint32_t expected_target, PokopiaGenericTexture *out, NvnFrontTextureInfo *info,
@@ -3638,6 +3657,8 @@ static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t r
     out->texture = desc.texture.native;
     out->guest_info = info;
     out->view_format = sample.view_format;
+    if (!sampled_aspect(&desc, native->aspects, &out->view_aspect))
+        return false;
     out->as_array = as_array;
     out->as_cube = as_cube;
     return true;

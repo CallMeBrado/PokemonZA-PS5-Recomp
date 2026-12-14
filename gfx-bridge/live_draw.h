@@ -83,6 +83,7 @@ typedef struct {
     PokopiaVkTexture *texture;
     const NvnFrontTextureInfo *guest_info;
     VkFormat view_format;
+    VkImageAspectFlags view_aspect; /* 0 uses the default sampled view */
     NvnFrontSamplerInfo sampler;
     uint8_t swizzle[4]; /* R66: NVN TextureSwizzle per component; all zero = identity */
     /* R73: a texTexture*|Shadow binding samples with depth comparison. */

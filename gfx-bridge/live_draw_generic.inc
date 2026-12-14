@@ -64,9 +64,12 @@ static VkImageView generic_sampled_view(PokopiaVkAdapter *adapter, const Pokopia
 {
     const bool swizzled = t->swizzle[0] | t->swizzle[1] | t->swizzle[2] | t->swizzle[3];
     static const uint8_t identity[4] = {2, 3, 4, 5};
-    if (t->as_array || t->as_cube)
+    if (t->as_array || t->as_cube || t->view_aspect) {
+        const VkImageViewType type = t->as_cube ? VK_IMAGE_VIEW_TYPE_CUBE :
+            t->as_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : t->texture->sample_view_type;
         return pokopia_vk_texture_typed_view(adapter, t->texture, t->view_format, swizzled ? t->swizzle : identity,
-                                             t->as_cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+                                             type, t->view_aspect ? t->view_aspect : VK_IMAGE_ASPECT_COLOR_BIT);
+    }
     return swizzled ? pokopia_vk_texture_swizzle_view(adapter, t->texture, t->view_format, t->swizzle) :
                       sampled_view(t->texture, t->view_format);
 }

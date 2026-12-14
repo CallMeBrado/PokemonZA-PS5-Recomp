@@ -1932,18 +1932,19 @@ fail:
 VkImageView pokopia_vk_texture_swizzle_view(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture,
                                             VkFormat view_format, const uint8_t swizzle[4])
 {
-    return pokopia_vk_texture_typed_view(adapter, texture, view_format, swizzle, texture ? texture->sample_view_type :
-                                                                                           VK_IMAGE_VIEW_TYPE_2D);
+    const VkImageViewType type = texture ? texture->sample_view_type : VK_IMAGE_VIEW_TYPE_2D;
+    return pokopia_vk_texture_typed_view(adapter, texture, view_format, swizzle, type, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
 /* R73: also a view of another type, such as a one-layer 2D array view of a 2D
  * texture bound where the shader declares a 2D array. */
 VkImageView pokopia_vk_texture_typed_view(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture,
-                                          VkFormat view_format, const uint8_t swizzle[4], VkImageViewType view_type)
+                                          VkFormat view_format, const uint8_t swizzle[4], VkImageViewType view_type,
+                                          VkImageAspectFlags aspect)
 {
     enum { SLOTS = sizeof texture->swizzle_views / sizeof texture->swizzle_views[0] };
     if (!adapter || !texture || !texture->backing.image || texture->deferred ||
-        texture->aspects != VK_IMAGE_ASPECT_COLOR_BIT || swizzle[0] > 5 || swizzle[1] > 5 ||
+        !(texture->aspects & aspect) || (aspect & (aspect - 1)) || swizzle[0] > 5 || swizzle[1] > 5 ||
         swizzle[2] > 5 || swizzle[3] > 5 || (unsigned)view_type > 6)
         return VK_NULL_HANDLE;
     if (view_type == VK_IMAGE_VIEW_TYPE_CUBE &&
@@ -1954,7 +1955,7 @@ VkImageView pokopia_vk_texture_typed_view(PokopiaVkAdapter *adapter, PokopiaVkTe
         return VK_NULL_HANDLE;
     const uint64_t key = ((uint64_t)(uint32_t)format << 32) | ((uint64_t)swizzle[0] << 24) |
                          ((uint64_t)swizzle[1] << 16) | ((uint64_t)swizzle[2] << 8) | swizzle[3] | (1ull << 31) |
-                         ((uint64_t)view_type << 28);
+                         ((uint64_t)view_type << 28) | ((uint64_t)aspect << 12);
     size_t slot = 0;
     for (; slot < SLOTS && texture->swizzle_views[slot].view; ++slot)
         if (texture->swizzle_views[slot].key == key)
@@ -1974,7 +1975,7 @@ VkImageView pokopia_vk_texture_typed_view(PokopiaVkAdapter *adapter, PokopiaVkTe
         .image = texture->backing.image, .viewType = view_type, .format = format,
         .components = {(VkComponentSwizzle)(swizzle[0] + 1), (VkComponentSwizzle)(swizzle[1] + 1),
                        (VkComponentSwizzle)(swizzle[2] + 1), (VkComponentSwizzle)(swizzle[3] + 1)},
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS},
+        .subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS},
     };
     VkImageView view = VK_NULL_HANDLE;
     if (create_view(adapter->device, &info, NULL, &view) != VK_SUCCESS)
@@ -1982,8 +1983,8 @@ VkImageView pokopia_vk_texture_typed_view(PokopiaVkAdapter *adapter, PokopiaVkTe
     texture->swizzle_views[slot].key = key;
     texture->swizzle_views[slot].view = view;
     if (adapter->log) {
-        fprintf(adapter->log, "NVN swizzled view %ux%u format=%d swizzle=%u%u%u%u\n", texture->extent.width,
-                texture->extent.height, (int)format, swizzle[0], swizzle[1], swizzle[2], swizzle[3]);
+        fprintf(adapter->log, "NVN swizzled view %ux%u format=%d aspect=%u swizzle=%u%u%u%u\n", texture->extent.width,
+                texture->extent.height, (int)format, aspect, swizzle[0], swizzle[1], swizzle[2], swizzle[3]);
         fflush(adapter->log);
     }
     return view;

@@ -171,8 +171,28 @@ static void test_stream_bounds(void)
     assert(!next_payload(&list, &pos, &kind, &size) && !pos);
 }
 
+static void test_sampled_aspects(void)
+{
+    const VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    NvnFrontTextureDescriptorInfo d = {.has_view = true};
+    VkImageAspectFlags view;
+    d.view[7] = 0x50; /* explicit stencil */
+    assert(sampled_aspect(&d, both, &view) && view == VK_IMAGE_ASPECT_STENCIL_BIT);
+    assert(!sampled_aspect(&d, VK_IMAGE_ASPECT_DEPTH_BIT, &view));
+    assert(sampled_aspect(&d, VK_IMAGE_ASPECT_COLOR_BIT, &view) && !view);
+    d.texture.create_info.config.depth_stencil_mode = 1;
+    assert(sampled_aspect(&d, both, &view) && !view);
+    d.view[7] = 0x10; /* explicit depth */
+    assert(sampled_aspect(&d, both, &view) && view == VK_IMAGE_ASPECT_DEPTH_BIT);
+    d.view[7] = 0x90; /* reserved */
+    assert(!sampled_aspect(&d, both, &view));
+    d.has_view = false;
+    assert(sampled_aspect(&d, both, &view) && !view);
+}
+
 int main(void)
 {
+    test_sampled_aspects();
     test_stream_bounds();
     test_scissor_bounds();
     test_draw_encoding();
