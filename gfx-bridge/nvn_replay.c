@@ -4838,6 +4838,19 @@ static bool resolve_compute_texel(const NvnReplayConfig *config, uint64_t device
     return true;
 }
 
+/* In these two emitter shaders the entire depth collision block (camera
+ * constants at c[0]+0x98 and both 2D samplers) is dominated by a test of
+ * bit 1 of word 23 at c[0]+0x9c. No other shader or flag layout is implied. */
+static bool inactive_particle_depth(const char *hash, PokopiaLiveDrawSpan params)
+{
+    if (!params.data || params.bytes < 24 * sizeof(uint32_t) ||
+        (strcmp(hash, "c0e69084a52b85b7") && strcmp(hash, "be98bba3e9aefe6f")))
+        return false;
+    uint32_t flags;
+    memcpy(&flags, (const uint8_t *)params.data + 23 * sizeof flags, sizeof flags);
+    return !(flags & 2u);
+}
+
 /* R73: a compute shader's resources are found through c[0], which the NVN
  * driver packs per shader: uniform-buffer descriptors (16 bytes) from 0x10 up
  * to the highest uniform slot used, then storage buffers (16 bytes), texture
@@ -4936,6 +4949,7 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
     NvnFrontTextureInfo infos[POKOPIA_COMPUTE_TEXTURES];
     uint64_t texel_sources[POKOPIA_COMPUTE_TEXTURES] = {0};
     int c0_uniform = -1;
+    bool depth_inactive = false;
     for (unsigned i = 0; i < token_count; ++i) {
         const unsigned offset = tokens[i].offset;
         switch (tokens[i].kind) {
@@ -5002,6 +5016,8 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
                 COMPUTE_SKIP(uniform ? "general compute: uniform as storage not bound" :
                                        "general compute: storage buffer not bound");
             }
+            if (uniform && slot == 6)
+                depth_inactive = inactive_particle_depth(hash, span);
             void *writeback = NULL;
             if (!uniform) {
                 writeback = config->write_guest(config->opaque, range.address, range.size);
@@ -5026,7 +5042,12 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
             if ((!separate && (nvn1 || offset < ssbo_end || (offset - ssbo_end) % 8)) ||
                 slot >= TEXTURE_SLOTS || c.texture_count == POKOPIA_COMPUTE_TEXTURES)
                 COMPUTE_SKIP("general compute: texture slot out of range");
-            const uint64_t handle = record->textures[slot];
+            uint64_t handle = record->textures[slot];
+            /* Vulkan requires a valid descriptor even for the untaken branch.
+             * Reuse the companion 2D view for the unbound depth sampler only
+             * when the emitter explicitly disables depth collisions. */
+            if (!handle && depth_inactive && tokens[i].kind == 'T' && tokens[i].target == 1 && slot == 4)
+                handle = record->textures[28];
             if (!separate)
                 memcpy(c0 + offset, &handle, 8);
             PokopiaGenericTexture *t = &c.textures[c.texture_count];

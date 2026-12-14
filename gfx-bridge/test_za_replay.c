@@ -292,6 +292,23 @@ static void test_compute_submit(void)
     assert(first.uniform_mask[cp] == 32 && !first.uniforms[cp][5].address);
 }
 
+static void test_particle_depth(void)
+{
+    uint32_t words[24] = {0};
+    PokopiaLiveDrawSpan params = {words, sizeof words};
+    const char *emitters[] = {"c0e69084a52b85b7", "be98bba3e9aefe6f"};
+    for (unsigned i = 0; i < 2; ++i) {
+        words[23] = 5;
+        assert(inactive_particle_depth(emitters[i], params));
+        words[23] |= 2;
+        assert(!inactive_particle_depth(emitters[i], params));
+        words[23] = 0;
+        assert(!inactive_particle_depth(emitters[i], (PokopiaLiveDrawSpan){words, sizeof words - 1}));
+        assert(!inactive_particle_depth(emitters[i], (PokopiaLiveDrawSpan){0}));
+    }
+    assert(!inactive_particle_depth("other", params));
+}
+
 static void test_storage_outputs(void)
 {
     NvnFrontTextureInfo info = {0};
@@ -323,6 +340,7 @@ int main(void)
 {
     test_storage_outputs();
     test_compute_submit();
+    test_particle_depth();
     test_particle_mesh();
     test_bloom_inputs();
     test_sampled_aspects();
