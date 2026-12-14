@@ -459,68 +459,71 @@ bool pokopia_vk_program_require_stage(const PokopiaVkProgram *program, NvnShader
     return false;
 }
 
-/* Temporary Z-A deferred lighting fallback. The station has valid sRGB
- * albedo at binding 132 but this particular lighting pass produces a black
- * HDR image. Reuse the game's G-buffer, visibility and emissive pass. Leave
- * sky, transparent draws, post-processing and UI to their original shaders.
- * Build with ZA_ORIGINAL_LIGHTING to diagnose the native lighting pass.
- * Regenerate with glslangValidator -V -Os followed by
- * spirv-opt --strip-debug --compact-ids.
-#version 450
-layout(set=2,binding=132) uniform sampler2D albedo;
-layout(set=2,binding=131) uniform sampler2D emission;
-layout(set=2,binding=136) uniform sampler2D visibility;
-layout(location=0) out vec4 color;
-void main()
+/* Z-A's fullscreen triangle exports location 0.xy. The deferred pass
+ * divides by location 0.w, which the translated vertex shader leaves
+ * undefined. Supply the missing homogeneous coordinate before returning.
+ * Only accept the simple, single-return vec4 output used by this shader.
+ * The original fragment stage then handles lighting, shadows and fog. */
+static uint32_t *spirv_screen_w(const uint32_t *src, size_t count, size_t *new_count)
 {
-    ivec2 p = ivec2(gl_FragCoord.xy);
-    vec3 base = texelFetch(albedo, p, 0).rgb;
-    vec3 glow = texelFetch(emission, p, 0).rgb;
-    float ao = texelFetch(visibility, p / 2, 0).r;
-    color = vec4(base * (0.48 + 0.42 * ao) + glow, 1.0);
+    enum { TYPE_INT = 21, TYPE_FLOAT = 22, TYPE_VECTOR = 23, TYPE_POINTER = 32,
+           CONSTANT = 43, VARIABLE = 59, STORE = 62, ACCESS = 65, DECORATE = 71,
+           RETURN = 253, OUTPUT = 3, LOCATION = 30 };
+    if (count < 5 || src[0] != 0x07230203u || !src[3] || src[3] == UINT32_MAX)
+        return NULL;
+    uint32_t loc = 0, f32 = 0, i32 = 0, vec4 = 0, scalar_ptr = 0, vector_ptr = 0;
+    uint32_t output = 0, one = 0, three = 0;
+    size_t end = 0;
+    for (size_t i = 5; i < count;) {
+        const uint32_t *w = src + i;
+        const uint32_t n = w[0] >> 16, op = w[0] & 0xffffu;
+        if (!n || n > count - i)
+            return NULL;
+        if (op == DECORATE && n == 4 && w[2] == LOCATION && !w[3])
+            loc = w[1];
+        if (op == TYPE_FLOAT && n == 3 && w[2] == 32)
+            f32 = w[1];
+        if (op == TYPE_INT && n == 4 && w[2] == 32 && w[3] == 1)
+            i32 = w[1];
+        if (op == TYPE_VECTOR && n == 4 && w[2] == f32 && w[3] == 4)
+            vec4 = w[1];
+        if (op == TYPE_POINTER && n == 4 && w[2] == OUTPUT) {
+            if (w[3] == f32) scalar_ptr = w[1];
+            if (w[3] == vec4) vector_ptr = w[1];
+        }
+        if (op == VARIABLE && n == 4 && w[1] == vector_ptr && w[2] == loc && w[3] == OUTPUT)
+            output = w[2];
+        if (op == CONSTANT && n == 4) {
+            if (w[1] == f32 && w[3] == 0x3f800000u) one = w[2];
+            if (w[1] == i32 && w[3] == 3) three = w[2];
+        }
+        /* Let future translations that already initialize W stand. */
+        if (output && ((op == ACCESS && n >= 5 && w[3] == output && w[4] == three) ||
+                       (op == STORE && n >= 3 && w[1] == output)))
+            return NULL;
+        if (op == RETURN) {
+            if (end || n != 1)
+                return NULL;
+            end = i;
+        }
+        i += n;
+    }
+    if (!end || !output || !scalar_ptr || !one || !three)
+        return NULL;
+    const uint32_t id = src[3];
+    const uint32_t extra[] = {(5u << 16) | ACCESS, scalar_ptr, id, output, three,
+                              (3u << 16) | STORE, id, one};
+    const size_t added = sizeof extra / sizeof *extra;
+    uint32_t *out = malloc((count + added) * sizeof *out);
+    if (!out)
+        return NULL;
+    memcpy(out, src, end * sizeof *src);
+    out[3] = id + 1;
+    memcpy(out + end, extra, sizeof extra);
+    memcpy(out + end + added, src + end, (count - end) * sizeof *src);
+    *new_count = count + added;
+    return out;
 }
- */
-#ifndef ZA_ORIGINAL_LIGHTING
-static const uint32_t za_ambient_lighting[] = {
-    0x07230203, 0x00010000, 0x0008000b, 0x00000034, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
-    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
-    0x0007000f, 0x00000004, 0x00000002, 0x6e69616d, 0x00000000, 0x00000003, 0x00000004, 0x00030010,
-    0x00000002, 0x00000007, 0x00040047, 0x00000003, 0x0000000b, 0x0000000f, 0x00040047, 0x00000005,
-    0x00000021, 0x00000084, 0x00040047, 0x00000005, 0x00000022, 0x00000002, 0x00040047, 0x00000006,
-    0x00000021, 0x00000083, 0x00040047, 0x00000006, 0x00000022, 0x00000002, 0x00040047, 0x00000007,
-    0x00000021, 0x00000088, 0x00040047, 0x00000007, 0x00000022, 0x00000002, 0x00040047, 0x00000004,
-    0x0000001e, 0x00000000, 0x00020013, 0x00000008, 0x00030021, 0x00000009, 0x00000008, 0x00040015,
-    0x0000000a, 0x00000020, 0x00000001, 0x00040017, 0x0000000b, 0x0000000a, 0x00000002, 0x00030016,
-    0x0000000c, 0x00000020, 0x00040017, 0x0000000d, 0x0000000c, 0x00000004, 0x00040020, 0x0000000e,
-    0x00000001, 0x0000000d, 0x0004003b, 0x0000000e, 0x00000003, 0x00000001, 0x00040017, 0x0000000f,
-    0x0000000c, 0x00000002, 0x00040017, 0x00000010, 0x0000000c, 0x00000003, 0x00090019, 0x00000011,
-    0x0000000c, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b,
-    0x00000012, 0x00000011, 0x00040020, 0x00000013, 0x00000000, 0x00000012, 0x0004003b, 0x00000013,
-    0x00000005, 0x00000000, 0x0004002b, 0x0000000a, 0x00000014, 0x00000000, 0x0004003b, 0x00000013,
-    0x00000006, 0x00000000, 0x0004003b, 0x00000013, 0x00000007, 0x00000000, 0x0004002b, 0x0000000a,
-    0x00000015, 0x00000002, 0x00040020, 0x00000016, 0x00000003, 0x0000000d, 0x0004003b, 0x00000016,
-    0x00000004, 0x00000003, 0x0004002b, 0x0000000c, 0x00000017, 0x3ef5c28f, 0x0004002b, 0x0000000c,
-    0x00000018, 0x3ed70a3d, 0x0004002b, 0x0000000c, 0x00000019, 0x3f800000, 0x0005002c, 0x0000000b,
-    0x0000001a, 0x00000015, 0x00000015, 0x00050036, 0x00000008, 0x00000002, 0x00000000, 0x00000009,
-    0x000200f8, 0x0000001b, 0x0004003d, 0x0000000d, 0x0000001c, 0x00000003, 0x0007004f, 0x0000000f,
-    0x0000001d, 0x0000001c, 0x0000001c, 0x00000000, 0x00000001, 0x0004006e, 0x0000000b, 0x0000001e,
-    0x0000001d, 0x0004003d, 0x00000012, 0x0000001f, 0x00000005, 0x00040064, 0x00000011, 0x00000020,
-    0x0000001f, 0x0007005f, 0x0000000d, 0x00000021, 0x00000020, 0x0000001e, 0x00000002, 0x00000014,
-    0x0008004f, 0x00000010, 0x00000022, 0x00000021, 0x00000021, 0x00000000, 0x00000001, 0x00000002,
-    0x0004003d, 0x00000012, 0x00000023, 0x00000006, 0x00040064, 0x00000011, 0x00000024, 0x00000023,
-    0x0007005f, 0x0000000d, 0x00000025, 0x00000024, 0x0000001e, 0x00000002, 0x00000014, 0x0008004f,
-    0x00000010, 0x00000026, 0x00000025, 0x00000025, 0x00000000, 0x00000001, 0x00000002, 0x0004003d,
-    0x00000012, 0x00000027, 0x00000007, 0x00050087, 0x0000000b, 0x00000028, 0x0000001e, 0x0000001a,
-    0x00040064, 0x00000011, 0x00000029, 0x00000027, 0x0007005f, 0x0000000d, 0x0000002a, 0x00000029,
-    0x00000028, 0x00000002, 0x00000014, 0x00050051, 0x0000000c, 0x0000002b, 0x0000002a, 0x00000000,
-    0x00050085, 0x0000000c, 0x0000002c, 0x00000018, 0x0000002b, 0x00050081, 0x0000000c, 0x0000002d,
-    0x00000017, 0x0000002c, 0x0005008e, 0x00000010, 0x0000002e, 0x00000022, 0x0000002d, 0x00050081,
-    0x00000010, 0x0000002f, 0x0000002e, 0x00000026, 0x00050051, 0x0000000c, 0x00000030, 0x0000002f,
-    0x00000000, 0x00050051, 0x0000000c, 0x00000031, 0x0000002f, 0x00000001, 0x00050051, 0x0000000c,
-    0x00000032, 0x0000002f, 0x00000002, 0x00070050, 0x0000000d, 0x00000033, 0x00000030, 0x00000031,
-    0x00000032, 0x00000019, 0x0003003e, 0x00000004, 0x00000033, 0x000100fd, 0x00010038,
-};
-#endif
 
 bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShaderStage stage,
                                       PokopiaVkProgramModule *out)
@@ -554,19 +557,23 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
                 cached.word_count, guarded_count);
         fflush(program->log);
     }
-    VkShaderModuleCreateInfo create_info = {
+    if (stage == NVN_SHADER_VERTEX && !strcmp(linked->hash, "66765f6f1c05da6b")) {
+        size_t count;
+        uint32_t *fixed = spirv_screen_w(guarded ? guarded : cached.words,
+                                         guarded ? guarded_count : cached.word_count, &count);
+        if (fixed) {
+            free(guarded);
+            guarded = fixed;
+            guarded_count = count;
+            if (program->log)
+                fputs("Z-A fullscreen vertex output W initialized for deferred lighting\n", program->log);
+        }
+    }
+    const VkShaderModuleCreateInfo create_info = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = (guarded ? guarded_count : cached.word_count) * sizeof *cached.words,
         .pCode = guarded ? guarded : cached.words,
     };
-#ifndef ZA_ORIGINAL_LIGHTING
-    if (stage == NVN_SHADER_FRAGMENT && !strcmp(linked->hash, "041e758c68a9d534") && !strcmp(cached.entry, "main")) {
-        create_info.codeSize = sizeof za_ambient_lighting;
-        create_info.pCode = za_ambient_lighting;
-        if (program->log)
-            fputs("Z-A deferred lighting using albedo, visibility and emission\n", program->log);
-    }
-#endif
     VkShaderModule module = VK_NULL_HANDLE;
     VkResult result = program->create(program->device, &create_info, NULL, &module);
     free(guarded);
