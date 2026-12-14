@@ -3,6 +3,19 @@
 #define POKOPIA_VK_PROGRAM_H
 
 #include "vk_adapter.h"
+#include <string.h>
+
+/* Visibility kernels with 32-lane ballots and duplicated atomic reservations. */
+static inline unsigned pokopia_visibility_reservations(const char *hash)
+{
+    if (!hash)
+        return 0;
+    if (!strcmp(hash, "3003b4e9a2f98ebd"))
+        return 6;
+    if (!strcmp(hash, "5b01aa100b64f5f1") || !strcmp(hash, "5c32e6da7958e4b8"))
+        return 7;
+    return 0;
+}
 
 typedef struct PokopiaVkProgram PokopiaVkProgram;
 

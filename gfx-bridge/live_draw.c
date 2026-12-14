@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "live_draw.h"
+#include "vk_program.h"
 #include "vk_flush.h"
 #include <inttypes.h>
 #include "vk_ledger.h"

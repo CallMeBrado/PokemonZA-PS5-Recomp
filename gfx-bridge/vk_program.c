@@ -708,8 +708,7 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
         fflush(program->log);
     }
     if (stage == NVN_SHADER_COMPUTE) {
-        const unsigned pairs = !strcmp(linked->hash, "3003b4e9a2f98ebd") ? 6 :
-            (!strcmp(linked->hash, "5b01aa100b64f5f1") || !strcmp(linked->hash, "5c32e6da7958e4b8")) ? 7 : 0;
+        const unsigned pairs = pokopia_visibility_reservations(linked->hash);
         const size_t count = guarded ? guarded_count : cached.word_count;
         uint32_t *fixed = spirv_visibility(guarded ? guarded : cached.words, count, pairs);
         if (fixed) {

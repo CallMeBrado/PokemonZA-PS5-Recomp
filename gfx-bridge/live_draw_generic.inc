@@ -3203,10 +3203,17 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
             fn.UpdateDescriptorSets(device, count, writes, 0, NULL);
     }
     if (result == VK_SUCCESS && compute_hit < 0) {
+        /* These kernels read only word zero of ballot and subgroup masks and
+         * shuffle within a 32-lane warp. Wave64 loses the upper half. */
+        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo warp = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            .requiredSubgroupSize = 32,
+        };
+        const bool wave32 = adapter->compute_subgroup_32 && pokopia_visibility_reservations(c->shader.hash);
         const VkComputePipelineCreateInfo info = {
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                      .module = c->shader.module, .pName = c->shader.entry},
+                      .pNext = wave32 ? &warp : NULL, .module = c->shader.module, .pName = c->shader.entry},
             .layout = pipeline_layout,
         };
         result = CreateComputePipelines(device, adapter->pipelines, 1, &info, NULL, &pipeline);

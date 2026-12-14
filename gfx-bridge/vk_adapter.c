@@ -1797,8 +1797,14 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
         };
         features2(adapter->physical, &available);
         {
+            VkPhysicalDeviceVulkan13Properties subgroup = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
+            };
+            VkPhysicalDeviceSubgroupProperties wave = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, .pNext = &subgroup,
+            };
             VkPhysicalDeviceTransformFeedbackPropertiesEXT limits = {
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT,
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT, .pNext = &wave,
             };
             VkPhysicalDeviceProperties2 props = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &limits,
@@ -1807,6 +1813,14 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
                 (PFN_vkGetPhysicalDeviceProperties2)proc(adapter->instance, "vkGetPhysicalDeviceProperties2");
             if (properties2)
                 properties2(adapter->physical, &props);
+            if (available_13.subgroupSizeControl && subgroup.minSubgroupSize <= 32 &&
+                subgroup.maxSubgroupSize >= 32 && (subgroup.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+                enabled_13.subgroupSizeControl = VK_TRUE;
+                adapter->compute_subgroup_32 = true;
+            }
+            if (log)
+                fprintf(log, "Compute subgroup default=%u range=%u..%u visibility32=%u\n", wave.subgroupSize,
+                        subgroup.minSubgroupSize, subgroup.maxSubgroupSize, adapter->compute_subgroup_32);
 #ifdef __PROSPERO__
             if (xfb.transformFeedback && limits.maxTransformFeedbackBuffers >= 3 &&
                 limits.maxTransformFeedbackStreamDataSize >= 20 && limits.maxTransformFeedbackBufferDataSize >= 12 &&
