@@ -75,6 +75,39 @@ def link_or_copy(source, dest):
         shutil.copy2(source, dest)
 
 
+# The update loop owns one clock. Count elapsed time once per update,
+# before the original loop distributes a single mode to its active channels.
+ZA_FRAME_STEP = r"""
+struct ZaFrameStep {
+    int64_t remainder = 0;
+    uint64_t owner = 0;
+
+    uint32_t choose(uint64_t clock, uint32_t mode, uint64_t elapsed, bool native60) {
+        // One 59.94 Hz refresh or two 119.88 Hz refreshes. The original
+        // 30 fps path advances by 33,333,334 ns every other such period.
+        constexpr int64_t tick = 16683350;
+        if (clock != owner || !native60 || mode != 1 || !elapsed || elapsed >= 3 * tick) {
+            owner = clock;
+            remainder = 0;
+            return native60 && mode == 1 ? 0 : mode;
+        }
+        // Pay for one normal 60 Hz step. When a whole extra period has
+        // accumulated use the game's 30 Hz step for just this update.
+        // Keep fractional time but never queue a burst after a long frame.
+        remainder += static_cast<int64_t>(elapsed) - tick;
+        if (remainder < -tick)
+            remainder = -tick;
+        if (remainder < tick)
+            return 0;
+        remainder -= tick;
+        if (remainder >= tick)
+            remainder = tick - 1;
+        return 1;
+    }
+};
+"""
+
+
 def prepare_za_timing(source, folder):
     """Use the game's own duration table in the verified 393216 update loop.
 
@@ -92,8 +125,14 @@ def prepare_za_timing(source, folder):
     entry = text.index("L_7101b29738:", start, end) + len("L_7101b29738:")
     # pokopia_frame_limit_bits is already exported to the split runtime.
     decl = 'extern "C" uint32_t pokopia_frame_limit_bits(void);\n'
-    step = "\n  if (c->x[20] == 1 && pokopia_frame_limit_bits() == 0x42700000u) c->x[20] = 0;\n "
-    data = (text[:start] + decl + text[start:entry] + step + text[entry:]).encode()
+    step = """
+  {
+    static ZaFrameStep za_step;
+    c->x[20] = za_step.choose(c->x[19], (uint32_t)c->x[20], rd64(c->x[21] + 8),
+                              pokopia_frame_limit_bits() == 0x42700000u);
+  }
+ """
+    data = (text[:start] + decl + ZA_FRAME_STEP + text[start:entry] + step + text[entry:]).encode()
     dest = folder / source.name
     if not dest.is_file() or dest.read_bytes() != data:
         folder.mkdir(parents=True, exist_ok=True)
