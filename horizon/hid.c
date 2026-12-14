@@ -29,6 +29,7 @@ enum {
     ACTIVATE_NPAD_WITH_REVISION = 109,
     SET_HANDHELD_ACTIVATION_MODE = 128,
     GET_VIBRATION_DEVICE_INFO = 200,
+    SEND_VIBRATION_VALUE = 201,
     CREATE_VIBRATION_LIST = 203,
     SEND_VIBRATION_VALUES2 = 214,
     INITIALIZE_JCMS = 3110,
@@ -189,6 +190,66 @@ unsigned hzn_hid_vibration_sends;
 uint32_t hzn_hid_vibration_last_handle;
 float hzn_hid_vibration_last_amplitude;
 
+static HznHidReply apply_vibration_values(HznHidState *state, const HznHidConfig *config,
+                                          uint8_t *tls, size_t size, uint32_t command,
+                                          const uint32_t *handles, const HznHidVibrationValue *values,
+                                          size_t count)
+{
+    if (!hzn_cmif_reply(tls, size, false, 0, NULL))
+        return svc_result(INVALID_COMBINATION, command);
+    bool local_changed = false;
+    ++hzn_hid_vibration_sends; /* R96: rumble diagnostics, logged by the loader */
+    if (count) {
+        hzn_hid_vibration_last_handle = handles[0];
+        hzn_hid_vibration_last_amplitude = values[0].amplitude_low > values[0].amplitude_high ?
+                                           values[0].amplitude_low : values[0].amplitude_high;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t handle = handles[i] & 0x00ffffff;
+        for (size_t slot = 0; slot < state->vibration_device_count; ++slot) {
+            HznHidVibrationDevice *device = &state->vibration_devices[slot];
+            if (device->handle == handle) {
+                device->value = values[i];
+                local_changed |= (handle & 0xff00) == 0;
+                break;
+            }
+        }
+    }
+    if (local_changed && config && config->vibrate) {
+        /* All logical player-1 vibration handles share the two native motors. */
+        float low = 0, high = 0;
+        for (size_t slot = 0; slot < state->vibration_device_count; ++slot) {
+            const HznHidVibrationDevice *device = &state->vibration_devices[slot];
+            if (device->handle & 0xff00)
+                continue;
+            if (device->value.amplitude_low > low)
+                low = device->value.amplitude_low;
+            if (device->value.amplitude_high > high)
+                high = device->value.amplitude_high;
+        }
+        config->vibrate(config->opaque, low, high);
+    }
+    return svc_result(0, command);
+}
+
+static HznHidReply send_vibration_value(HznHidState *state, const HznHidConfig *config,
+                                        uint8_t *tls, size_t size, const HznCmifRequest *request)
+{
+    /* Command 201 carries one inline handle and value, padding, then the applet ID.
+     * Both the value and the handle must be copied before replying into TLS. */
+    if (request->raw_size != 52 || !request->has_pid || request->has_copy_handle ||
+        request->has_buffer_descriptors || hzn_cmif_read64(request->raw + 40) != state->aruid)
+        return svc_result(INVALID_COMBINATION, SEND_VIBRATION_VALUE);
+    const uint32_t handle = hzn_cmif_read32(request->raw + 16) & 0x00ffffff;
+    const uint32_t result = validate_vibration_device(handle);
+    if (result)
+        return svc_result(hzn_cmif_reply(tls, size, false, result, NULL) ? 0 : INVALID_COMBINATION,
+                          SEND_VIBRATION_VALUE);
+    HznHidVibrationValue value;
+    memcpy(&value, request->raw + 20, sizeof value);
+    return apply_vibration_values(state, config, tls, size, SEND_VIBRATION_VALUE, &handle, &value, 1);
+}
+
 static HznHidReply send_vibration_values(HznHidState *state, const HznHidConfig *config,
                                          uint8_t *tls, size_t size, const HznCmifRequest *request,
                                          HznGuestBuffer values_buffer)
@@ -213,41 +274,7 @@ static HznHidReply send_vibration_values(HznHidState *state, const HznHidConfig 
         memcpy(handles, ids, (size_t)handle_bytes);
         memcpy(values, data, (size_t)values_buffer.size);
     }
-    if (!hzn_cmif_reply(tls, size, false, 0, NULL))
-        return svc_result(INVALID_COMBINATION, command);
-    bool local_changed = false;
-    ++hzn_hid_vibration_sends; /* R96: rumble diagnostics, logged by the loader */
-    if (count) {
-        hzn_hid_vibration_last_handle = handles[0];
-        hzn_hid_vibration_last_amplitude = values[0].amplitude_low > values[0].amplitude_high ?
-                                           values[0].amplitude_low : values[0].amplitude_high;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        const uint32_t handle = handles[i] & 0x00ffffff;
-        for (size_t slot = 0; slot < state->vibration_device_count; ++slot) {
-            HznHidVibrationDevice *device = &state->vibration_devices[slot];
-            if (device->handle == handle) {
-                device->value = values[i];
-                local_changed |= (handle & 0xff00) == 0;
-                break;
-            }
-        }
-    }
-    if (local_changed && config->vibrate) {
-        /* All logical player-1 vibration handles share the two native motors. */
-        float low = 0, high = 0;
-        for (size_t slot = 0; slot < state->vibration_device_count; ++slot) {
-            const HznHidVibrationDevice *device = &state->vibration_devices[slot];
-            if (device->handle & 0xff00)
-                continue;
-            if (device->value.amplitude_low > low)
-                low = device->value.amplitude_low;
-            if (device->value.amplitude_high > high)
-                high = device->value.amplitude_high;
-        }
-        config->vibrate(config->opaque, low, high);
-    }
-    return svc_result(0, command);
+    return apply_vibration_values(state, config, tls, size, command, handles, values, count);
 }
 
 static HznHidReply initialize_mouse_memory(HznHidState *state, const HznHidConfig *config,
@@ -321,6 +348,8 @@ HznHidReply hzn_hid_send_sync(HznHidState *state, HznHidInterface endpoint, cons
     }
     if (request.type != 6 || (resource && command))
         return (HznHidReply){.command = command};
+    if (command == SEND_VIBRATION_VALUE)
+        return send_vibration_value(state, config, tls, size, &request);
     if (command == GET_VIBRATION_DEVICE_INFO)
         return vibration_device(state, tls, size, &request, command);
     if (command == INITIALIZE_NMOUSE || command == INITIALIZE_JCMS)

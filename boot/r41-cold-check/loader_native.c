@@ -7674,16 +7674,16 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
         const HznHidReply reply = hzn_hid_send_sync(&hid_state, endpoint, &config, tls, 0x100);
         if (!reply.handled)
             stop("unsupported HID command", reply.command);
-        if (reply.command == 214) { /* R96: SendVibrationValues2 diagnostics */
+        if (!reply.result && (reply.command == 201 || reply.command == 214)) {
             extern unsigned hzn_hid_vibration_sends;
             extern uint32_t hzn_hid_vibration_last_handle;
             extern float hzn_hid_vibration_last_amplitude;
             static unsigned logged;
             if (logged < 30 || (logged < 60 && hzn_hid_vibration_last_amplitude > 0)) {
                 ++logged;
-                fprintf(probe_log, "Rumble send #%u handle=%#" PRIx32 " amplitude=%.3f devices=%zu",
+                fprintf(probe_log, "Rumble send #%u handle=%#" PRIx32 " amplitude=%.3f command=%u devices=%zu",
                         hzn_hid_vibration_sends, hzn_hid_vibration_last_handle, hzn_hid_vibration_last_amplitude,
-                        hid_state.vibration_device_count);
+                        reply.command, hid_state.vibration_device_count);
                 for (size_t i = 0; i < hid_state.vibration_device_count; ++i)
                     fprintf(probe_log, " %#" PRIx32, hid_state.vibration_devices[i].handle);
                 fputc('\n', probe_log);
