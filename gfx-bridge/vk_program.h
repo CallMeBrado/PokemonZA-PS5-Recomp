@@ -28,6 +28,7 @@ bool pokopia_vk_program_require_stage(const PokopiaVkProgram *program, NvnShader
                                      PokopiaVkProgramStage *info);
 bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShaderStage stage,
                                       PokopiaVkProgramModule *out);
+bool pokopia_vk_program_acquire_feedback(const PokopiaVkProgram *program, PokopiaVkProgramModule *out);
 void pokopia_vk_program_release_module(const PokopiaVkProgram *program, PokopiaVkProgramModule *module);
 NvnFrontProgramLinkResult pokopia_vk_program_link(PokopiaVkProgram *program, const NvnShaderCache *cache,
     const NvnFrontShaderData *shaders, size_t count, FILE *log);

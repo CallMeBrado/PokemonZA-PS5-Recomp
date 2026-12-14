@@ -108,6 +108,7 @@ static bool generic_sampler(const NvnFrontSamplerInfo *s, bool shadow, VkSampler
 typedef struct {
     char vertex_hash[24], fragment_hash[24], vertex_entry[16], fragment_entry[16];
     uint32_t binding_count, attribute_count, uniform_count, texture_count, storage_count;
+    bool feedback;
     bool fragment_image;
     uint32_t storage_bindings[POKOPIA_GENERIC_STORAGE];
     VkVertexInputBindingDescription bindings[POKOPIA_GENERIC_STREAMS];
@@ -205,6 +206,8 @@ typedef struct {
     VkDescriptorSet sets[2]; /* uniforms and textures retain their original cache indices */
     VkDescriptorSet storage_set, image_set;
     VkDescriptorBufferInfo storage[POKOPIA_GENERIC_STORAGE];
+    VkBuffer feedback_buffers[3];
+    VkDeviceSize feedback_offsets[3], feedback_sizes[3];
     VkSampler samplers[POKOPIA_GENERIC_TEXTURES];
     VkPipeline pipeline;
     bool pipeline_cached;
@@ -1051,7 +1054,8 @@ static void generic_guest_import(const PokopiaVkAdapter *adapter, const DrawFunc
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external, .size = bytes,
             .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                     (adapter->max_feedback_bytes ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0),
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -1201,6 +1205,20 @@ static VkResult generic_upload(const PokopiaVkAdapter *adapter, const DrawFuncti
      * never a throwaway upload. Decline invalid ranges instead of pointing the GPU at another slot. */
     const VkPhysicalDeviceLimits *limits = &adapter->properties.limits;
     const size_t storage_align = limits->minStorageBufferOffsetAlignment ? limits->minStorageBufferOffsetAlignment : 16;
+    if (draw->feedback[0].data) {
+        if (!adapter->max_feedback_bytes || draw->target || draw->depth_target || draw->index_count ||
+            draw->topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST || !draw->vertex_count || draw->first_vertex ||
+            draw->instance_count != 1 || draw->first_instance)
+            GENERIC_REJECT("unsupported feedback draw");
+        for (unsigned i = 0; i < 3; ++i) {
+            const PokopiaLiveDrawSpan dest = draw->feedback[i];
+            if (!dest.data || dest.bytes != (uint64_t)draw->vertex_count * (i ? 4 : 12) ||
+                dest.bytes > adapter->max_feedback_bytes || !generic_guest_bind(dest.data, dest.bytes, 4, false,
+                    &work->feedback_buffers[i], &work->feedback_offsets[i]))
+                GENERIC_REJECT("feedback output %u unavailable (%zu bytes)", i, dest.bytes);
+            work->feedback_sizes[i] = dest.bytes;
+        }
+    }
     uint32_t stage_counts[2] = {0};
     for (uint32_t i = 0; i < draw->storage_count; ++i) {
         const PokopiaDrawStorage *s = &draw->storage[i];
@@ -1650,6 +1668,7 @@ static void generic_key(const PokopiaGenericDraw *draw, GenericKey *key)
     memcpy(key->bindings, draw->bindings, draw->binding_count * sizeof draw->bindings[0]);
     memcpy(key->attributes, draw->attributes, draw->attribute_count * sizeof draw->attributes[0]);
     key->fragment_image = draw->fragment_image != NULL;
+    key->feedback = draw->feedback[0].data != NULL;
     key->storage_count = draw->storage_count;
     for (uint32_t i = 0; i < draw->storage_count; ++i)
         key->storage_bindings[i] = draw->storage[i].binding |
@@ -1760,6 +1779,7 @@ static VkResult generic_pipeline(VkDevice device, const DrawFunctions *fn, const
     };
     const VkPipelineRasterizationStateCreateInfo raster = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .rasterizerDiscardEnable = key.feedback,
         .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = draw->cull_mode, .frontFace = draw->front_face,
         .depthBiasEnable = draw->depth_bias, .depthBiasConstantFactor = draw->depth_bias ? draw->depth_bias_units : 0.0f,
         .depthBiasSlopeFactor = draw->depth_bias ? draw->depth_bias_factor : 0.0f,
@@ -1861,7 +1881,8 @@ static void generic_storage_barrier(const DrawFunctions *fn, VkCommandBuffer com
         0, 1, &barrier, 0, NULL, 0, NULL);
 }
 
-static VkResult generic_record(const DrawFunctions *fn, const PokopiaGenericDraw *draw, const GenericWork *work,
+static VkResult generic_record(const PokopiaVkAdapter *adapter, const DrawFunctions *fn,
+                               const PokopiaGenericDraw *draw, const GenericWork *work,
                                VkCommandBuffer command)
 {
     (void)work->command;
@@ -1874,7 +1895,8 @@ static VkResult generic_record(const DrawFunctions *fn, const PokopiaGenericDraw
     const bool stencil = draw->depth_target && (draw->depth_target->aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     /* R76: stay in the open rendering when the attachments match and no
      * sampled texture needs a transition, clear or barrier. */
-    bool merge = !draw->fragment_image && generic_batch.rendering && generic_batch.rendering_colors == target_count &&
+    const bool feedback = draw->feedback[0].data != NULL;
+    bool merge = !feedback && !draw->fragment_image && generic_batch.rendering && generic_batch.rendering_colors == target_count &&
         !memcmp(generic_batch.rendering_views, target_views, sizeof target_views) &&
         generic_batch.rendering_depth == depth_view && generic_batch.rendering_stencil == stencil &&
         generic_batch.rendering_extent.width == draw->extent.width &&
@@ -2011,6 +2033,11 @@ static VkResult generic_record(const DrawFunctions *fn, const PokopiaGenericDraw
         gp_mark(command, GP_PASS, draw->extent.width, draw->extent.height,
                 color_count && colors[0] ? (uint32_t)colors[0]->format : 0,
                 draw->depth_target ? (uint32_t)draw->depth_target->format : 0);
+    if (feedback) {
+        /* A previous pass may still be reading the same imported vertex ranges. */
+        fn->CmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT, 0, 0, NULL, 0, NULL, 0, NULL);
+    }
     fn->CmdBeginRendering(command, &rendering);
     generic_batch.rendering = true;
     generic_batch.rendering_colors = target_count;
@@ -2054,6 +2081,10 @@ draw_only:;
         fn->CmdBindVertexBuffers(command, draw->bindings[i].binding, 1,
                                  work->stream_buffers[i] ? &work->stream_buffers[i] : &work->buffer,
                                  &work->stream_offsets[i]);
+    if (feedback) {
+        adapter->bind_feedback(command, 0, 3, work->feedback_buffers, work->feedback_offsets, work->feedback_sizes);
+        adapter->begin_feedback(command, 0, 0, NULL, NULL);
+    }
     if (draw->index_count) {
         fn->CmdBindIndexBuffer(command, work->index_buffer ? work->index_buffer : work->buffer, work->index_offset,
                                draw->index_type);
@@ -2062,6 +2093,22 @@ draw_only:;
     } else {
         fn->CmdDraw(command, draw->vertex_count, draw->instance_count ? draw->instance_count : 1,
                     draw->first_vertex, draw->first_instance);
+    }
+    if (feedback) {
+        adapter->end_feedback(command, 0, 0, NULL, NULL);
+        generic_end_rendering();
+        const VkMemoryBarrier publish = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT,
+            .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+        };
+        fn->CmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+                               VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0,
+                               1, &publish, 0, NULL, 0, NULL);
+        ++pokopia_vk_guest_write_epoch;
     }
     if (draw->storage_count) {
         generic_end_rendering();
@@ -2104,7 +2151,7 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
     if (!adapter || !adapter->device || !adapter->queue || !adapter->get_device_proc ||
         !completed_render_serial || adapter->render_serial == UINT64_MAX)
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (!draw || !draw->extent.width || !draw->extent.height || (!draw->target && !draw->depth_target) ||
+    if (!draw || !draw->extent.width || !draw->extent.height || (!draw->target && !draw->depth_target && !draw->feedback[0].data) ||
         !draw->vertex_shader.module || !draw->vertex_shader.entry ||
         (draw->target && (!draw->fragment_shader.module || !draw->fragment_shader.entry ||
                           !draw->target->backing.image || !draw->target->view ||
@@ -2272,7 +2319,7 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
     if (result == VK_SUCCESS)
         result = generic_batch_open(adapter, &fn);
     if (result == VK_SUCCESS)
-        result = generic_record(&fn, draw, &work, generic_batch.command);
+        result = generic_record(adapter, &fn, draw, &work, generic_batch.command);
     GENERIC_PHASE(4);
     /* R75: the work's objects (and its descriptor sets in the shared pool) stay
      * until the batch retires. */

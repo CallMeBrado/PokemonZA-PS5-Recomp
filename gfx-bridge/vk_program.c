@@ -163,6 +163,152 @@ static uint32_t *spirv_patch(const uint32_t *words, size_t count, bool fmz, size
     return out;
 }
 
+/* The translated interface is vec4[3], but the point pass exports only
+ * location 0.xyz, 1.x and 2.x. Mirror those five scalar stores to dedicated
+ * XFB outputs. Keep the original vec4 pointers, indexing and packed float
+ * bit patterns intact. The unmodified module is still used for ordinary draws. */
+static uint32_t *spirv_feedback(const uint32_t *src, size_t count, size_t *new_count)
+{
+    enum { ENTRY = 15, MODE = 16, CAP = 17, FLOAT = 22, POINTER = 32, CONSTANT = 43, FUNCTION = 54,
+           VARIABLE = 59, STORE = 62, ACCESS = 65, IN_BOUNDS = 66, DECORATE = 71,
+           OUTPUT = 3, LOCATION = 30, OFFSET = 35, BUFFER = 36, STRIDE = 37, LANES = 5 };
+    typedef struct {
+        uint32_t location, scalar_pointer, component, lane;
+        bool output;
+    } Id;
+    if (!src || !new_count || count < 5 || count > (1u << 22) || src[0] != 0x07230203u ||
+        src[3] < 2 || src[3] > (1u << 18))
+        return NULL;
+    const uint32_t bound = src[3];
+    Id *ids = calloc(bound, sizeof *ids);
+    if (!ids)
+        return NULL;
+    uint32_t entry = 0, scalar = 0, float_ptr = 0, locations = 0, stored = 0;
+    size_t first_type = 0, first_function = 0, store_at[LANES] = {0};
+    uint32_t *result = NULL;
+    for (size_t i = 5, n; i < count; i += n) {
+        const uint32_t *p = src + i;
+        n = p[0] >> 16;
+        if (!n || n > count - i)
+            goto done;
+        const unsigned op = p[0] & 0xffff;
+        if (!first_type && op >= 19 && op <= 39)
+            first_type = i;
+        if (op == FUNCTION && !first_function)
+            first_function = i;
+        if (op == ENTRY) {
+            if (n < 4 || n > UINT16_MAX - LANES || p[1] != 0 || !p[2] || p[2] >= bound || entry)
+                goto done;
+            entry = p[2];
+        } else if ((op == CAP && n >= 2 && p[1] == 53) || (op == MODE && n >= 3 && p[2] == 11)) {
+            goto done;
+        } else if (op == DECORATE && n >= 4) {
+            if (p[1] >= bound || p[2] == BUFFER || p[2] == STRIDE)
+                goto done;
+            if (p[2] == LOCATION) {
+                if (p[3] > 255)
+                    goto done;
+                ids[p[1]].location = p[3] + 1;
+            }
+        } else if (op == FLOAT && n == 3 && p[2] == 32) {
+            scalar = p[1];
+        } else if (op == POINTER && n == 4 && p[2] == OUTPUT && p[3] == scalar && scalar) {
+            if (p[1] >= bound)
+                goto done;
+            ids[p[1]].scalar_pointer = 1;
+        } else if (op == CONSTANT && n == 4 && p[3] < 3) {
+            if (p[2] >= bound)
+                goto done;
+            ids[p[2]].component = p[3] + 1;
+        } else if (op == VARIABLE && n >= 4 && p[3] == OUTPUT) {
+            if (p[2] >= bound)
+                goto done;
+            Id *id = &ids[p[2]];
+            id->output = true;
+            if (!id->location)
+                continue;
+            if (id->location > 3 || (locations & (1u << id->location)))
+                goto done;
+            locations |= 1u << id->location;
+        } else if ((op == ACCESS || op == IN_BOUNDS) && n >= 5) {
+            if (p[3] >= bound || p[1] >= bound || p[2] >= bound || p[4] >= bound)
+                goto done;
+            const Id *base = &ids[p[3]];
+            if (!base->output || !base->location)
+                continue;
+            const unsigned component = ids[p[4]].component;
+            if (n != 5 || !ids[p[1]].scalar_pointer || !component || (base->location != 1 && component != 1) ||
+                (float_ptr && float_ptr != p[1]))
+                goto done;
+            float_ptr = p[1];
+            ids[p[2]].lane = base->location == 1 ? component : base->location + 2;
+        } else if (op == STORE && n >= 3) {
+            if (p[1] >= bound || p[2] >= bound)
+                goto done;
+            const Id *id = &ids[p[1]];
+            if (id->output && id->location)
+                goto done;
+            if (!id->lane)
+                continue;
+            const unsigned lane = id->lane - 1;
+            if (lane >= LANES || (stored & (1u << lane)))
+                goto done;
+            store_at[lane] = i;
+            stored |= 1u << lane;
+        }
+    }
+    if (!entry || !float_ptr || !first_type || first_function <= first_type || locations != 14 || stored != 31)
+        goto done;
+
+    /* Capability + execution mode, then per lane one interface id, four
+     * decorations, one output variable, and one mirrored scalar store. */
+    const size_t capacity = count + 2 + 3 + LANES * (1 + 16 + 4 + 3);
+    result = malloc(capacity * sizeof *result);
+    if (!result)
+        goto done;
+    memcpy(result, src, 5 * sizeof *src);
+    result[3] += LANES;
+    size_t at = 5;
+#define XFB_EMIT(...) do { const uint32_t words[] = { __VA_ARGS__ }; \
+    memcpy(result + at, words, sizeof words); at += sizeof words / sizeof words[0]; } while (0)
+    XFB_EMIT((2u << 16) | CAP, 53); /* TransformFeedback */
+    for (size_t i = 5, n; i < count; i += n) {
+        const uint32_t *p = src + i;
+        n = p[0] >> 16;
+        const unsigned op = p[0] & 0xffff;
+        if (i == first_type) {
+            for (unsigned k = 0; k < LANES; ++k) {
+                const uint32_t v = bound + k, slot = k < 3 ? 0 : k - 2;
+                XFB_EMIT((4u << 16) | DECORATE, v, LOCATION, 3 + k);
+                XFB_EMIT((4u << 16) | DECORATE, v, BUFFER, slot);
+                XFB_EMIT((4u << 16) | DECORATE, v, STRIDE, slot ? 4 : 12);
+                XFB_EMIT((4u << 16) | DECORATE, v, OFFSET, slot ? 0 : k * 4);
+            }
+        }
+        if (i == first_function)
+            for (unsigned k = 0; k < LANES; ++k)
+                XFB_EMIT((4u << 16) | VARIABLE, float_ptr, bound + k, OUTPUT);
+        memcpy(result + at, p, n * sizeof *p);
+        if (op == ENTRY)
+            result[at] += LANES << 16;
+        at += n;
+        if (op == ENTRY) {
+            for (unsigned k = 0; k < LANES; ++k)
+                result[at++] = bound + k;
+            XFB_EMIT((3u << 16) | MODE, entry, 11); /* Xfb */
+        } else if (op == STORE) {
+            for (unsigned k = 0; k < LANES; ++k)
+                if (i == store_at[k])
+                    XFB_EMIT((3u << 16) | STORE, bound + k, p[2]);
+        }
+    }
+#undef XFB_EMIT
+    *new_count = at;
+done:
+    free(ids);
+    return result;
+}
+
 /* R95: shaders that get the fmz rewrite (found with debug/skip, see nvn_replay.c). */
 static bool shader_wants_fmz(const char *hash)
 {
@@ -177,6 +323,8 @@ typedef struct {
     size_t constants_bytes;
     /* R67: created on first use and kept until the program is relinked or
      * destroyed; loading SPIR-V from the cache files per draw cost ~1.4 s per 5 s. */
+    VkShaderModule feedback;
+    bool feedback_tried;
     VkShaderModule module;
     char entry[256];
     bool module_shared; /* R78: owned by module_cache */
@@ -264,6 +412,8 @@ static void release_stages(const PokopiaVkProgram *program, ProgramStage *stages
     for (unsigned i = 0; i <= NVN_SHADER_COMPUTE; ++i) {
         if (stages[i].module && !stages[i].module_shared)
             program->destroy(program->device, stages[i].module, NULL);
+        if (stages[i].feedback)
+            program->destroy(program->device, stages[i].feedback, NULL);
         free(stages[i].resources);
         free(stages[i].constants);
         stages[i] = (ProgramStage){0};
@@ -363,6 +513,46 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
     }
     nvn_cached_shader_release(&cached);
     return result == VK_SUCCESS;
+}
+
+bool pokopia_vk_program_acquire_feedback(const PokopiaVkProgram *program, PokopiaVkProgramModule *out)
+{
+    if (!program || !out || out->module)
+        return false;
+    ProgramStage *vs = (ProgramStage *)&program->stages[NVN_SHADER_VERTEX];
+    if (!vs->resources || !vs->cache)
+        return false;
+    if (!vs->feedback_tried) {
+        vs->feedback_tried = true;
+        NvnCachedShader cached = {0};
+        if (nvn_shader_cache_lookup_key(vs->cache, vs->hash, NVN_SHADER_VERTEX, &cached) == NVN_SHADER_CACHE_OK) {
+            size_t count = 0, guarded_count = 0;
+            uint32_t *guarded = spirv_patch(cached.words, cached.word_count, false, &guarded_count);
+            uint32_t *words = spirv_feedback(guarded ? guarded : cached.words,
+                                             guarded ? guarded_count : cached.word_count, &count);
+            free(guarded);
+            if (words) {
+                const VkShaderModuleCreateInfo info = {
+                    .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    .codeSize = count * sizeof *words, .pCode = words,
+                };
+                if (program->create(program->device, &info, NULL, &vs->feedback) == VK_SUCCESS)
+                    memcpy(vs->entry, cached.entry, sizeof vs->entry);
+                else
+                    vs->feedback = VK_NULL_HANDLE;
+                free(words);
+            }
+        }
+        nvn_cached_shader_release(&cached);
+        if (program->log)
+            fprintf(program->log, "XFB variant vs=%s created=%d\n", vs->hash, !!vs->feedback);
+    }
+    if (!vs->feedback)
+        return false;
+    out->module = vs->feedback;
+    out->cached = true;
+    memcpy(out->entry, vs->entry, sizeof out->entry);
+    return true;
 }
 
 void pokopia_vk_program_release_module(const PokopiaVkProgram *program, PokopiaVkProgramModule *module)

@@ -64,6 +64,10 @@ typedef struct {
     PFN_vkGetPhysicalDeviceFormatProperties format_properties;
     PFN_vkDestroyInstance destroy_instance;
     PFN_vkGetDeviceProcAddr get_device_proc;
+    PFN_vkCmdBindTransformFeedbackBuffersEXT bind_feedback;
+    PFN_vkCmdBeginTransformFeedbackEXT begin_feedback;
+    PFN_vkCmdEndTransformFeedbackEXT end_feedback;
+    VkDeviceSize max_feedback_bytes;
     PFN_vkDestroyDevice destroy_device;
     PFN_vkDeviceWaitIdle wait_idle;
     PFN_vkCreateCommandPool create_command_pool;

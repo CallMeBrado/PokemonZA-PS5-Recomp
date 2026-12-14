@@ -115,6 +115,8 @@ typedef struct {
     PokopiaGenericUniform uniforms[POKOPIA_GENERIC_UNIFORMS];
     uint32_t uniform_count;
     PokopiaDrawStorage storage[POKOPIA_GENERIC_STORAGE];
+    /* Vertex-only point draw, with separate float3 and two packed scalar streams. */
+    PokopiaLiveDrawSpan feedback[3];
     uint32_t storage_count;
     PokopiaVkTexture *fragment_image; /* optional write target, set 3 binding 32 */
     PokopiaGenericTexture textures[POKOPIA_GENERIC_TEXTURES];

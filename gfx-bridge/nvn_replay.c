@@ -58,6 +58,7 @@ typedef struct {
     uint64_t fragment_images[8];
     uint8_t fragment_image_mask;
     BufferRange vertex, index, uniform[2];
+    BufferRange feedback[3];
     PokopiaLiveDraw state;
     bool generic;
     uint8_t nvn_topology, index_size, attribute_count;
@@ -162,10 +163,9 @@ enum {
 
 typedef struct Recording {
     struct Recording *next;
-    /* Capture metadata only. Replay still skips unsupported feedback commands. */
     BufferRange xfb_outputs[4];
     uint64_t xfb_control;
-    bool xfb_active, xfb_discard;
+    bool xfb_active, xfb_discard, xfb_written;
     uint64_t encoder, device;
     uint64_t targets[COLOR_TARGETS];
     uint32_t target_layers[COLOR_TARGETS];
@@ -2381,7 +2381,7 @@ static bool snapshot_stencil(const Recording *r, unsigned face, VkStencilOpState
     return true;
 }
 
-/* Feedback is not executed yet. Correlate intended outputs at record time with
+/* Correlate intended outputs at record time with
  * vertex bindings on submitted draws. An overlap is evidence of resource use,
  * not proof of execution order or data content. Never inspect guest bytes. */
 static pthread_mutex_t xfb_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -2497,6 +2497,77 @@ static void probe_xfb_consumer(NvnReplay *replay, uint64_t device, const Draw *r
     pthread_mutex_unlock(&xfb_mutex);
 }
 
+static bool feedback_range(BufferRange range)
+{
+    return range.address && !(range.address & 3) && range.size && range.size <= 16u * 1024 * 1024 &&
+           range.size <= UINT64_MAX - range.address;
+}
+
+static bool feedback_overlaps(BufferRange a, BufferRange b)
+{
+    return a.address <= b.address ? b.address - a.address < a.size : a.address - b.address < b.size;
+}
+
+/* The observed pass is a single non-indexed point draw per Begin/End, writing
+ * three independent streams. No resume, byte-count draw or interleaving. */
+static NvnFrontReplyKind record_feedback(NvnReplay *replay, Recording *r, uint32_t count)
+{
+    Operation operation = {.kind = OP_DRAW};
+    Draw *d = &operation.data.draw;
+    d->generic = true;
+    d->program[0] = r->program[NVN_SHADER_VERTEX];
+    d->state.extent = (VkExtent2D){1, 1};
+    d->state.viewport = (VkViewport){0, 0, 1, 1, 0, 1};
+    d->state.scissor = (VkRect2D){{0, 0}, {1, 1}};
+    d->state.vertex_count = count;
+    d->state.instance_count = 1;
+    for (unsigned i = 0; i < 3; ++i) {
+        const BufferRange out = r->xfb_outputs[i];
+        if (!feedback_range(out) || out.size != (uint64_t)count * (i ? 4 : 12))
+            goto unsupported;
+        for (unsigned j = 0; j < i; ++j)
+            if (feedback_overlaps(out, d->feedback[j]))
+                goto unsupported;
+        d->feedback[i] = out;
+    }
+    if (r->xfb_outputs[3].address || r->xfb_outputs[3].size)
+        goto unsupported;
+    for (unsigned a = 0; a < r->attribute_count && a < NVN_FRONT_MAX_VERTEX_ATTRIBS; ++a) {
+        const NvnFrontVertexAttribInfo attr = r->attributes[a];
+        if (!attr.enabled)
+            continue;
+        const unsigned stream = attr.stream;
+        if (a >= GENERIC_ATTRIBUTE_SLOTS || stream >= GENERIC_STREAM_SLOTS || stream >= r->stream_count ||
+            r->streams[stream].divisor)
+            goto unsupported;
+        const BufferRange in = r->vertex[stream];
+        const unsigned stride = r->streams[stream].stride & 0xfff;
+        if (!feedback_range(in) || !stride || attr.offset >= stride || (uint64_t)count * stride > in.size)
+            goto unsupported;
+        for (unsigned i = 0; i < 3; ++i)
+            if (feedback_overlaps(in, d->feedback[i]))
+                goto unsupported;
+        d->attributes[a] = attr;
+        d->attribute_count = (uint8_t)(a + 1);
+        d->streams[stream] = in;
+        d->stream_info[stream] = r->streams[stream];
+    }
+    if (!d->attribute_count)
+        goto unsupported;
+    memcpy(d->uniforms[0], r->uniform[NVN_SHADER_VERTEX], sizeof d->uniforms[0]);
+    memcpy(d->vertex_textures, r->textures[NVN_SHADER_VERTEX], sizeof d->vertex_textures);
+    d->texture_pool = r->texture_pool;
+    d->sampler_pool = r->sampler_pool;
+    snapshot_draw_storage(replay, r, d);
+    const NvnFrontReplyKind result = append_metered(replay, r, &operation, 16, 0);
+    if (result == NVN_FRONT_HANDLED)
+        r->xfb_written = true;
+    return result;
+unsupported:
+    note_skip("feedback: unsupported input or output range");
+    return NVN_FRONT_BOUNDARY;
+}
+
 static NvnFrontReplyKind record_draw_strict(NvnReplay *replay, const uint64_t x[32], bool indexed,
                                             bool base_vertex, bool instanced);
 
@@ -2587,6 +2658,13 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
             if (!r->textures[stage][slot])
                 r->textures[stage][slot] = replay->inherit.textures[stage][slot];
     probe_xfb_writer(replay, r, x, indexed, base_vertex, instanced);
+    if (r->xfb_active || r->xfb_discard) {
+        if (r->xfb_active && r->xfb_discard && !r->xfb_written && !r->program[NVN_SHADER_FRAGMENT] &&
+            !mode && !indexed && !instanced && !(uint32_t)x[2])
+            return record_feedback(replay, r, count);
+        note_skip("feedback: unsupported draw mode or repeated draw");
+        return NVN_FRONT_BOUNDARY;
+    }
     /* The snapshot inherited from another recording is only a fallback.
      * Validate the effective attachments and rectangles at execution. In
      * particular a depth-only list may be recorded while a colour target
@@ -3547,7 +3625,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                                return NVN_FRONT_HANDLED; } while (0)
     if (!config->draw_generic)
         GENERIC_SKIP(NULL);
-    if (!record->target && !record->depth_target)
+    if (!record->target && !record->depth_target && !record->feedback[0].address)
         GENERIC_SKIP("general draw: no usable attachment in current pass");
     if (record->target && !record->program[NVN_SHADER_FRAGMENT])
         GENERIC_SKIP("general draw: colour target without fragment program");
@@ -3555,6 +3633,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         !record->state.scissor.extent.width || !record->state.scissor.extent.height)
         GENERIC_SKIP("general draw: empty viewport or scissor");
     PokopiaGenericDraw draw = {0};
+    if (record->feedback[0].address)
+        draw.extent = record->state.extent;
     uint8_t driver_constants[2][0x1000];
     uint64_t fragment_handles[64];
     bool vertex_uniform[POKOPIA_GENERIC_UNIFORMS] = {0};
@@ -3992,11 +4072,27 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         texel->refresh_epoch = texel_epoch;
     }
 
+    if (record->feedback[0].address) {
+        if (stage_count != 1 || !config->write_guest || draw.storage_count || draw.texture_count)
+            GENERIC_SKIP("feedback: unexpected resources");
+        for (unsigned i = 0; i < 3; ++i) {
+            const BufferRange range = record->feedback[i];
+            const PokopiaLiveDrawSpan dest = draw_span(config, device, range);
+            if (!dest.data || config->write_guest(config->opaque, range.address, range.size) != dest.data)
+                GENERIC_SKIP("feedback: output outside writable pool");
+            for (unsigned u = 0; u < GENERIC_UNIFORM_SLOTS; ++u)
+                if (record->uniforms[0][u].size && feedback_overlaps(range, record->uniforms[0][u]))
+                    GENERIC_SKIP("feedback: output overlaps uniform");
+            draw.feedback[i] = dest;
+        }
+    }
+
     PokopiaVkProgramModule modules[2] = {0};
     PokopiaLiveDrawShader *shaders[] = {&draw.vertex_shader, &draw.fragment_shader};
     bool ready = true;
     for (unsigned stage = 0; stage < stage_count && ready; ++stage) {
-        ready = pokopia_vk_program_acquire_module(programs[stage], stage, &modules[stage]);
+        ready = draw.feedback[0].data ? pokopia_vk_program_acquire_feedback(programs[stage], &modules[stage]) :
+                                        pokopia_vk_program_acquire_module(programs[stage], stage, &modules[stage]);
         if (ready) {
             shaders[stage]->module = modules[stage].module;
             shaders[stage]->entry = modules[stage].entry;
@@ -4004,7 +4100,17 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         }
     }
     const bool drawn = ready && config->draw_generic(config->opaque, &draw);
-    if (drawn)
+    if (draw.feedback[0].data) {
+        static unsigned reported;
+        if (nvn_replay_error_log && reported < 8) {
+            ++reported;
+            fprintf(nvn_replay_error_log, "XFB replay vs=%s count=%u ready=%d submitted=%d\n",
+                    stages[0].hash, draw.vertex_count, ready, drawn);
+        }
+        if (drawn)
+            ++texel_epoch;
+    }
+    if (drawn && !draw.feedback[0].data)
         probe_xfb_consumer(replay, device, record, &draw, stages[0].hash);
     if (drawn && draw.storage_count)
         ++texel_epoch; /* a vertex shader may have produced a later texel buffer */
@@ -4926,6 +5032,8 @@ static void update_pass(PassState *pass, OperationKind kind, const uint8_t *data
 /* Work on a copy. The same list may be used more than once per submit. */
 static void bind_pass(PassState *pass, Draw *draw)
 {
+    if (draw->feedback[0].address)
+        return; /* discard-only passes do not inherit attachments or rectangles */
     ++pass->draws;
     if (pass->targets_set) {
         const PassTargets *t = &pass->targets;
@@ -5323,8 +5431,8 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         return record_barrier(replay, x);
     /* 1.2.6: calls the game makes (Recompia's NVN2 table, main_use = used) that had no handler, so
      * any of them would have stopped the game. Debug groups and the tile size have no effect
-     * here; transform feedback (capturing vertex output) is not replayed, and like other
-     * unmodelled commands it is skipped with its command memory charged. */
+     * here. The feedback state is recorded for supported discard-only point draws.
+     * Other unmodelled commands are skipped with their command memory charged. */
     if (NAME_IS("nvnCommandBufferPushDebugGroupGraphics") || NAME_IS("nvnCommandBufferPushDebugGroupCompute") ||
         /* Z-A: the plain, Static and Dynamic debug groups and markers */
         NAME_IS("nvnCommandBufferPushDebugGroup") || NAME_IS("nvnCommandBufferPushDebugGroupStatic") ||
@@ -5335,7 +5443,7 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         NAME_IS("nvnCommandBufferSetTiledCacheTileSize") ||
         NAME_IS("nvnCommandBufferSetDepthClamp") ||   /* Z-A: depth clamp is not replayed */
         NAME_IS("nvnCommandBufferResetCounter") ||    /* Z-A: counters are not measured */
-        NAME_IS("nvnCommandBufferSetRasterizerDiscard") ||   /* Z-A: only used around transform feedback, not replayed */
+        NAME_IS("nvnCommandBufferSetRasterizerDiscard") ||
         /* Z-A: conditional rendering; everything renders (no occlusion-query predication yet) */
         NAME_IS("nvnCommandBufferSetRenderEnable") || NAME_IS("nvnCommandBufferSetRenderEnableConditional") ||
         NAME_IS("nvnCommandBufferSetComputeEnable") || NAME_IS("nvnCommandBufferSetComputeEnableConditional") ||
@@ -5384,9 +5492,8 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
             return NVN_FRONT_HANDLED;   /* Z-A: debug groups outside a recording command buffer (x0 = 0) */
         if (!r)
             return NVN_FRONT_INVALID_GUEST;
-        if (strstr(name, "TransformFeedback"))
-            note_skip(strstr(name, "Draw") ? "DrawTransformFeedback skipped (not replayed)"
-                                           : "transform feedback state skipped (not replayed)");
+        if (NAME_IS("nvnCommandBufferDrawTransformFeedback"))
+            note_skip("DrawTransformFeedback skipped (not replayed)");
         const size_t bytes = strstr(name, "Draw") ? 16 : strstr(name, "Bind") ? 16 : 8;
         if (!charge_recording(replay, r, bytes, 0))
             return NVN_FRONT_BOUNDARY;
@@ -5397,6 +5504,7 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
                 r->xfb_outputs[(uint32_t)x[1]] = (BufferRange){x[2], (size_t)x[3]};
             if (NAME_IS("nvnCommandBufferBeginTransformFeedback")) {
                 r->xfb_active = true;
+                r->xfb_written = false;
                 r->xfb_control = x[1];
             }
             if (NAME_IS("nvnCommandBufferEndTransformFeedback"))

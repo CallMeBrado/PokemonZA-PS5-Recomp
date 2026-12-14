@@ -1329,7 +1329,8 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
 #if defined(__PROSPERO__)
     const char *instance_extensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME };
     /* R78: guest memory imported for vertex and index reads (live_draw_generic.inc). */
-    const char *device_extensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME };
+    const char *device_extensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+                                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME };
 #elif !defined(_WIN32)
     const char *instance_extensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME };
     const char *device_extensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
@@ -1381,6 +1382,11 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
     VkPhysicalDeviceVulkan11Features enabled_11 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &enabled_12,
     };
+#ifdef __PROSPERO__
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+    };
+#endif
     PFN_vkGetPhysicalDeviceFeatures2 features2 =
         (PFN_vkGetPhysicalDeviceFeatures2)proc(adapter->instance, "vkGetPhysicalDeviceFeatures2");
     if (features2) {
@@ -1401,7 +1407,7 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &available_11,
         };
         features2(adapter->physical, &available);
-        if (log) {
+        {
             VkPhysicalDeviceTransformFeedbackPropertiesEXT limits = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT,
             };
@@ -1412,7 +1418,16 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
                 (PFN_vkGetPhysicalDeviceProperties2)proc(adapter->instance, "vkGetPhysicalDeviceProperties2");
             if (properties2)
                 properties2(adapter->physical, &props);
-            fprintf(log, "XFB device feature=%u geometryStreams=%u buffers=%u maxBytes=%llu maxStride=%u"
+#ifdef __PROSPERO__
+            if (xfb.transformFeedback && limits.maxTransformFeedbackBuffers >= 3 &&
+                limits.maxTransformFeedbackStreamDataSize >= 20 && limits.maxTransformFeedbackBufferDataSize >= 12 &&
+                limits.maxTransformFeedbackBufferDataStride >= 12 && limits.maxTransformFeedbackBufferSize) {
+                feedback.transformFeedback = VK_TRUE;
+                enabled_13.pNext = &feedback;
+                adapter->max_feedback_bytes = limits.maxTransformFeedbackBufferSize;
+            }
+#endif
+            if (log) fprintf(log, "XFB device feature=%u geometryStreams=%u buffers=%u maxBytes=%llu maxStride=%u"
                     " streamBytes=%u bufferBytes=%u draw=%u vertexStores=%u\n", xfb.transformFeedback,
                     xfb.geometryStreams, limits.maxTransformFeedbackBuffers,
                     (unsigned long long)limits.maxTransformFeedbackBufferSize,
@@ -1425,22 +1440,46 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
         enabled_12.timelineSemaphore = available_12.timelineSemaphore;
         enabled_11.shaderDrawParameters = available_11.shaderDrawParameters;
     }
-    const VkDeviceCreateInfo device_info = {
+    VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &enabled_11,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info,
         .pEnabledFeatures = &adapter->features,
 #ifndef _WIN32
+#ifdef __PROSPERO__
+        .enabledExtensionCount = feedback.transformFeedback ? 3 : 2,
+#else
         .enabledExtensionCount = sizeof device_extensions / sizeof device_extensions[0],
+#endif
         .ppEnabledExtensionNames = device_extensions,
 #endif
     };
     failed = "Vulkan logical device";
     result = create_device(adapter->physical, &device_info, NULL, &adapter->device);
+#ifdef __PROSPERO__
+    if (result != VK_SUCCESS && feedback.transformFeedback) {
+        /* Keep ordinary rendering available on drivers without the optional device extension. */
+        enabled_13.pNext = NULL;
+        feedback.transformFeedback = VK_FALSE;
+        device_info.enabledExtensionCount = 2;
+        result = create_device(adapter->physical, &device_info, NULL, &adapter->device);
+    }
+#endif
     if (result != VK_SUCCESS)
         goto fail;
     PFN_vkGetDeviceProcAddr dproc = adapter->get_device_proc;
     VkDevice device = adapter->device;
+#ifdef __PROSPERO__
+    if (feedback.transformFeedback) {
+        adapter->bind_feedback = (PFN_vkCmdBindTransformFeedbackBuffersEXT)dproc(device, "vkCmdBindTransformFeedbackBuffersEXT");
+        adapter->begin_feedback = (PFN_vkCmdBeginTransformFeedbackEXT)dproc(device, "vkCmdBeginTransformFeedbackEXT");
+        adapter->end_feedback = (PFN_vkCmdEndTransformFeedbackEXT)dproc(device, "vkCmdEndTransformFeedbackEXT");
+    }
+    if (!adapter->bind_feedback || !adapter->begin_feedback || !adapter->end_feedback)
+        adapter->max_feedback_bytes = 0;
+    if (log)
+        fprintf(log, "XFB native enabled=%d\n", !!adapter->max_feedback_bytes);
+#endif
     PFN_vkGetDeviceQueue get_queue = (PFN_vkGetDeviceQueue)dproc(device, "vkGetDeviceQueue");
     adapter->wait_idle = (PFN_vkDeviceWaitIdle)dproc(device, "vkDeviceWaitIdle");
     adapter->create_command_pool = (PFN_vkCreateCommandPool)dproc(device, "vkCreateCommandPool");
