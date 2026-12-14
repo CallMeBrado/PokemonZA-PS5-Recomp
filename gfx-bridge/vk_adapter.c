@@ -1069,32 +1069,30 @@ VkResult pokopia_vk_clear_color_region(PokopiaVkAdapter *adapter, PokopiaVkTextu
 }
 
 /* Some drivers support D32S8 transfers but no nearest depth blits. Use
- * disjoint depth/stencil planes in one device-local buffer, decimate the
+ * disjoint depth/stencil planes in one device-local buffer, resample the
  * raw bits in compute, then transfer both planes back. No CPU readback.
  * Input and output fit in 12.36 MiB at full HD and half resolution.
  *
  * Compile this kernel with glslangValidator -V --target-env vulkan1.0 -Os,
  * then spirv-opt --strip-debug --compact-ids.
 #version 450
-// A D32 word per depth texel, a packed byte per S8 texel.
-// One invocation owns all four lanes of one destination stencil word.
+// Tightly packed D32 and S8 planes. The last stencil word may be partial.
 layout(local_size_x=64) in;
-layout(push_constant) uniform Size { uint width, height, factor; } dst;
+layout(push_constant) uniform Size { uint width, height, srcWidth, srcHeight; } dst;
 layout(set=0,binding=0,std430) buffer Scratch { uint data[]; };
 void main() {
     uint first = gl_GlobalInvocationID.x * 4u;
     uint count = dst.width * dst.height;
     if (first >= count) return;
-    uint scale = dst.factor;
-    uint srcWidth = dst.width * scale;
-    uint srcCount = count * scale * scale;
-    uint dstBase = srcCount + srcCount / 4u;
-    uint src = (first / dst.width * scale + scale / 2u) * srcWidth
-               + (first % dst.width * scale + scale / 2u);
+    uint srcCount = dst.srcWidth * dst.srcHeight;
+    uint dstBase = srcCount + (srcCount + 3u) / 4u;
     uint stencil = 0u;
-    for (uint i = 0u; i < 4u; ++i) {
-        uint at = src + i * scale;
-        data[dstBase + first + i] = data[at];
+    for (uint i = 0u; i < 4u && first + i < count; ++i) {
+        uint p = first + i;
+        uint x = (2u * (p % dst.width) + 1u) * dst.srcWidth / (2u * dst.width);
+        uint y = (2u * (p / dst.width) + 1u) * dst.srcHeight / (2u * dst.height);
+        uint at = y * dst.srcWidth + x;
+        data[dstBase + p] = data[at];
         uint s = data[srcCount + at / 4u] >> ((at & 3u) * 8u);
         stencil |= (s & 255u) << (i * 8u);
     }
@@ -1102,70 +1100,77 @@ void main() {
 }
  */
 static const uint32_t depth_scale_spv[] = {
-    0x07230203, 0x00010000, 0x0008000b, 0x0000005c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x07230203, 0x00010000, 0x0008000b, 0x00000067, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
     0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
     0x0006000f, 0x00000005, 0x00000002, 0x6e69616d, 0x00000000, 0x00000003, 0x00060010, 0x00000002,
     0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x00000003, 0x0000000b, 0x0000001c,
     0x00030047, 0x00000004, 0x00000002, 0x00050048, 0x00000004, 0x00000000, 0x00000023, 0x00000000,
     0x00050048, 0x00000004, 0x00000001, 0x00000023, 0x00000004, 0x00050048, 0x00000004, 0x00000002,
-    0x00000023, 0x00000008, 0x00040047, 0x00000005, 0x00000006, 0x00000004, 0x00030047, 0x00000006,
-    0x00000003, 0x00050048, 0x00000006, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000007,
-    0x00000021, 0x00000000, 0x00040047, 0x00000007, 0x00000022, 0x00000000, 0x00040047, 0x00000008,
-    0x0000000b, 0x00000019, 0x00020013, 0x00000009, 0x00030021, 0x0000000a, 0x00000009, 0x00040015,
-    0x0000000b, 0x00000020, 0x00000000, 0x00040017, 0x0000000c, 0x0000000b, 0x00000003, 0x00040020,
-    0x0000000d, 0x00000001, 0x0000000c, 0x0004003b, 0x0000000d, 0x00000003, 0x00000001, 0x0004002b,
-    0x0000000b, 0x0000000e, 0x00000000, 0x00040020, 0x0000000f, 0x00000001, 0x0000000b, 0x0004002b,
-    0x0000000b, 0x00000010, 0x00000004, 0x0005001e, 0x00000004, 0x0000000b, 0x0000000b, 0x0000000b,
-    0x00040020, 0x00000011, 0x00000009, 0x00000004, 0x0004003b, 0x00000011, 0x00000012, 0x00000009,
-    0x00040015, 0x00000013, 0x00000020, 0x00000001, 0x0004002b, 0x00000013, 0x00000014, 0x00000000,
-    0x00040020, 0x00000015, 0x00000009, 0x0000000b, 0x0004002b, 0x00000013, 0x00000016, 0x00000001,
-    0x00020014, 0x00000017, 0x0004002b, 0x00000013, 0x00000018, 0x00000002, 0x0004002b, 0x0000000b,
-    0x00000019, 0x00000002, 0x0003001d, 0x00000005, 0x0000000b, 0x0003001e, 0x00000006, 0x00000005,
-    0x00040020, 0x0000001a, 0x00000002, 0x00000006, 0x0004003b, 0x0000001a, 0x00000007, 0x00000002,
-    0x00040020, 0x0000001b, 0x00000002, 0x0000000b, 0x0004002b, 0x0000000b, 0x0000001c, 0x00000003,
-    0x0004002b, 0x0000000b, 0x0000001d, 0x00000008, 0x0004002b, 0x0000000b, 0x0000001e, 0x000000ff,
-    0x0004002b, 0x0000000b, 0x0000001f, 0x00000040, 0x0004002b, 0x0000000b, 0x00000020, 0x00000001,
-    0x0006002c, 0x0000000c, 0x00000008, 0x0000001f, 0x00000020, 0x00000020, 0x00050036, 0x00000009,
-    0x00000002, 0x00000000, 0x0000000a, 0x000200f8, 0x00000021, 0x000300f7, 0x00000022, 0x00000000,
-    0x000300fb, 0x0000000e, 0x00000023, 0x000200f8, 0x00000023, 0x00050041, 0x0000000f, 0x00000024,
-    0x00000003, 0x0000000e, 0x0004003d, 0x0000000b, 0x00000025, 0x00000024, 0x00050084, 0x0000000b,
-    0x00000026, 0x00000025, 0x00000010, 0x00050041, 0x00000015, 0x00000027, 0x00000012, 0x00000014,
-    0x0004003d, 0x0000000b, 0x00000028, 0x00000027, 0x00050041, 0x00000015, 0x00000029, 0x00000012,
-    0x00000016, 0x0004003d, 0x0000000b, 0x0000002a, 0x00000029, 0x00050084, 0x0000000b, 0x0000002b,
-    0x00000028, 0x0000002a, 0x000500ae, 0x00000017, 0x0000002c, 0x00000026, 0x0000002b, 0x000300f7,
-    0x0000002d, 0x00000000, 0x000400fa, 0x0000002c, 0x0000002e, 0x0000002d, 0x000200f8, 0x0000002e,
-    0x000200f9, 0x00000022, 0x000200f8, 0x0000002d, 0x00050041, 0x00000015, 0x0000002f, 0x00000012,
-    0x00000018, 0x0004003d, 0x0000000b, 0x00000030, 0x0000002f, 0x00050084, 0x0000000b, 0x00000031,
-    0x00000028, 0x00000030, 0x00050084, 0x0000000b, 0x00000032, 0x0000002b, 0x00000030, 0x00050084,
-    0x0000000b, 0x00000033, 0x00000032, 0x00000030, 0x00050086, 0x0000000b, 0x00000034, 0x00000033,
-    0x00000010, 0x00050080, 0x0000000b, 0x00000035, 0x00000033, 0x00000034, 0x00050086, 0x0000000b,
-    0x00000036, 0x00000026, 0x00000028, 0x00050084, 0x0000000b, 0x00000037, 0x00000036, 0x00000030,
-    0x00050086, 0x0000000b, 0x00000038, 0x00000030, 0x00000019, 0x00050080, 0x0000000b, 0x00000039,
-    0x00000037, 0x00000038, 0x00050084, 0x0000000b, 0x0000003a, 0x00000039, 0x00000031, 0x00050089,
-    0x0000000b, 0x0000003b, 0x00000026, 0x00000028, 0x00050084, 0x0000000b, 0x0000003c, 0x0000003b,
-    0x00000030, 0x00050080, 0x0000000b, 0x0000003d, 0x0000003c, 0x00000038, 0x00050080, 0x0000000b,
-    0x0000003e, 0x0000003a, 0x0000003d, 0x000200f9, 0x0000003f, 0x000200f8, 0x0000003f, 0x000700f5,
-    0x0000000b, 0x00000040, 0x0000000e, 0x0000002d, 0x00000041, 0x00000042, 0x000700f5, 0x0000000b,
-    0x00000043, 0x0000000e, 0x0000002d, 0x00000044, 0x00000042, 0x000500b0, 0x00000017, 0x00000045,
-    0x00000043, 0x00000010, 0x000400f6, 0x00000046, 0x00000042, 0x00000000, 0x000400fa, 0x00000045,
-    0x00000042, 0x00000046, 0x000200f8, 0x00000042, 0x00050084, 0x0000000b, 0x00000047, 0x00000043,
-    0x00000030, 0x00050080, 0x0000000b, 0x00000048, 0x0000003e, 0x00000047, 0x00050080, 0x0000000b,
-    0x00000049, 0x00000035, 0x00000026, 0x00050080, 0x0000000b, 0x0000004a, 0x00000049, 0x00000043,
-    0x00060041, 0x0000001b, 0x0000004b, 0x00000007, 0x00000014, 0x00000048, 0x0004003d, 0x0000000b,
-    0x0000004c, 0x0000004b, 0x00060041, 0x0000001b, 0x0000004d, 0x00000007, 0x00000014, 0x0000004a,
-    0x0003003e, 0x0000004d, 0x0000004c, 0x00050086, 0x0000000b, 0x0000004e, 0x00000048, 0x00000010,
-    0x00050080, 0x0000000b, 0x0000004f, 0x00000033, 0x0000004e, 0x00060041, 0x0000001b, 0x00000050,
-    0x00000007, 0x00000014, 0x0000004f, 0x0004003d, 0x0000000b, 0x00000051, 0x00000050, 0x000500c7,
-    0x0000000b, 0x00000052, 0x00000048, 0x0000001c, 0x00050084, 0x0000000b, 0x00000053, 0x00000052,
-    0x0000001d, 0x000500c2, 0x0000000b, 0x00000054, 0x00000051, 0x00000053, 0x000500c7, 0x0000000b,
-    0x00000055, 0x00000054, 0x0000001e, 0x00050084, 0x0000000b, 0x00000056, 0x00000043, 0x0000001d,
-    0x000500c4, 0x0000000b, 0x00000057, 0x00000055, 0x00000056, 0x000500c5, 0x0000000b, 0x00000041,
-    0x00000040, 0x00000057, 0x00050080, 0x0000000b, 0x00000044, 0x00000043, 0x00000016, 0x000200f9,
-    0x0000003f, 0x000200f8, 0x00000046, 0x00050080, 0x0000000b, 0x00000058, 0x00000035, 0x0000002b,
-    0x00050086, 0x0000000b, 0x00000059, 0x00000026, 0x00000010, 0x00050080, 0x0000000b, 0x0000005a,
-    0x00000058, 0x00000059, 0x00060041, 0x0000001b, 0x0000005b, 0x00000007, 0x00000014, 0x0000005a,
-    0x0003003e, 0x0000005b, 0x00000040, 0x000200f9, 0x00000022, 0x000200f8, 0x00000022, 0x000100fd,
-    0x00010038,
+    0x00000023, 0x00000008, 0x00050048, 0x00000004, 0x00000003, 0x00000023, 0x0000000c, 0x00040047,
+    0x00000005, 0x00000006, 0x00000004, 0x00030047, 0x00000006, 0x00000003, 0x00050048, 0x00000006,
+    0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000007, 0x00000021, 0x00000000, 0x00040047,
+    0x00000007, 0x00000022, 0x00000000, 0x00040047, 0x00000008, 0x0000000b, 0x00000019, 0x00020013,
+    0x00000009, 0x00030021, 0x0000000a, 0x00000009, 0x00040015, 0x0000000b, 0x00000020, 0x00000000,
+    0x00040017, 0x0000000c, 0x0000000b, 0x00000003, 0x00040020, 0x0000000d, 0x00000001, 0x0000000c,
+    0x0004003b, 0x0000000d, 0x00000003, 0x00000001, 0x0004002b, 0x0000000b, 0x0000000e, 0x00000000,
+    0x00040020, 0x0000000f, 0x00000001, 0x0000000b, 0x0004002b, 0x0000000b, 0x00000010, 0x00000004,
+    0x0006001e, 0x00000004, 0x0000000b, 0x0000000b, 0x0000000b, 0x0000000b, 0x00040020, 0x00000011,
+    0x00000009, 0x00000004, 0x0004003b, 0x00000011, 0x00000012, 0x00000009, 0x00040015, 0x00000013,
+    0x00000020, 0x00000001, 0x0004002b, 0x00000013, 0x00000014, 0x00000000, 0x00040020, 0x00000015,
+    0x00000009, 0x0000000b, 0x0004002b, 0x00000013, 0x00000016, 0x00000001, 0x00020014, 0x00000017,
+    0x0004002b, 0x00000013, 0x00000018, 0x00000002, 0x0004002b, 0x00000013, 0x00000019, 0x00000003,
+    0x0004002b, 0x0000000b, 0x0000001a, 0x00000003, 0x0004002b, 0x0000000b, 0x0000001b, 0x00000002,
+    0x0004002b, 0x0000000b, 0x0000001c, 0x00000001, 0x0003001d, 0x00000005, 0x0000000b, 0x0003001e,
+    0x00000006, 0x00000005, 0x00040020, 0x0000001d, 0x00000002, 0x00000006, 0x0004003b, 0x0000001d,
+    0x00000007, 0x00000002, 0x00040020, 0x0000001e, 0x00000002, 0x0000000b, 0x0004002b, 0x0000000b,
+    0x0000001f, 0x00000008, 0x0004002b, 0x0000000b, 0x00000020, 0x000000ff, 0x0004002b, 0x0000000b,
+    0x00000021, 0x00000040, 0x0006002c, 0x0000000c, 0x00000008, 0x00000021, 0x0000001c, 0x0000001c,
+    0x00050036, 0x00000009, 0x00000002, 0x00000000, 0x0000000a, 0x000200f8, 0x00000022, 0x000300f7,
+    0x00000023, 0x00000000, 0x000300fb, 0x0000000e, 0x00000024, 0x000200f8, 0x00000024, 0x00050041,
+    0x0000000f, 0x00000025, 0x00000003, 0x0000000e, 0x0004003d, 0x0000000b, 0x00000026, 0x00000025,
+    0x00050084, 0x0000000b, 0x00000027, 0x00000026, 0x00000010, 0x00050041, 0x00000015, 0x00000028,
+    0x00000012, 0x00000014, 0x0004003d, 0x0000000b, 0x00000029, 0x00000028, 0x00050041, 0x00000015,
+    0x0000002a, 0x00000012, 0x00000016, 0x0004003d, 0x0000000b, 0x0000002b, 0x0000002a, 0x00050084,
+    0x0000000b, 0x0000002c, 0x00000029, 0x0000002b, 0x000500ae, 0x00000017, 0x0000002d, 0x00000027,
+    0x0000002c, 0x000300f7, 0x0000002e, 0x00000000, 0x000400fa, 0x0000002d, 0x0000002f, 0x0000002e,
+    0x000200f8, 0x0000002f, 0x000200f9, 0x00000023, 0x000200f8, 0x0000002e, 0x00050041, 0x00000015,
+    0x00000030, 0x00000012, 0x00000018, 0x0004003d, 0x0000000b, 0x00000031, 0x00000030, 0x00050041,
+    0x00000015, 0x00000032, 0x00000012, 0x00000019, 0x0004003d, 0x0000000b, 0x00000033, 0x00000032,
+    0x00050084, 0x0000000b, 0x00000034, 0x00000031, 0x00000033, 0x00050080, 0x0000000b, 0x00000035,
+    0x00000034, 0x0000001a, 0x00050086, 0x0000000b, 0x00000036, 0x00000035, 0x00000010, 0x00050080,
+    0x0000000b, 0x00000037, 0x00000034, 0x00000036, 0x000200f9, 0x00000038, 0x000200f8, 0x00000038,
+    0x000700f5, 0x0000000b, 0x00000039, 0x0000000e, 0x0000002e, 0x0000003a, 0x0000003b, 0x000700f5,
+    0x0000000b, 0x0000003c, 0x0000000e, 0x0000002e, 0x0000003d, 0x0000003b, 0x000400f6, 0x0000003e,
+    0x0000003b, 0x00000000, 0x000200f9, 0x0000003f, 0x000200f8, 0x0000003f, 0x000500b0, 0x00000017,
+    0x00000040, 0x0000003c, 0x00000010, 0x000300f7, 0x00000041, 0x00000000, 0x000400fa, 0x00000040,
+    0x00000042, 0x00000041, 0x000200f8, 0x00000042, 0x00050080, 0x0000000b, 0x00000043, 0x00000027,
+    0x0000003c, 0x000500b0, 0x00000017, 0x00000044, 0x00000043, 0x0000002c, 0x000200f9, 0x00000041,
+    0x000200f8, 0x00000041, 0x000700f5, 0x00000017, 0x00000045, 0x00000040, 0x0000003f, 0x00000044,
+    0x00000042, 0x000400fa, 0x00000045, 0x0000003b, 0x0000003e, 0x000200f8, 0x0000003b, 0x00050080,
+    0x0000000b, 0x00000046, 0x00000027, 0x0000003c, 0x00050089, 0x0000000b, 0x00000047, 0x00000046,
+    0x00000029, 0x00050084, 0x0000000b, 0x00000048, 0x0000001b, 0x00000047, 0x00050080, 0x0000000b,
+    0x00000049, 0x00000048, 0x0000001c, 0x00050084, 0x0000000b, 0x0000004a, 0x00000049, 0x00000031,
+    0x00050084, 0x0000000b, 0x0000004b, 0x0000001b, 0x00000029, 0x00050086, 0x0000000b, 0x0000004c,
+    0x0000004a, 0x0000004b, 0x00050086, 0x0000000b, 0x0000004d, 0x00000046, 0x00000029, 0x00050084,
+    0x0000000b, 0x0000004e, 0x0000001b, 0x0000004d, 0x00050080, 0x0000000b, 0x0000004f, 0x0000004e,
+    0x0000001c, 0x00050084, 0x0000000b, 0x00000050, 0x0000004f, 0x00000033, 0x00050084, 0x0000000b,
+    0x00000051, 0x0000001b, 0x0000002b, 0x00050086, 0x0000000b, 0x00000052, 0x00000050, 0x00000051,
+    0x00050084, 0x0000000b, 0x00000053, 0x00000052, 0x00000031, 0x00050080, 0x0000000b, 0x00000054,
+    0x00000053, 0x0000004c, 0x00050080, 0x0000000b, 0x00000055, 0x00000037, 0x00000046, 0x00060041,
+    0x0000001e, 0x00000056, 0x00000007, 0x00000014, 0x00000054, 0x0004003d, 0x0000000b, 0x00000057,
+    0x00000056, 0x00060041, 0x0000001e, 0x00000058, 0x00000007, 0x00000014, 0x00000055, 0x0003003e,
+    0x00000058, 0x00000057, 0x00050086, 0x0000000b, 0x00000059, 0x00000054, 0x00000010, 0x00050080,
+    0x0000000b, 0x0000005a, 0x00000034, 0x00000059, 0x00060041, 0x0000001e, 0x0000005b, 0x00000007,
+    0x00000014, 0x0000005a, 0x0004003d, 0x0000000b, 0x0000005c, 0x0000005b, 0x000500c7, 0x0000000b,
+    0x0000005d, 0x00000054, 0x0000001a, 0x00050084, 0x0000000b, 0x0000005e, 0x0000005d, 0x0000001f,
+    0x000500c2, 0x0000000b, 0x0000005f, 0x0000005c, 0x0000005e, 0x000500c7, 0x0000000b, 0x00000060,
+    0x0000005f, 0x00000020, 0x00050084, 0x0000000b, 0x00000061, 0x0000003c, 0x0000001f, 0x000500c4,
+    0x0000000b, 0x00000062, 0x00000060, 0x00000061, 0x000500c5, 0x0000000b, 0x0000003a, 0x00000039,
+    0x00000062, 0x00050080, 0x0000000b, 0x0000003d, 0x0000003c, 0x00000016, 0x000200f9, 0x00000038,
+    0x000200f8, 0x0000003e, 0x00050080, 0x0000000b, 0x00000063, 0x00000037, 0x0000002c, 0x00050086,
+    0x0000000b, 0x00000064, 0x00000027, 0x00000010, 0x00050080, 0x0000000b, 0x00000065, 0x00000063,
+    0x00000064, 0x00060041, 0x0000001e, 0x00000066, 0x00000007, 0x00000014, 0x00000065, 0x0003003e,
+    0x00000066, 0x00000039, 0x000200f9, 0x00000023, 0x000200f8, 0x00000023, 0x000100fd, 0x00010038,
 };
 
 #define SCALE_FUNCTIONS(F) \
@@ -1266,7 +1271,7 @@ static VkResult open_depth_scale(PokopiaVkAdapter *adapter)
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding,
     };
     SCALE_CREATE(layout, s->CreateDescriptorSetLayout(d, &layout_info, NULL, &s->layout));
-    const VkPushConstantRange params = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 3 * sizeof(uint32_t)};
+    const VkPushConstantRange params = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 * sizeof(uint32_t)};
     const VkPipelineLayoutCreateInfo pl = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &s->layout,
         .pushConstantRangeCount = 1, .pPushConstantRanges = &params,
@@ -1315,29 +1320,27 @@ fail:
     return result;
 }
 
-static bool full_depth_plane(const PokopiaVkTexture *image, const PokopiaVkCopyRegion *region)
+static bool depth_plane_region(const PokopiaVkTexture *image, const PokopiaVkCopyRegion *r)
 {
     return image->format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
         image->aspects == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
-        image->array_layers == 1 && !image->volume_layers && !region->volume &&
-        !region->level && !region->layer && region->layers == 1 && region->extent.depth == 1 &&
-        !region->offset.x && !region->offset.y && !region->offset.z &&
-        region->extent.width == image->extent.width && region->extent.height == image->extent.height;
+        image->array_layers == 1 && !image->volume_layers && !r->volume &&
+        !r->level && !r->layer && r->layers == 1 && r->extent.depth == 1 &&
+        r->offset.x >= 0 && r->offset.y >= 0 && !r->offset.z && r->extent.width && r->extent.height &&
+        (uint64_t)r->offset.x + r->extent.width <= image->extent.width &&
+        (uint64_t)r->offset.y + r->extent.height <= image->extent.height;
 }
 
-/* The adapter creates single-sample images. Width divisible by four ensures
- * every stencil word belongs to a single invocation and lies in one row. */
+/* The guest keeps full-size images but changes the active rectangle at
+ * runtime. Bound both tightly packed footprints by the scratch allocation.
+ * Rounding S8 sizes up to a word stays inside these aligned maxima. */
 static bool can_scale_depth(const PokopiaVkTexture *source, const PokopiaVkCopyRegion *from,
                             const PokopiaVkTexture *destination, const PokopiaVkCopyRegion *to)
 {
-    if (source->layout == VK_IMAGE_LAYOUT_UNDEFINED || source->backing.image == destination->backing.image ||
-        !full_depth_plane(source, from) || !full_depth_plane(destination, to) ||
-        from->extent.width > 1920 || from->extent.height > 1080 ||
-        !to->extent.width || !to->extent.height || to->extent.width % 4)
-        return false;
-    const uint32_t factor = from->extent.width / to->extent.width;
-    return (factor == 2 || factor == 4) && from->extent.width == to->extent.width * factor &&
-           from->extent.height == (uint64_t)to->extent.height * factor;
+    return source->layout != VK_IMAGE_LAYOUT_UNDEFINED && source->backing.image != destination->backing.image &&
+        depth_plane_region(source, from) && depth_plane_region(destination, to) &&
+        from->extent.width <= 1920 && from->extent.height <= 1080 &&
+        to->extent.width <= 960 && to->extent.height <= 540;
 }
 
 static void depth_scratch_barrier(const PokopiaDepthScale *s, VkCommandBuffer command,
@@ -1353,16 +1356,19 @@ static void depth_scratch_barrier(const PokopiaDepthScale *s, VkCommandBuffer co
 }
 
 static void record_depth_scale(const PokopiaDepthScale *s, VkCommandBuffer command, const PokopiaVkTexture *source,
-                               const PokopiaVkTexture *destination)
+                               const PokopiaVkCopyRegion *from, const PokopiaVkTexture *destination,
+                               const PokopiaVkCopyRegion *to)
 {
-    const uint32_t w = destination->extent.width, h = destination->extent.height;
-    const uint32_t args[] = {w, h, source->extent.width / w};
-    const uint32_t pixels = source->extent.width * source->extent.height;
+    const uint32_t w = to->extent.width, h = to->extent.height;
+    const uint32_t args[] = {w, h, from->extent.width, from->extent.height};
+    const uint32_t pixels = from->extent.width * from->extent.height;
+    const uint32_t dst_base = (5u * pixels + 3u) & ~3u;
     VkBufferImageCopy planes[2] = {
         {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}},
         {.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .bufferOffset = 4u * pixels},
     };
-    planes[0].imageExtent = planes[1].imageExtent = (VkExtent3D){source->extent.width, source->extent.height, 1};
+    planes[0].imageOffset = planes[1].imageOffset = from->offset;
+    planes[0].imageExtent = planes[1].imageExtent = from->extent;
     const VkPipelineStageFlags transfer = VK_PIPELINE_STAGE_TRANSFER_BIT, compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     depth_scratch_barrier(s, command, transfer | compute, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, transfer | compute,
@@ -1374,9 +1380,10 @@ static void record_depth_scale(const PokopiaDepthScale *s, VkCommandBuffer comma
     s->CmdPushConstants(command, s->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof args, args);
     s->CmdDispatch(command, (w * h + 255) / 256, 1, 1);
     depth_scratch_barrier(s, command, compute, VK_ACCESS_SHADER_WRITE_BIT, transfer, VK_ACCESS_TRANSFER_READ_BIT);
-    planes[0].bufferOffset = 5u * pixels;
-    planes[1].bufferOffset = 5u * pixels + 4u * w * h;
-    planes[0].imageExtent = planes[1].imageExtent = (VkExtent3D){w, h, 1};
+    planes[0].bufferOffset = dst_base;
+    planes[1].bufferOffset = dst_base + 4u * w * h;
+    planes[0].imageOffset = planes[1].imageOffset = to->offset;
+    planes[0].imageExtent = planes[1].imageExtent = to->extent;
     s->CmdCopyBufferToImage(command, s->buffer, destination->backing.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, planes);
 }
 
@@ -1489,7 +1496,7 @@ VkResult pokopia_vk_copy_texture(PokopiaVkAdapter *adapter, PokopiaVkTexture *so
         barrier(command, wait_stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, same ? 1 : 2,
                 same ? &before[1] : before);
         if (scale_depth) {
-            record_depth_scale(adapter->depth_scale, command, source, destination);
+            record_depth_scale(adapter->depth_scale, command, source, from, destination, to);
         } else if (copy) {
             const VkImageCopy region = {
                 .srcSubresource = src_layers, .srcOffset = from->offset,
