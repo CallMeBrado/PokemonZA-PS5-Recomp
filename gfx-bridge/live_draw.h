@@ -91,6 +91,8 @@ typedef struct {
     bool as_array;
     /* A square six-layer image can also be sampled with a cube binding. */
     bool as_cube;
+    /* Only for a known 2D placeholder in a cube slot, never a real cube. */
+    bool neutral_cube;
     /* R73: a texTextureBuffer binding is a uniform texel buffer; texture is
      * the NVN buffer texture and the image fields are unused. */
     PokopiaVkTexel *texel;

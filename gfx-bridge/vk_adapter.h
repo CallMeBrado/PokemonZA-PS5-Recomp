@@ -71,6 +71,7 @@ typedef struct {
     VkCommandPool guest_commands;
     struct PokopiaVkImageBlock *image_blocks;
     PokopiaVkTexture feedback_snapshot;
+    PokopiaVkTexture neutral_cube;
     FILE *log;
     uint64_t render_serial;
 #ifdef _WIN32

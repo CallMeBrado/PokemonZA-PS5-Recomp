@@ -1180,8 +1180,11 @@ static PFN_vkGetInstanceProcAddr open_loader(PokopiaVkAdapter *adapter)
 
 void pokopia_vk_close(PokopiaVkAdapter *adapter)
 {
-    if (adapter->device && adapter->wait_idle && adapter->wait_idle(adapter->device) == VK_SUCCESS)
+    if (adapter->device && adapter->wait_idle && adapter->wait_idle(adapter->device) == VK_SUCCESS) {
         pokopia_vk_texture_close(adapter, &adapter->feedback_snapshot);
+        if (adapter->neutral_cube.backing.image)
+            pokopia_vk_texture_close(adapter, &adapter->neutral_cube);
+    }
     if (adapter->guest_commands)
         adapter->destroy_command_pool(adapter->device, adapter->guest_commands, NULL);
 #ifdef _WIN32

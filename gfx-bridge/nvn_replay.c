@@ -3013,6 +3013,17 @@ static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t r
             return true;
         }
     }
+    /* A one-layer BC7 placeholder cannot be made into a valid cube view.
+     * Use an independent black cube for the exact Z-A fallback signature. */
+    if (expected_target == TARGET_CUBE && target == TARGET_2D && config->depth == 1 &&
+        config->width == 32 && config->height == 32 && config->format == 0x4d &&
+        desc.has_view && desc.view[7] == 0x3f && native->array_layers == 1 &&
+        native->format == VK_FORMAT_BC7_UNORM_BLOCK) {
+        out->neutral_cube = true;
+        out->texture = NULL;
+        out->guest_info = NULL;
+        return true;
+    }
     if (target != expected_target && !(expected_target == 8 && target == 9) && !as_array && !as_cube) {
         snprintf(note, sizeof note, "general draw texture: shader wants target %u, texture is %u fmt=%u %ux%ux%u view=%d",
                  expected_target, target, config->format, config->width, config->height, config->depth,

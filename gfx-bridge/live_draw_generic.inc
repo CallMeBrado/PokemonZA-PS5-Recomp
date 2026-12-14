@@ -42,6 +42,24 @@ static VkSamplerAddressMode generic_wrap(uint32_t wrap)
     }
 }
 
+/* The generic draw path clears an undefined RGBA8 image to zero across all
+ * layers before first sampling. Keep one such fallback cube per device. */
+static VkResult generic_neutral_cube(PokopiaVkAdapter *adapter)
+{
+    if (adapter->neutral_cube.backing.image)
+        return VK_SUCCESS;
+    const NvnFrontTextureConfig config = {
+        .target = 8, .format = 0x25, .width = 1, .height = 1, .depth = 1, .levels = 1,
+        .swizzle = {2, 3, 4, 5},
+    };
+    const VkResult result = pokopia_vk_texture_open(adapter, &config, &adapter->neutral_cube);
+    if (result == VK_SUCCESS && adapter->log) {
+        fputs("NVN cube fallback: using one neutral black cube for the 32x32 BC7 2D placeholder\n", adapter->log);
+        fflush(adapter->log);
+    }
+    return result;
+}
+
 static VkImageView generic_sampled_view(PokopiaVkAdapter *adapter, const PokopiaGenericTexture *t)
 {
     const bool swizzled = t->swizzle[0] | t->swizzle[1] | t->swizzle[2] | t->swizzle[3];
@@ -2111,8 +2129,21 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
                           ((colors[i]->extent.height >> draw->color_levels[i]) ?
                                colors[i]->extent.height >> draw->color_levels[i] : 1) < draw->extent.height))
             GENERIC_REJECT("MRT color%u unusable", i);
+    PokopiaGenericDraw patched;
+    bool patching = false;
     for (uint32_t i = 0; i < draw->texture_count; ++i) {
         const PokopiaGenericTexture *t = &draw->textures[i];
+        if (t->neutral_cube) {
+            const VkResult opened = generic_neutral_cube(adapter);
+            if (opened != VK_SUCCESS)
+                return opened;
+            if (!patching) {
+                patched = *draw;
+                patching = true;
+            }
+            patched.textures[i].texture = &adapter->neutral_cube;
+            t = &patched.textures[i];
+        }
         if (t->texel) {
             const VkBufferView *view = generic_texel_view(t);
             if (!view || !*view)
@@ -2153,11 +2184,9 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
 
     /* R66: a draw that samples its own colour or depth target samples a copy
      * taken just before the draw. */
-    PokopiaGenericDraw patched;
-    bool patching = false;
     for (uint32_t i = 0; i < draw->texture_count; ++i) {
         PokopiaVkTexture *texture = draw->textures[i].texture;
-        if (draw->textures[i].texel)
+        if (draw->textures[i].texel || draw->textures[i].neutral_cube)
             continue;
         bool is_target = texture == draw->depth_target;
         for (uint32_t j = 0; j < color_count; ++j)
