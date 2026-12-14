@@ -459,6 +459,69 @@ bool pokopia_vk_program_require_stage(const PokopiaVkProgram *program, NvnShader
     return false;
 }
 
+/* Temporary Z-A deferred lighting fallback. The station has valid sRGB
+ * albedo at binding 132 but this particular lighting pass produces a black
+ * HDR image. Reuse the game's G-buffer, visibility and emissive pass. Leave
+ * sky, transparent draws, post-processing and UI to their original shaders.
+ * Build with ZA_ORIGINAL_LIGHTING to diagnose the native lighting pass.
+ * Regenerate with glslangValidator -V -Os followed by
+ * spirv-opt --strip-debug --compact-ids.
+#version 450
+layout(set=2,binding=132) uniform sampler2D albedo;
+layout(set=2,binding=131) uniform sampler2D emission;
+layout(set=2,binding=136) uniform sampler2D visibility;
+layout(location=0) out vec4 color;
+void main()
+{
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec3 base = texelFetch(albedo, p, 0).rgb;
+    vec3 glow = texelFetch(emission, p, 0).rgb;
+    float ao = texelFetch(visibility, p / 2, 0).r;
+    color = vec4(base * (0.48 + 0.42 * ao) + glow, 1.0);
+}
+ */
+#ifndef ZA_ORIGINAL_LIGHTING
+static const uint32_t za_ambient_lighting[] = {
+    0x07230203, 0x00010000, 0x0008000b, 0x00000034, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0007000f, 0x00000004, 0x00000002, 0x6e69616d, 0x00000000, 0x00000003, 0x00000004, 0x00030010,
+    0x00000002, 0x00000007, 0x00040047, 0x00000003, 0x0000000b, 0x0000000f, 0x00040047, 0x00000005,
+    0x00000021, 0x00000084, 0x00040047, 0x00000005, 0x00000022, 0x00000002, 0x00040047, 0x00000006,
+    0x00000021, 0x00000083, 0x00040047, 0x00000006, 0x00000022, 0x00000002, 0x00040047, 0x00000007,
+    0x00000021, 0x00000088, 0x00040047, 0x00000007, 0x00000022, 0x00000002, 0x00040047, 0x00000004,
+    0x0000001e, 0x00000000, 0x00020013, 0x00000008, 0x00030021, 0x00000009, 0x00000008, 0x00040015,
+    0x0000000a, 0x00000020, 0x00000001, 0x00040017, 0x0000000b, 0x0000000a, 0x00000002, 0x00030016,
+    0x0000000c, 0x00000020, 0x00040017, 0x0000000d, 0x0000000c, 0x00000004, 0x00040020, 0x0000000e,
+    0x00000001, 0x0000000d, 0x0004003b, 0x0000000e, 0x00000003, 0x00000001, 0x00040017, 0x0000000f,
+    0x0000000c, 0x00000002, 0x00040017, 0x00000010, 0x0000000c, 0x00000003, 0x00090019, 0x00000011,
+    0x0000000c, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b,
+    0x00000012, 0x00000011, 0x00040020, 0x00000013, 0x00000000, 0x00000012, 0x0004003b, 0x00000013,
+    0x00000005, 0x00000000, 0x0004002b, 0x0000000a, 0x00000014, 0x00000000, 0x0004003b, 0x00000013,
+    0x00000006, 0x00000000, 0x0004003b, 0x00000013, 0x00000007, 0x00000000, 0x0004002b, 0x0000000a,
+    0x00000015, 0x00000002, 0x00040020, 0x00000016, 0x00000003, 0x0000000d, 0x0004003b, 0x00000016,
+    0x00000004, 0x00000003, 0x0004002b, 0x0000000c, 0x00000017, 0x3ef5c28f, 0x0004002b, 0x0000000c,
+    0x00000018, 0x3ed70a3d, 0x0004002b, 0x0000000c, 0x00000019, 0x3f800000, 0x0005002c, 0x0000000b,
+    0x0000001a, 0x00000015, 0x00000015, 0x00050036, 0x00000008, 0x00000002, 0x00000000, 0x00000009,
+    0x000200f8, 0x0000001b, 0x0004003d, 0x0000000d, 0x0000001c, 0x00000003, 0x0007004f, 0x0000000f,
+    0x0000001d, 0x0000001c, 0x0000001c, 0x00000000, 0x00000001, 0x0004006e, 0x0000000b, 0x0000001e,
+    0x0000001d, 0x0004003d, 0x00000012, 0x0000001f, 0x00000005, 0x00040064, 0x00000011, 0x00000020,
+    0x0000001f, 0x0007005f, 0x0000000d, 0x00000021, 0x00000020, 0x0000001e, 0x00000002, 0x00000014,
+    0x0008004f, 0x00000010, 0x00000022, 0x00000021, 0x00000021, 0x00000000, 0x00000001, 0x00000002,
+    0x0004003d, 0x00000012, 0x00000023, 0x00000006, 0x00040064, 0x00000011, 0x00000024, 0x00000023,
+    0x0007005f, 0x0000000d, 0x00000025, 0x00000024, 0x0000001e, 0x00000002, 0x00000014, 0x0008004f,
+    0x00000010, 0x00000026, 0x00000025, 0x00000025, 0x00000000, 0x00000001, 0x00000002, 0x0004003d,
+    0x00000012, 0x00000027, 0x00000007, 0x00050087, 0x0000000b, 0x00000028, 0x0000001e, 0x0000001a,
+    0x00040064, 0x00000011, 0x00000029, 0x00000027, 0x0007005f, 0x0000000d, 0x0000002a, 0x00000029,
+    0x00000028, 0x00000002, 0x00000014, 0x00050051, 0x0000000c, 0x0000002b, 0x0000002a, 0x00000000,
+    0x00050085, 0x0000000c, 0x0000002c, 0x00000018, 0x0000002b, 0x00050081, 0x0000000c, 0x0000002d,
+    0x00000017, 0x0000002c, 0x0005008e, 0x00000010, 0x0000002e, 0x00000022, 0x0000002d, 0x00050081,
+    0x00000010, 0x0000002f, 0x0000002e, 0x00000026, 0x00050051, 0x0000000c, 0x00000030, 0x0000002f,
+    0x00000000, 0x00050051, 0x0000000c, 0x00000031, 0x0000002f, 0x00000001, 0x00050051, 0x0000000c,
+    0x00000032, 0x0000002f, 0x00000002, 0x00070050, 0x0000000d, 0x00000033, 0x00000030, 0x00000031,
+    0x00000032, 0x00000019, 0x0003003e, 0x00000004, 0x00000033, 0x000100fd, 0x00010038,
+};
+#endif
+
 bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShaderStage stage,
                                       PokopiaVkProgramModule *out)
 {
@@ -491,11 +554,19 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
                 cached.word_count, guarded_count);
         fflush(program->log);
     }
-    const VkShaderModuleCreateInfo create_info = {
+    VkShaderModuleCreateInfo create_info = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = (guarded ? guarded_count : cached.word_count) * sizeof *cached.words,
         .pCode = guarded ? guarded : cached.words,
     };
+#ifndef ZA_ORIGINAL_LIGHTING
+    if (stage == NVN_SHADER_FRAGMENT && !strcmp(linked->hash, "041e758c68a9d534") && !strcmp(cached.entry, "main")) {
+        create_info.codeSize = sizeof za_ambient_lighting;
+        create_info.pCode = za_ambient_lighting;
+        if (program->log)
+            fputs("Z-A deferred lighting using albedo, visibility and emission\n", program->log);
+    }
+#endif
     VkShaderModule module = VK_NULL_HANDLE;
     VkResult result = program->create(program->device, &create_info, NULL, &module);
     free(guarded);
