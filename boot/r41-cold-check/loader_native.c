@@ -1724,19 +1724,11 @@ static void *prof_main(void *unused)
                 const unsigned number = (unsigned)in_svc - 1;
                 const char *label = number < sizeof svc_labels / sizeof svc_labels[0] && svc_labels[number] ?
                     svc_labels[number] : "svc-other";
-                /* R71: walk up out of the SDK wrappers (0x75...) to the game's caller.
-                 * Frames must sit within 1 MiB above the thread's stack pointer. */
-                uint64_t lr = *(volatile uint64_t *)&ctx->x[30], fp = *(volatile uint64_t *)&ctx->x[29];
-                const uint64_t sp = *(volatile uint64_t *)&ctx->x[31];
-                for (int depth = 0; depth < 8 && (lr >> 32) == 0x75; ++depth) {
-                    if (fp < sp || fp - sp > (UINT64_C(1) << 20) || (fp & 7))
-                        break;
-                    const uint64_t next_fp = rd64(fp);
-                    lr = rd64(fp + 8);
-                    if (next_fp <= fp)
-                        break;
-                    fp = next_fp;
-                }
+                /* This thread samples a live guest. A fiber can change stacks
+                 * between reading its FP and following the link. Even an
+                 * aligned frame inside the old SP range may now be unmapped.
+                 * Keep the immediate SVC return address, including SDK sites. */
+                const uint64_t lr = *(volatile uint64_t *)&ctx->x[30];
                 prof_record(atomic_load_explicit(&thread->id, memory_order_relaxed), lr, label);
                 continue;
             }
