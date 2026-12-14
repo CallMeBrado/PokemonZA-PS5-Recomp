@@ -205,19 +205,21 @@ HznHwopusReply hzn_hwopus_send_sync(HznHwopus *manager, uint8_t *tls, size_t siz
     }
     if (manager->domain) {
         HznHipcRequest hipc;
-        if (hzn_hipc_parse(tls, size, &hipc) && (hipc.type == 4 || hipc.type == 6) && hipc.raw_size >= 32) {
+        /* Domain close has a 16-byte header but no SFCI command. Requiring
+         * both headers leaks every short close until the decoder table fills. */
+        if (hzn_hipc_parse(tls, size, &hipc) && (hipc.type == 4 || hipc.type == 6) && hipc.raw_size >= 16) {
             const uint32_t header = hzn_cmif_read32(hipc.raw), id = hzn_cmif_read32(hipc.raw + 4);
             if (id >= FIRST_DECODER_ID && id < FIRST_DECODER_ID + MAX_DECODERS) {
                 Decoder *object = &manager->domain->decoders[id - FIRST_DECODER_ID];
                 if (!object->decoder)
                     return wrote(hzn_cmif_reply(tls, size, true, INVALID_OBJECT, NULL));
-                if ((header & 0xff) == 2) {   /* close */
+                if (header == 2) {   /* close */
                     opus_decoder_destroy(object->decoder);
                     *object = (Decoder){0};
                     return wrote(hzn_cmif_reply(tls, size, true, 0, NULL));
                 }
                 const uint8_t *cmif = hipc.raw + 16;
-                if ((header & 0xff) != 1 || hzn_cmif_read32(cmif) != HZN_SFCI)
+                if (hipc.raw_size < 32 || (header & 0xff) != 1 || hzn_cmif_read32(cmif) != HZN_SFCI)
                     return handled(INVALID_COMBINATION);
                 return decode(manager, tls, size, object, &hipc, cmif, hzn_cmif_read32(cmif + 8));
             }
