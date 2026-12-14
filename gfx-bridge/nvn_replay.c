@@ -3992,6 +3992,15 @@ static void trace_texture_miss(const PokopiaVkProgramStage *stages, unsigned sta
             stage, hash ? hash : "-", slot, (unsigned long long)handle, target, mask, size.width, size.height);
 }
 
+/* The Vert District binds 1920x1080 color views and a 960x540 depth
+ * view in one pass. The render area must fit every attachment. Keep
+ * the game's viewport unchanged and clip the scissor to that area. */
+static VkExtent2D shared_render_extent(VkExtent2D color, VkExtent2D depth)
+{
+    return (VkExtent2D){color.width < depth.width ? color.width : depth.width,
+                        color.height < depth.height ? color.height : depth.height};
+}
+
 /* NVN scissor coordinates may start outside the render area. Vulkan
  * requires nonnegative offsets and signed 32-bit sums. Do the intersection
  * in wide arithmetic, keeping an empty clip empty. */
@@ -4120,11 +4129,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
             GENERIC_SKIP("general draw: invalid depth view");
         const uint32_t w = mip_size(attachment.create_info.config.width, draw.depth_level);
         const uint32_t h = mip_size(attachment.create_info.config.height, draw.depth_level);
-        if (!has_color)
-            draw.extent = (VkExtent2D){w, h};
-        else if (draw.color_levels[first] ? (w < draw.extent.width || h < draw.extent.height)
-                                      : (w != draw.extent.width || h != draw.extent.height))
-            GENERIC_SKIP("general draw: depth target size differs from color target");
+        const VkExtent2D depth = {w, h};
+        draw.extent = has_color ? shared_render_extent(draw.extent, depth) : depth;
     }
 
     NvnFrontTextureInfo texture_infos[POKOPIA_GENERIC_TEXTURES];

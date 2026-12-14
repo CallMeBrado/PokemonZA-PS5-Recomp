@@ -160,7 +160,15 @@ static void test_ordered_textures(void)
 
 static void test_scissor_bounds(void)
 {
-    const VkExtent2D extent = {960, 540};
+    const VkExtent2D color = {1920, 1080}, depth = {960, 540};
+    const VkExtent2D extent = shared_render_extent(color, depth);
+    assert(extent.width == 960 && extent.height == 540);
+    VkRect2D full = clip_draw_scissor((VkRect2D){{0, 0}, color}, extent);
+    assert(full.extent.width == 960 && full.extent.height == 540);
+    VkExtent2D reversed = shared_render_extent(depth, color);
+    assert(reversed.width == 960 && reversed.height == 540);
+    VkExtent2D mixed = shared_render_extent(color, (VkExtent2D){2048, 720});
+    assert(mixed.width == 1920 && mixed.height == 720);
     VkRect2D r = clip_draw_scissor((VkRect2D){{-10, -20}, {100, 60}}, extent);
     assert(!r.offset.x && !r.offset.y && r.extent.width == 90 && r.extent.height == 40);
     r = clip_draw_scissor((VkRect2D){{50, 60}, {UINT32_MAX, UINT32_MAX}}, extent);
