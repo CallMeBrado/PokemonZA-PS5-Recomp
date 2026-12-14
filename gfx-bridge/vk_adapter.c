@@ -1756,7 +1756,9 @@ VkResult pokopia_vk_texture_snapshot_into(PokopiaVkAdapter *adapter, PokopiaVkTe
         if (source->layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
             barrier(into, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL,
                     1, &restore);
+        /* Restore the layout but track the transfer read for the next barrier. */
         source->stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        source->access = VK_ACCESS_TRANSFER_READ_BIT;
         destination->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         destination->stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
         destination->access = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1787,6 +1789,7 @@ VkResult pokopia_vk_texture_snapshot_into(PokopiaVkAdapter *adapter, PokopiaVkTe
         pokopia_vk_command_buffer_close(adapter, command);
     if (result == VK_SUCCESS) {
         source->stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        source->access = VK_ACCESS_TRANSFER_READ_BIT;
         destination->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         destination->stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
         destination->access = VK_ACCESS_TRANSFER_WRITE_BIT;
