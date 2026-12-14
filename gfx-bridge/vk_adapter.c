@@ -1667,6 +1667,7 @@ static bool select_device(PokopiaVkAdapter *adapter, PFN_vkGetInstanceProcAddr p
     VkPhysicalDeviceFeatures available;
     features(adapter->physical, &available);
     adapter->features.robustBufferAccess = available.robustBufferAccess;
+    adapter->features.drawIndirectFirstInstance = available.drawIndirectFirstInstance;
     adapter->features.independentBlend = available.independentBlend;
     adapter->features.imageCubeArray = available.imageCubeArray;
     adapter->features.samplerAnisotropy = available.samplerAnisotropy;

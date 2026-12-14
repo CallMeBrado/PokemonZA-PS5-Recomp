@@ -30,7 +30,7 @@ static uint64_t draw_now_ns(void)
     X(CreateSampler) X(DestroySampler) X(CreateImageView) X(DestroyImageView) \
     X(CreateGraphicsPipelines) X(DestroyPipeline) X(BeginCommandBuffer) X(EndCommandBuffer) \
     X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdBeginRendering) X(CmdEndRendering) X(CmdBindPipeline) \
-    X(CmdBindDescriptorSets) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexed) X(CmdDraw) \
+    X(CmdBindDescriptorSets) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexed) X(CmdDrawIndexedIndirect) X(CmdDraw) \
     X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdSetViewport) X(CmdSetScissor) \
     X(ResetCommandBuffer) X(CreateBufferView)
 

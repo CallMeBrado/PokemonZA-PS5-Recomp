@@ -29,6 +29,10 @@ static void test_draw_encoding(void)
 {
     Draw draw = {.generic = true, .target = 19, .target_count = 1, .color_write_masks = 15};
     draw.uniforms[1][13] = (BufferRange){0x42000, 128};
+    draw.indirect = 0x7b394b5a40;
+    draw.index = (BufferRange){0x7b36626174, 2};
+    draw.index_size = 2;
+    draw.graphics_storage[0][15] = (BufferRange){0x7b39375e80, 1048576};
     uint64_t packed[DRAW_WORDS];
     const size_t n = pack_draw(&draw, packed);
     assert(n && n < sizeof draw);

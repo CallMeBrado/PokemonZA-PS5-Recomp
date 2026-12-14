@@ -146,6 +146,7 @@ typedef struct {
     PokopiaGenericBlend blends[8];
     VkCompareOp depth_compare;
     VkStencilOpState stencil[2];
+    PokopiaLiveDrawSpan indirect; /* optional GPU-written VkDrawIndexedIndirectCommand */
     uint32_t vertex_count, first_vertex, index_count, first_index;
     int32_t base_vertex;
     uint32_t instance_count, first_instance; /* R65; 0 instances means 1 */

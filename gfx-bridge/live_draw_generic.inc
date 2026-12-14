@@ -224,7 +224,8 @@ typedef struct {
     VkImageView texture_views[POKOPIA_GENERIC_TEXTURES]; /* R66: sampled views, owned by the textures */
     /* Read eligible inputs directly from the imported, coherent guest heap. */
     VkBuffer uniform_buffers[POKOPIA_GENERIC_UNIFORMS];
-    VkBuffer stream_buffers[POKOPIA_GENERIC_STREAMS], index_buffer;
+    VkBuffer stream_buffers[POKOPIA_GENERIC_STREAMS], index_buffer, indirect_buffer;
+    VkDeviceSize indirect_offset;
     bool shared_buffer; /* R67: buffer and memory belong to generic_shared */
     bool layouts_cached, samplers_cached, pool_shared; /* R74: owned by the caches below */
 } GenericWork;
@@ -1114,7 +1115,7 @@ static void generic_guest_import(const PokopiaVkAdapter *adapter, const DrawFunc
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external, .size = bytes,
             .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                      (adapter->max_feedback_bytes ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0),
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
@@ -1329,7 +1330,18 @@ static VkResult generic_upload(const PokopiaVkAdapter *adapter, const DrawFuncti
         pokopia_generic_upload_bytes[1] += draw->streams[i].bytes;
     }
     work->index_buffer = VK_NULL_HANDLE;
-    if (particle || !generic_guest_bind(draw->indices.data, draw->indices.bytes, draw->index_type == VK_INDEX_TYPE_UINT32 ? 4 : 2, false,
+    if (draw->indirect.data) {
+        /* The preceding compute pass may still be writing the arguments.
+         * Both bindings must reference the imported heap in GPU order. */
+        const size_t width = draw->index_type == VK_INDEX_TYPE_UINT32 ? 4 : 2;
+        if (!adapter->features.drawIndirectFirstInstance ||
+            draw->indirect.bytes != sizeof(VkDrawIndexedIndirectCommand) ||
+            !generic_guest_bind(draw->indirect.data, draw->indirect.bytes, 4, false,
+                                &work->indirect_buffer, &work->indirect_offset) ||
+            !generic_guest_bind(draw->indices.data, draw->indices.bytes, width, false,
+                                &work->index_buffer, &work->index_offset))
+            GENERIC_REJECT("indexed indirect buffers or firstInstance unavailable");
+    } else if (particle || !generic_guest_bind(draw->indices.data, draw->indices.bytes, draw->index_type == VK_INDEX_TYPE_UINT32 ? 4 : 2, false,
                             &work->index_buffer, &work->index_offset)) {
         bytes = generic_align(bytes, 16);
         work->index_offset = bytes;
@@ -2090,10 +2102,10 @@ static void generic_storage_barrier(const DrawFunctions *fn, VkCommandBuffer com
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                          VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
-                         VK_ACCESS_TRANSFER_READ_BIT,
+                         VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
     };
     fn->CmdPipelineBarrier(command, producers,
-        VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 1, &barrier, 0, NULL, 0, NULL);
 }
@@ -2316,11 +2328,15 @@ draw_only:;
         adapter->bind_feedback(command, 0, 3, work->feedback_buffers, work->feedback_offsets, work->feedback_sizes);
         adapter->begin_feedback(command, 0, 0, NULL, NULL);
     }
-    if (draw->index_count) {
+    if (draw->indirect.data || draw->index_count) {
         fn->CmdBindIndexBuffer(command, work->index_buffer ? work->index_buffer : work->buffer, work->index_offset,
                                draw->index_type);
-        fn->CmdDrawIndexed(command, draw->index_count, draw->instance_count ? draw->instance_count : 1,
-                           draw->first_index, draw->base_vertex, draw->first_instance);
+        if (draw->indirect.data)
+            fn->CmdDrawIndexedIndirect(command, work->indirect_buffer, work->indirect_offset, 1,
+                                       sizeof(VkDrawIndexedIndirectCommand));
+        else
+            fn->CmdDrawIndexed(command, draw->index_count, draw->instance_count ? draw->instance_count : 1,
+                               draw->first_index, draw->base_vertex, draw->first_instance);
     } else {
         fn->CmdDraw(command, draw->vertex_count, draw->instance_count ? draw->instance_count : 1,
                     draw->first_vertex, draw->first_instance);

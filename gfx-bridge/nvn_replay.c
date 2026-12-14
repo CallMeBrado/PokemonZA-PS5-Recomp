@@ -76,6 +76,7 @@ typedef struct {
     uint64_t fragment_images[8];
     uint8_t fragment_image_mask;
     BufferRange vertex, index, uniform[2];
+    uint64_t indirect; /* GPU address of one indexed command, or zero for a direct draw */
     BufferRange feedback[3];
     PokopiaLiveDraw state;
     bool generic;
@@ -2816,13 +2817,13 @@ static NvnFrontReplyKind record_draw_strict(NvnReplay *replay, const uint64_t x[
  * resource lists. Anything still outside it returns BOUNDARY, and the caller
  * skips the draw with its command memory charged. */
 static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x[32], bool indexed,
-                                             bool base_vertex, bool instanced)
+                                             bool base_vertex, bool instanced, bool indirect)
 {
     Recording *r = *find_recording(replay, x[0]);
-    const uint32_t count = (uint32_t)x[3];
+    const uint32_t count = indirect ? 0 : (uint32_t)x[3];
     /* R65: instanced draws are supported (DrawElementsInstanced: x[6] base
      * instance, x[7] instance count). */
-    if (!r || count > INT32_MAX || !count || (instanced && !(uint32_t)x[7]) || !r->program[NVN_SHADER_VERTEX])
+    if (!r || count > INT32_MAX || (!count && !indirect) || (instanced && !(uint32_t)x[7]) || !r->program[NVN_SHADER_VERTEX])
         { note_skip("general record: empty draw or no vertex program"); return NVN_FRONT_BOUNDARY; }
     for (unsigned i = 2; i < NVN_SHADER_COMPUTE; ++i)
         if (r->program[i])
@@ -2896,7 +2897,10 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         for (unsigned slot = 0; slot < TEXTURE_SLOTS; ++slot)
             if (!(r->textures_bound[stage] & (1u << slot)) && !r->textures[stage][slot])
                 r->textures[stage][slot] = replay->inherit.textures[stage][slot];
-    probe_xfb_writer(replay, r, x, indexed, base_vertex, instanced);
+    if (indirect && (!indexed || !x[3] || !x[4] || (x[4] & 3) || r->xfb_active || r->xfb_discard))
+        return NVN_FRONT_BOUNDARY;
+    if (!indirect)
+        probe_xfb_writer(replay, r, x, indexed, base_vertex, instanced);
     if (r->xfb_active || r->xfb_discard) {
         if (r->xfb_active && r->xfb_discard && !r->xfb_written && !r->program[NVN_SHADER_FRAGMENT] &&
             !mode && !indexed && !instanced && !(uint32_t)x[2])
@@ -2967,7 +2971,15 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     draw->index_size = indexed ? (index_type == 1 ? 2 : 4) : 0;
     draw->cull = r->cull;
     draw->depth_func = r->depth_func;
-    draw->index = indexed ? (BufferRange){x[4], (size_t)count * draw->index_size} : (BufferRange){0};
+    if (indirect) {
+        /* DrawElementsIndirect(mode, type, indices, command). Only resolve
+         * the base of the index buffer. The GPU selects firstIndex and
+         * indexCount later, so this path must never upload a sliced copy. */
+        draw->index = (BufferRange){x[3], draw->index_size};
+        draw->indirect = x[4];
+    } else {
+        draw->index = indexed ? (BufferRange){x[4], (size_t)count * draw->index_size} : (BufferRange){0};
+    }
     PokopiaLiveDraw *state = &draw->state;
     state->viewport = (VkViewport){r->viewport[0], r->viewport[1] + r->viewport[3], r->viewport[2],
                                    -r->viewport[3], r->depth_range[0], r->depth_range[1]};
@@ -2988,7 +3000,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     state->base_vertex = base_vertex ? (int32_t)x[5] : 0;
     state->instance_count = instanced ? (uint32_t)x[7] : 1;
     state->first_instance = instanced ? (uint32_t)x[6] : 0;
-    const size_t bytes = !indexed ? 16 : !base_vertex ? 24 : (state->base_vertex ? 72 : 48);
+    const size_t bytes = indirect ? 32 : !indexed ? 16 : !base_vertex ? 24 : (state->base_vertex ? 72 : 48);
     return append_metered(replay, r, &operation, bytes, 0);
 }
 
@@ -2997,7 +3009,7 @@ static NvnFrontReplyKind record_draw(NvnReplay *replay, const uint64_t x[32], bo
 {
     /* R78: the general path first. The strict path submits and waits for
      * every draw; it remains for draws the general path does not take. */
-    NvnFrontReplyKind result = record_draw_general(replay, x, indexed, base_vertex, instanced);
+    NvnFrontReplyKind result = record_draw_general(replay, x, indexed, base_vertex, instanced, false);
     if (result != NVN_FRONT_BOUNDARY)
         return result;
     result = record_draw_strict(replay, x, indexed, base_vertex, instanced);
@@ -4350,6 +4362,12 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         draw.attributes[draw.attribute_count++] = (VkVertexInputAttributeDescription){
             i, attribute->stream, format, attribute->offset};
     }
+    if (record->indirect) {
+        draw.indirect = draw_span(config, device,
+            (BufferRange){record->indirect, sizeof(VkDrawIndexedIndirectCommand)});
+        if (!draw.indirect.data)
+            GENERIC_SKIP("general draw: indirect command outside the active pool");
+    }
     if (record->index_size) {
         draw.indices = draw_span(config, device, record->index);
         if (!draw.indices.data)
@@ -4457,7 +4475,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     for (uint32_t i = 0; i < draw.binding_count && in_place; ++i)
         in_place = draw.bindings[i].inputRate != VK_VERTEX_INPUT_RATE_VERTEX ||
                    pokopia_live_generic_direct(draw.streams[i].data, draw.streams[i].bytes);
-    if (!in_place) {
+    if (!in_place && !record->indirect) {
         int64_t lo = INT64_MAX, hi = -1;
         if (draw.index_count && draw.indices.data) {
             const bool wide = draw.index_type == VK_INDEX_TYPE_UINT32;
@@ -4583,6 +4601,14 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         }
         if (drawn)
             ++texel_epoch;
+    }
+    if (record->indirect && nvn_replay_error_log) {
+        static unsigned submitted, failed;
+        unsigned n = drawn ? ++submitted : ++failed;
+        if (n <= 3 || !(n % 65536))
+            fprintf(nvn_replay_error_log, "NVN indexed indirect %s n=%u vs=%s fs=%s\n",
+                    drawn ? "submitted" : "failed", n, stages[0].hash ? stages[0].hash : "-",
+                    stage_count > 1 && stages[1].hash ? stages[1].hash : "-");
     }
     if (drawn && !draw.feedback[0].data)
         probe_xfb_consumer(replay, device, record, &draw, stages[0].hash);
@@ -6257,12 +6283,14 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
     }
     if (NAME_IS("nvnCommandBufferDrawArraysIndirect") ||
         NAME_IS("nvnCommandBufferDrawElementsIndirect")) {
-        /* R75: the world issues indirect draws (first seen DrawArraysIndirect
-         * with QUADS, args written by compute). Not replayed yet: skipped with
-         * 24 / 32 command bytes charged (inferred), like an unmodelled draw. */
-        Recording *r = *find_recording(replay, x[0]);
         const bool elements = strstr(name, "DrawElements") != NULL;
-        note_skip(elements ? "DrawElementsIndirect skipped (not replayed yet)"
+        if (elements) {
+            const NvnFrontReplyKind result = record_draw_general(replay, x, true, false, false, true);
+            if (result != NVN_FRONT_BOUNDARY || replay->memory_request.function)
+                return result;
+        }
+        Recording *r = *find_recording(replay, x[0]);
+        note_skip(elements ? "DrawElementsIndirect: unsupported draw state"
                            : "DrawArraysIndirect skipped (not replayed yet)");
         if (!r || !charge_recording(replay, r, elements ? 32 : 24, 0))
             return NVN_FRONT_BOUNDARY;

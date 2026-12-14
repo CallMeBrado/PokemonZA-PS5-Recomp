@@ -383,6 +383,7 @@ class Builder:
             runtime_inputs = {
                 "boot/r41-cold-check/loader_native.c": ("loader_native",),
                 "boot/r41-cold-check/za_pipeline_cache.h": ("loader_native",),
+                "gfx-bridge/live_draw.c": ("live_draw",),
                 "gfx-bridge/live_draw_generic.inc": ("live_draw",),
                 "gfx-bridge/live_draw.h": ("live_draw", "loader_native", "nvn_replay"),
                 "gfx-bridge/live_texture_upload.c": ("live_texture_upload",),
