@@ -3,15 +3,15 @@
 Unofficial, fan-made project to run Pokémon Legends: Z-A natively on PS5, from your own copy of
 the game. See [LEGAL.md](LEGAL.md).
 
-**Status: not playable yet.** Bring-up has not started. The plan is in
-[docs/ZA_BRINGUP_PLAN.md](docs/ZA_BRINGUP_PLAN.md).
+## Current status
 
-Targets, in order:
+The Nintendo Switch 2 Edition (update 393216) boots on PS5. Controller input works through
+language selection, appearance selection, name entry and confirmation. The opening 3D view
+of Lumiose City renders. There are still visual artifacts and stalls during scene changes.
+Free movement and save loading remain unverified.
 
-1. **Nintendo Switch 2 Edition** first: it uses the same Switch 2 SDK and NVN graphics API as
-   the code this project starts from.
-2. **Nintendo Switch version** later: same system services, but it needs the older SDK and a
-   Maxwell GPU path in the graphics layer.
+This is a development build. The original Switch edition has not been tested.
+See the [bring-up plan](docs/ZA_BRINGUP_PLAN.md) for the original scope.
 
 ## Where the code comes from
 
