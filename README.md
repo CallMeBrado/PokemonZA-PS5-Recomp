@@ -11,6 +11,13 @@ The original lighting shader now runs with the corrected fullscreen vertex
 position. The renderer also handles depth and stencil resampling, HDR image
 writes, layered lighting, the first bloom levels and indexed particle meshes.
 
+The platform canopy, columns, arched wall, lamps, benches and fencing are
+visible in the tested station views. The renderer reads indexed indirect
+commands and instance offsets directly from GPU memory. Three visibility
+shaders now use 32-lane subgroups on PS5, count each group once and reserve
+space for every visible instance. This fixed the gaps and flickering wall
+sections seen when turning the camera toward the posters.
+
 The tested local pack contains 15,461 translated shaders. A separate test
 profile ran the opening through Prism Tower and into the daytime train scene.
 The station test used the regular save profile. The repository excludes the
@@ -20,21 +27,26 @@ The default target is 30 fps (29.97 on the tested 119.88 Hz output). The
 renderer caches Vulkan pipelines locally in `/data/pokemon-za/graphics-v1.cache`
 and checks device and driver compatibility before loading the file.
 
-On PS5, six rounds of back-and-forth movement and camera turns at the station
-produced 4,356 presentations in 145.363 seconds (29.966 fps). Five-second
-windows ranged from 29.88 to 30.02 fps. Eight frame intervals exceeded
-50 ms and the longest was 63.9 ms. The timed run used a warm pipeline cache
-and excluded loading and screenshots. No missing command lists, unsupported
-shaders or failed draws were logged during the run.
+With the restored geometry, 16 cycles of back-and-forth movement and camera
+turns on PS5 produced 5,710 presentations in 190.532 seconds (29.969 fps).
+Five-second windows ranged from 29.89 to 30.05 fps. Five frame intervals
+exceeded 50 ms and the longest was 57.3 ms. The timed run used a warm
+pipeline cache and excluded loading and screenshot capture. The log showed
+no missing command lists, unsupported shaders, failed draws or skipped draw
+replays during that interval.
 
 Both Prism Tower particle simulations ran on PS5. A separate 15-second sample
 after the effects appeared averaged 29.97 fps. A scene transition later in
 the sequence took 118 ms for one frame.
 
-Known issues include gaps in distant station geometry and skipped indirect
-draws during loading. An earlier build stopped presenting frames in one
-station test. A mutex timeout race was reproduced and fixed separately.
-The final run completed, but the cause of that earlier stall is unconfirmed.
+The Opus service now releases decoder slots when the game sends a short
+domain close request. A host test exercised 1,024 decoder lifetimes across
+two sessions sharing the same domain.
+
+The latest launch still logged two skipped draw replays and six skipped
+clears before station gameplay. An earlier build stopped presenting frames
+in one station test. A mutex timeout race was reproduced and fixed
+separately. The cause of that earlier stall is unconfirmed.
 
 These results cover the opening and the station. New shader compilation and
 loading can still cause stalls. Lighting and effects have not been compared
