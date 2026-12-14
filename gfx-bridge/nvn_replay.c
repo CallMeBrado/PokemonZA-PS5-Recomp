@@ -3774,7 +3774,7 @@ static const ParsedResources *parsed_resources(const char *resources)
 volatile unsigned nvn_replay_world_draws;
 
 static void trace_texture_miss(const PokopiaVkProgramStage *stages, unsigned stage, const Draw *record,
-                               unsigned slot, uint64_t handle, unsigned target)
+                               unsigned slot, uint64_t handle, unsigned target, VkExtent2D size)
 {
     const char *hash = stages[stage].hash;
     if (!replay_diagnostic(DIAG_TEXTURE, hash, slot + (handle ? TEXTURE_SLOTS : 0)) && !tracing)
@@ -3783,10 +3783,31 @@ static void trace_texture_miss(const PokopiaVkProgramStage *stages, unsigned sta
     for (unsigned i = 0; i < TEXTURE_SLOTS; ++i)
         if (stage == NVN_SHADER_VERTEX ? record->vertex_textures[i] : record->fragment_textures[i])
             mask |= 1u << i;
-    const VkExtent2D size = record->state.extent;
     fprintf(tracing ? nvn_replay_trace_log : nvn_replay_error_log,
             "NVN texture miss stage=%u hash=%s slot=%u handle=%#llx want=%u bound=%#x rt=%ux%u\n",
             stage, hash ? hash : "-", slot, (unsigned long long)handle, target, mask, size.width, size.height);
+}
+
+/* NVN scissor coordinates may start outside the render area. Vulkan
+ * requires nonnegative offsets and signed 32-bit sums. Do the intersection
+ * in wide arithmetic, keeping an empty clip empty. */
+static VkRect2D clip_draw_scissor(VkRect2D area, VkExtent2D extent)
+{
+    int64_t right = (int64_t)area.offset.x + area.extent.width;
+    int64_t bottom = (int64_t)area.offset.y + area.extent.height;
+    if (right > extent.width)
+        right = extent.width;
+    if (bottom > extent.height)
+        bottom = extent.height;
+    if (right > INT32_MAX)
+        right = INT32_MAX;
+    if (bottom > INT32_MAX)
+        bottom = INT32_MAX;
+    const int32_t x = area.offset.x > 0 ? area.offset.x : 0;
+    const int32_t y = area.offset.y > 0 ? area.offset.y : 0;
+    if (right <= x || bottom <= y)
+        return (VkRect2D){0};
+    return (VkRect2D){{x, y}, {(uint32_t)(right - x), (uint32_t)(bottom - y)}};
 }
 
 static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, const Draw *record, bool execute)
@@ -3981,7 +4002,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                                                 handle, item->nvn_target, texture,
                                                 &texture_infos[draw.texture_count], execute)) {
                 if (execute)
-                    trace_texture_miss(stages, stage, record, slot, handle, item->nvn_target);
+                    trace_texture_miss(stages, stage, record, slot, handle, item->nvn_target, draw.extent);
                 GENERIC_SKIP("general draw: texture handle did not resolve to a matching texture");
             }
             texture->shadow = item->kind == GENERIC_TOKEN_SHADOW;
@@ -4062,7 +4083,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                                                     handle, nvn_target, texture,
                                                     &texture_infos[draw.texture_count], execute)) {
                     if (execute)
-                        trace_texture_miss(stages, stage, record, slot, handle, nvn_target);
+                        trace_texture_miss(stages, stage, record, slot, handle, nvn_target, draw.extent);
                     GENERIC_SKIP("general draw: texture handle did not resolve to a matching texture");
                 }
                 texture->shadow = kind == GENERIC_TOKEN_SHADOW;
@@ -4130,7 +4151,10 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     draw.topology = topologies[record->nvn_topology];
     draw.index_type = record->index_size == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
     draw.viewport = state->viewport;
-    draw.scissor = state->scissor;
+    draw.scissor = clip_draw_scissor(state->scissor, draw.extent);
+    if (!isfinite(draw.viewport.x) || !isfinite(draw.viewport.y) || !isfinite(draw.viewport.width) ||
+        !isfinite(draw.viewport.height) || !isfinite(draw.viewport.minDepth) || !isfinite(draw.viewport.maxDepth))
+        GENERIC_SKIP("general draw: nonfinite viewport");
     /* Render resolution: the SSAO apply pass (821538a4398f85a7/90107dd3342336c6)
      * places its quad, given in target pixels, with screen constants made for
      * 1920x1080 (2/w, -2/h, -1, 1 in its first vertex constants) while it draws

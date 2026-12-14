@@ -141,12 +141,26 @@ static void test_ordered_textures(void)
     free(replay);
 }
 
+static void test_scissor_bounds(void)
+{
+    const VkExtent2D extent = {960, 540};
+    VkRect2D r = clip_draw_scissor((VkRect2D){{-10, -20}, {100, 60}}, extent);
+    assert(!r.offset.x && !r.offset.y && r.extent.width == 90 && r.extent.height == 40);
+    r = clip_draw_scissor((VkRect2D){{50, 60}, {UINT32_MAX, UINT32_MAX}}, extent);
+    assert(r.offset.x == 50 && r.offset.y == 60 && r.extent.width == 910 && r.extent.height == 480);
+    r = clip_draw_scissor((VkRect2D){{-10, 0}, {9, 100}}, extent);
+    assert(!r.extent.width && !r.extent.height);
+    r = clip_draw_scissor((VkRect2D){{960, 0}, {1, 1}}, extent);
+    assert(!r.extent.width && !r.extent.height);
+}
+
 int main(void)
 {
+    test_scissor_bounds();
     test_draw_encoding();
     test_pass_state();
     test_uniform_retry();
     test_ordered_textures();
-    puts("Z-A draw encoding, pass state, uniform retry and ordered textures passed");
+    puts("Z-A scissor, draw encoding, pass state, uniform retry and ordered textures passed");
     return 0;
 }
