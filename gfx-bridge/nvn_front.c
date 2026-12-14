@@ -233,7 +233,7 @@ typedef struct DescriptorPool {
     bool sampler;
 } DescriptorPool;
 
-enum { COMMAND_BUCKETS = 4096 };
+enum { COMMAND_BUCKETS = 4096, POOL_BUCKETS = 4096 };
 
 typedef struct CommandBuffer {
     struct CommandBuffer *next;
@@ -250,7 +250,9 @@ typedef struct Program {
 struct NvnFront {
     NvnFrontConfig config;
     Object *devices, *queues, *syncs;
-    Pool *pools;
+    /* Command encoders repeatedly bind the same memory pool by object
+     * address. Keep that lookup separate from the storage range index. */
+    Pool *pools[POOL_BUCKETS];
     PoolIndexEntry *pool_index;
     size_t pool_index_count, pool_index_capacity;
     bool pool_index_disabled;
@@ -320,8 +322,10 @@ static Object **find_object(Object **list, uint64_t address)
     return list;
 }
 
-static Pool **find_pool(Pool **list, uint64_t address)
+static Pool **find_pool(NvnFront *front, uint64_t address)
 {
+    const uint64_t hash = (address >> 4) * UINT64_C(0x9e3779b97f4a7c15);
+    Pool **list = &front->pools[(hash >> 32) & (POOL_BUCKETS - 1)];
     while (*list && (*list)->address != address)
         list = &(*list)->next;
     return list;
@@ -770,7 +774,8 @@ static NvnFrontReplyKind initialize_pool(NvnFront *front, uint64_t x[32])
 {
     const uint8_t *builder = read_guest(front, x[1], POOL_BUILDER_BYTES);
     uint8_t *object = write_guest(front, x[0], POOL_BYTES);
-    if (!builder || !object || *find_pool(&front->pools, x[0]))
+    Pool **link = find_pool(front, x[0]);
+    if (!builder || !object || *link)
         return NVN_FRONT_INVALID_GUEST;
     NvnFrontPoolConfig config = read_pool_config(builder);
     if (!*find_object(&front->devices, config.device))
@@ -795,9 +800,9 @@ static NvnFrontReplyKind initialize_pool(NvnFront *front, uint64_t x[32])
     /* Guest bytes remain the canonical CPU backing. Replay resolves the guest
      * buffer address to the pool and stages only ranges that it consumes. */
     config.flags = normalize_pool_flags(config.flags);
-    *pool = (Pool){ .next = front->pools, .address = x[0], .config = config, .references = 1 };
+    *pool = (Pool){ .address = x[0], .config = config, .references = 1 };
     memset(object, 0, POOL_BYTES);
-    front->pools = pool;
+    *link = pool;
     index_pool(front, pool);
     x[0] = 1;
     return NVN_FRONT_HANDLED;
@@ -833,7 +838,7 @@ static NvnFrontReplyKind sync_pool_range(const NvnFront *front, const NvnFrontPo
 
 static NvnFrontReplyKind pool_operation(NvnFront *front, uint32_t offset, uint64_t x[32])
 {
-    Pool **link = find_pool(&front->pools, x[0]);
+    Pool **link = find_pool(front, x[0]);
     const Pool *pool = *link;
     if (!pool)
         return NVN_FRONT_INVALID_GUEST;
@@ -903,7 +908,7 @@ static NvnFrontReplyKind initialize_buffer(NvnFront *front, uint64_t x[32])
     const uint64_t pool_address = read64(builder + BUFFER_POOL);
     const uint64_t offset = read64(builder + BUFFER_OFFSET);
     const uint64_t size = read64(builder + BUFFER_SIZE);
-    Pool *pool = *find_pool(&front->pools, pool_address);
+    Pool *pool = *find_pool(front, pool_address);
     if (!pool || device != pool->config.device)
         return NVN_FRONT_INVALID_GUEST;
     if (offset > pool->config.size || size > pool->config.size - offset) {
@@ -1158,7 +1163,7 @@ static NvnFrontReplyKind initialize_texture(NvnFront *front, uint64_t x[32])
     if (config->gl_texture_name)
         return NVN_FRONT_BOUNDARY;
 
-    Pool *pool = *find_pool(&front->pools, config->pool);
+    Pool *pool = *find_pool(front, config->pool);
     if (!pool || pool->config.device != config->device ||
         (pool->config.flags & POOL_GPU_NO_ACCESS) || config->offset >= pool->config.size)
         return NVN_FRONT_INVALID_GUEST;
@@ -1256,7 +1261,7 @@ static NvnFrontReplyKind initialize_descriptor_pool(NvnFront *front, bool sample
         { 0x00126092, 0x262, 0xf00000 },
         { 0x00126092, 0x251, 0xf00000 },
     };
-    const Pool *memory = *find_pool(&front->pools, x[1]);
+    const Pool *memory = *find_pool(front, x[1]);
     uint8_t *object = write_guest(front, x[0], DESCRIPTOR_POOL_BYTES);
     if (!memory || !object || *find_descriptor_pool(&front->descriptor_pools, x[0], !sampler))
         return NVN_FRONT_INVALID_GUEST;
@@ -2763,9 +2768,10 @@ static NvnFrontReplyKind dispatch(NvnFront *front, uint32_t offset, uint64_t x[3
         for (const Sampler *sampler = front->samplers; sampler; sampler = sampler->next)
             if (sampler->device == x[0])
                 return NVN_FRONT_INVALID_GUEST;
-        for (const Pool *pool = front->pools; pool; pool = pool->next)
-            if (pool->config.device == x[0])
-                return NVN_FRONT_INVALID_GUEST;
+        for (size_t bucket = 0; bucket < POOL_BUCKETS; ++bucket)
+            for (const Pool *pool = front->pools[bucket]; pool; pool = pool->next)
+                if (pool->config.device == x[0])
+                    return NVN_FRONT_INVALID_GUEST;
         finalize(front, device, front->config.device_destroy);
         return NVN_FRONT_HANDLED;
     }
@@ -2958,7 +2964,7 @@ bool nvn_front_get_pool(NvnFront *front, uint64_t pool_address, NvnFrontPoolConf
 {
     if (!front || !config)
         return false;
-    const Pool *pool = *find_pool(&front->pools, pool_address);
+    const Pool *pool = *find_pool(front, pool_address);
     if (!pool)
         return false;
     *config = pool->config;
@@ -2973,15 +2979,16 @@ bool nvn_front_resolve_pool(const NvnFront *front, uint64_t device_address, uint
     const uint64_t end = buffer_address + size;
     const Pool *match = NULL;
     if (front->pool_index_disabled) {
-        for (const Pool *pool = front->pools; pool; pool = pool->next) {
-            const NvnFrontPoolConfig *config = &pool->config;
-            if (config->device != device_address || (config->flags & POOL_GPU_NO_ACCESS) ||
-                config->storage > buffer_address || config->storage + config->size < end)
-                continue;
-            if (match)
-                return false;
-            match = pool;
-        }
+        for (size_t bucket = 0; bucket < POOL_BUCKETS; ++bucket)
+            for (const Pool *pool = front->pools[bucket]; pool; pool = pool->next) {
+                const NvnFrontPoolConfig *config = &pool->config;
+                if (config->device != device_address || (config->flags & POOL_GPU_NO_ACCESS) ||
+                    config->storage > buffer_address || config->storage + config->size < end)
+                    continue;
+                if (match)
+                    return false;
+                match = pool;
+            }
     } else {
         size_t i = pool_upper_bound(front, device_address, buffer_address);
         while (i) {
@@ -3260,8 +3267,9 @@ void nvn_front_destroy(NvnFront *front)
         remove_descriptor_pool(front, &front->descriptor_pools);
     destroy_pending_textures(front);
     free(front->pool_index);
-    while (front->pools)
-        remove_pool(&front->pools);
+    for (size_t bucket = 0; bucket < POOL_BUCKETS; ++bucket)
+        while (front->pools[bucket])
+            remove_pool(&front->pools[bucket]);
     while (front->devices)
         finalize(front, &front->devices, front->config.device_destroy);
     free(front);

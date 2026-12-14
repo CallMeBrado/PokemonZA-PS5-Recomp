@@ -1166,6 +1166,21 @@ static void test_memory_pool(NvnFront *front, Probe *probe, uint64_t loader)
     NvnFrontPoolHit hit;
     assert(nvn_front_resolve_pool(front, DEVICE, QUEUE_MEMORY + 0xffc, 4, &hit));
     assert(hit.object == POOL && hit.offset == 0xffc && hit.config.storage == QUEUE_MEMORY);
+    /* The two unused queue slots hash to the same pool bucket. A collision
+     * must preserve both objects and their overlapping storage ranges. */
+    const uint64_t first = QUEUE, second = SECOND_QUEUE + 0x1d0;
+    assert(invoke(front, initialize, first, POOL_BUILDER, 0) == 1);
+    assert(invoke(front, initialize, second, POOL_BUILDER, 0) == 1);
+    assert(nvn_front_get_pool(front, first, &config));
+    assert(nvn_front_get_pool(front, second, &config));
+    assert(!nvn_front_resolve_pool(front, DEVICE, QUEUE_MEMORY, 1, &hit));
+    invoke(front, finalize_pool, first, 0, 0);
+    assert(!nvn_front_get_pool(front, first, &config));
+    assert(nvn_front_get_pool(front, second, &config));
+    assert(invoke(front, initialize, first, POOL_BUILDER, 0) == 1);
+    invoke(front, finalize_pool, first, 0, 0);
+    invoke(front, finalize_pool, second, 0, 0);
+    assert(nvn_front_resolve_pool(front, DEVICE, QUEUE_MEMORY, 1, &hit) && hit.object == POOL);
     assert(!nvn_front_resolve_pool(front, DEVICE, QUEUE_MEMORY + 0xffc, 5, &hit));
     assert(!nvn_front_resolve_pool(front, SECOND_DEVICE, QUEUE_MEMORY, 1, &hit));
     probe->unreadable_byte = QUEUE_MEMORY + 0xfff;
