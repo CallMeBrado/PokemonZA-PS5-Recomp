@@ -31,6 +31,31 @@ static void test_instance_base(void)
     assert(!spirv_instance_base(w, n));
 }
 
+static void test_visibility_masks(void)
+{
+    uint32_t w[] = {
+        0x07230203, 0x10300, 0, 48, 0,
+        0x50153, 1, 10, 2, 3, 0x50051, 4, 11, 10, 0,
+        0x6000c, 4, 12, 5, 75, 11, /* FindUMsb selects the last active lane */
+        0x500aa, 6, 13, 12, 7, 0x300f7, 30, 0,
+        0x400fa, 13, 14, 30, 0x200f8, 14,
+        0x50153, 1, 15, 2, 3, 0x50051, 4, 16, 15, 0,
+        0x4007c, 8, 17, 16, 0x400cd, 8, 18, 17,
+        0x200f9, 30, 0x200f8, 30,
+        0x50153, 1, 31, 2, 3, 0x50051, 4, 32, 31, 0,
+        0x4007c, 8, 33, 32, 0x400cd, 8, 34, 33,
+    };
+    const size_t n = sizeof w / sizeof *w;
+    assert(visibility_ballots(w, n) == 1 && w[43] == 10 && w[n - 10] == 31);
+    assert(!visibility_ballots(w, n));
+    w[43] = 15;
+    w[39] = 9; /* different predicate */
+    assert(!visibility_ballots(w, n));
+    w[39] = 3;
+    w[19] = 74; /* not FindUMsb */
+    assert(!visibility_ballots(w, n));
+}
+
 static void test_visibility(void)
 {
     uint32_t w[] = {
@@ -65,6 +90,7 @@ static void test_visibility(void)
 
 int main(void)
 {
+    test_visibility_masks();
     test_visibility();
     test_instance_base();
     /* Minimal instruction stream for the pass. Deliberately shuffled IDs

@@ -405,6 +405,46 @@ reject:
     return NULL;
 }
 
+/* The elected lane reserves space for the entire active warp. Re-evaluating
+ * the ballot inside its branch counts only the leader, so adjacent groups
+ * overwrite one another's instances. Use the pre-branch ballot for popcount,
+ * retaining the separate post-merge ballot used for per-lane offsets. */
+static unsigned visibility_ballots(uint32_t *words, size_t count)
+{
+    const uint32_t *mask = NULL;
+    uint32_t elected = 0;
+    bool leader = false;
+    unsigned changed = 0;
+    for (size_t i = 5; i < count;) {
+        uint32_t *p = words + i;
+        size_t n = p[0] >> 16, left = count - i;
+        if (!n || n > left)
+            return 0;
+        if (p[0] == 0x200f8) { /* OpLabel */
+            leader = elected && p[1] == elected;
+            if (!leader)
+                mask = NULL;
+            elected = 0;
+        } else if (p[0] == 0x500aa && mask && left >= 14 &&
+                   p[5] == 0x300f7 && p[8] == 0x400fa && p[9] == p[2] &&
+                   p[11] == p[6] && p[12] == 0x200f8 && p[13] == p[10]) {
+            /* IEqual, SelectionMerge, BranchConditional to the leader. */
+            elected = p[10];
+        } else if (p[0] == 0x50153 && left >= 16 && p[5] == 0x50051 && p[8] == p[2] && !p[9]) {
+            if (p[10] == 0x6000c && p[14] == 75 && p[15] == p[7]) { /* FindUMsb */
+                mask = p;
+            } else if (leader && mask && p[1] == mask[1] && p[3] == mask[3] && p[4] == mask[4] &&
+                       left >= 18 && p[10] == 0x4007c && p[13] == p[7] &&
+                       p[14] == 0x400cd && p[17] == p[12]) {
+                p[8] = mask[2];
+                ++changed;
+            }
+        }
+        i += n;
+    }
+    return changed;
+}
+
 /* Maxwell instance IDs arrive as InstanceIndex - BaseInstance + c0[0x644].
  * The last addend is firstInstance, which is GPU-written for indirect draws.
  * Use Vulkan's BaseInstance for it. Only change the exact SSA chain and
@@ -712,9 +752,12 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
         const size_t count = guarded ? guarded_count : cached.word_count;
         uint32_t *fixed = spirv_visibility(guarded ? guarded : cached.words, count, pairs);
         if (fixed) {
+            unsigned masks = visibility_ballots(fixed, count);
             free(guarded);
             guarded = fixed;
             guarded_count = count;
+            if (program->log)
+                fprintf(program->log, "Z-A visibility corrected %u warp ballot inputs\n", masks);
             if (program->log)
                 fprintf(program->log, "Z-A visibility %s reused %u atomic reservations\n", linked->hash, pairs);
         }
