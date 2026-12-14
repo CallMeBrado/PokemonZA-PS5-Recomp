@@ -3925,7 +3925,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
             }
             const unsigned slot = item->slot;
             if (draw.texture_count >= POKOPIA_GENERIC_TEXTURES ||
-                (stage == NVN_SHADER_VERTEX && slot >= GENERIC_VERTEX_TEXTURES))
+                slot >= (stage == NVN_SHADER_VERTEX ? GENERIC_VERTEX_TEXTURES : TEXTURE_SLOTS))
                 GENERIC_SKIP("general draw: too many textures");
             const uint64_t handle = stage == NVN_SHADER_VERTEX ? record->vertex_textures[slot] :
                                                                   record->fragment_textures[slot];
@@ -4006,7 +4006,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                     GENERIC_SKIP("general draw: texture kind not supported yet (shadow, buffer or bindless)");
                 }
                 if (draw.texture_count >= POKOPIA_GENERIC_TEXTURES ||
-                    (stage == NVN_SHADER_VERTEX && slot >= GENERIC_VERTEX_TEXTURES))
+                    slot >= (stage == NVN_SHADER_VERTEX ? GENERIC_VERTEX_TEXTURES : TEXTURE_SLOTS))
                     GENERIC_SKIP("general draw: too many textures");
                 const uint64_t handle = stage == NVN_SHADER_VERTEX ? record->vertex_textures[slot] :
                                                                       record->fragment_textures[slot];
@@ -4045,6 +4045,9 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
     }
 
     /* Vertex input: one binding per stream the enabled attributes read, in first-use order. */
+    if (record->attribute_count > GENERIC_ATTRIBUTE_SLOTS ||
+        record->attribute_count > POKOPIA_GENERIC_ATTRIBUTES || record->nvn_topology > 6)
+        GENERIC_SKIP("general draw: invalid vertex metadata");
     for (unsigned i = 0; i < record->attribute_count; ++i) {
         const NvnFrontVertexAttribInfo *attribute = &record->attributes[i];
         if (!attribute->enabled)
@@ -4053,6 +4056,8 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         if (format == VK_FORMAT_UNDEFINED)
             GENERIC_SKIP("general draw: vertex attribute format not mapped");
         uint32_t index = 0;
+        if (attribute->stream >= GENERIC_STREAM_SLOTS || attribute->stream >= POKOPIA_GENERIC_STREAMS)
+            GENERIC_SKIP("general draw: bad vertex stream index");
         while (index < draw.binding_count && draw.bindings[index].binding != attribute->stream)
             ++index;
         if (index == draw.binding_count) {
@@ -4275,6 +4280,12 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
             shaders[stage]->entry = modules[stage].entry;
             shaders[stage]->hash = stages[stage].hash;
         }
+    }
+    if (tracing) {
+        TRACE("draw start vs=%s fs=%s ready=%d buffers=%u textures=%u\n",
+              stages[0].hash ? stages[0].hash : "-", stages[1].hash ? stages[1].hash : "-",
+              ready, draw.binding_count, draw.texture_count);
+        fflush(nvn_replay_trace_log);
     }
     const bool drawn = ready && config->draw_generic(config->opaque, &draw);
     if (draw.feedback[0].data) {

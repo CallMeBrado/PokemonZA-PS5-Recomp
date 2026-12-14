@@ -728,6 +728,11 @@ static void generic_slot_retire(GenericSlot *slot)
     pokopia_generic_phase_ns[5] += draw_now_ns() - start;
     slot->pending = false;
     if (waited != VK_SUCCESS) {
+        if (adapter->log) {
+            fprintf(adapter->log, "Batch fence error=%d serial=%llu\n", (int)waited,
+                    (unsigned long long)adapter->render_serial);
+            fflush(adapter->log);
+        }
         /* Lost or hung: keep the objects rather than free ones still in use. */
         slot->retire_count = 0;
         slot->command = VK_NULL_HANDLE;
@@ -775,6 +780,11 @@ static VkResult generic_batch_submit(bool wait)
                 };
                 const uint64_t submit_start = draw_now_ns();
                 result = generic_queue_submit(adapter->queue, 1, &submit, slot->fence);
+                if (result != VK_SUCCESS && adapter->log) {
+                    fprintf(adapter->log, "Batch queue error=%d serial=%llu\n", (int)result,
+                            (unsigned long long)adapter->render_serial);
+                    fflush(adapter->log);
+                }
                 pokopia_generic_submit_ns += draw_now_ns() - submit_start; /* R90 */
                 ++pokopia_generic_submits;
                 submitted = result == VK_SUCCESS;
@@ -1743,9 +1753,10 @@ static void generic_key(const PokopiaGenericDraw *draw, GenericKey *key)
     }
 }
 
-static VkResult generic_pipeline(VkDevice device, const DrawFunctions *fn, const PokopiaGenericDraw *draw,
+static VkResult generic_pipeline(PokopiaVkAdapter *adapter, const DrawFunctions *fn, const PokopiaGenericDraw *draw,
                                  GenericWork *work)
 {
+    const VkDevice device = adapter->device;
     if (generic_cache_device != device) {
         memset(generic_cache, 0, sizeof generic_cache);
         generic_cache_count = 0;
@@ -1843,7 +1854,24 @@ static VkResult generic_pipeline(VkDevice device, const DrawFunctions *fn, const
         .pColorBlendState = &color, .layout = work->pipeline_layout,
         .pDepthStencilState = draw->depth_target ? &depth : NULL, .pDynamicState = &dynamic,
     };
+    /* A failed driver compile may never return. Log only cache misses. */
+    static unsigned builds;
+    const unsigned build = ++builds;
+    FILE *log = build <= 2048 ? adapter->log : NULL;
+    if (log) {
+        fprintf(log, "Pipeline begin n=%u serial=%llu vs=%s fs=%s extent=%ux%u colors=%u ds=%d tex=%u attrs=%u\n",
+                build, (unsigned long long)adapter->render_serial,
+                draw->vertex_shader.hash ? draw->vertex_shader.hash : "-",
+                draw->fragment_shader.hash ? draw->fragment_shader.hash : "-",
+                draw->extent.width, draw->extent.height, key.color_count, (int)depth_format,
+                draw->texture_count, draw->attribute_count);
+        fflush(log);
+    }
     VkResult result = fn->CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, NULL, &work->pipeline);
+    if (log) {
+        fprintf(log, "Pipeline end n=%u result=%d\n", build, (int)result);
+        fflush(log);
+    }
     if (result == VK_SUCCESS && probes < GENERIC_CACHE_SLOTS / 2 && generic_cache_count < GENERIC_CACHE_SLOTS * 3 / 4) {
         generic_cache[slot] = (GenericEntry){hash, key, work->pipeline};
         if (cache)
@@ -2290,7 +2318,7 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
             texture->copy_writes = texture->draw_writes;
             ++pokopia_feedback_copies;
         }
-        if (copied != VK_SUCCESS) {
+        if (copied != VK_SUCCESS || !copy || !copy->backing.image) {
             snprintf(pokopia_generic_reject, sizeof pokopia_generic_reject,
                      "texture %u feedback copy failed result=%d (%ux%u fmt=%d)", i, (int)copied,
                      texture->extent.width, texture->extent.height, (int)texture->format);
@@ -2335,7 +2363,7 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
         result = generic_descriptors(device, &fn, draw, &work);
     GENERIC_PHASE(2);
     if (result == VK_SUCCESS)
-        result = generic_pipeline(device, &fn, draw, &work);
+        result = generic_pipeline(adapter, &fn, draw, &work);
     GENERIC_PHASE(3);
     if (result == VK_SUCCESS)
         result = generic_layer_views(device, &fn, draw, &work);
