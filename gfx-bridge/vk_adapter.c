@@ -1989,7 +1989,9 @@ VkImageView pokopia_vk_texture_typed_view(PokopiaVkAdapter *adapter, PokopiaVkTe
         return VK_NULL_HANDLE;
     texture->swizzle_views[slot].key = key;
     texture->swizzle_views[slot].view = view;
-    if (adapter->log) {
+    static unsigned views_logged;
+    if (adapter->log && views_logged < 16) {
+        ++views_logged;
         fprintf(adapter->log, "NVN swizzled view %ux%u format=%d aspect=%u swizzle=%u%u%u%u\n", texture->extent.width,
                 texture->extent.height, (int)format, aspect, swizzle[0], swizzle[1], swizzle[2], swizzle[3]);
         fflush(adapter->log);

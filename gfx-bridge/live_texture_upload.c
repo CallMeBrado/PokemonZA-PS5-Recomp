@@ -170,7 +170,9 @@ static const NvnTextureImageState sampled_texture_state = {
  * waited again: two GPU drains a frame (~0.6 s of every 5 s outdoors). The
  * ring is in segments; a segment is reused once the batch that last used it
  * has completed, otherwise the upload takes the staging path. */
-enum { RING_BYTES = 8u << 20, RING_SEGMENTS = 8, INLINE_MAX = 512u << 10 };
+/* Z-A streams several 1024x1024 BC7 surfaces together while turning.
+ * Keep 1 MiB retirement segments and allow a 2048x2048 BC7 base level. */
+enum { RING_BYTES = 32u << 20, RING_SEGMENTS = 32, INLINE_MAX = 4u << 20 };
 static struct {
     VkBuffer buffer;
     VkDeviceMemory memory;
@@ -543,22 +545,27 @@ static VkResult upload_compressed_mip(void *opaque, VkExtent2D extent, uint32_t 
     return result;
 }
 
+uint64_t pokopia_bc_count, pokopia_bc_bytes, pokopia_bc_read_ns, pokopia_bc_open_ns, pokopia_bc_upload_ns;
+
 static VkResult prepare_deferred(PokopiaLiveTextureUpload *upload, PokopiaVkTexture *texture,
                                  const NvnFrontTextureCreateInfo *info)
 {
     if (!info->storage_size || info->storage_size > SIZE_MAX)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     const size_t count = (size_t)info->storage_size;
+    const uint64_t started = pokopia_now_ns ? pokopia_now_ns() : 0;
     const uint8_t *guest = upload->read_guest(upload->guest_opaque, info->storage_address, count);
     if (!guest)
         return VK_ERROR_MEMORY_MAP_FAILED;
 
+    const uint64_t read_at = pokopia_now_ns ? pokopia_now_ns() : 0;
     /* A prior failed wait may still own the shared staging buffer and image. */
     VkResult result = upload->staging ? nvn_texture_upload_wait(upload->staging, upload_timeout) : VK_SUCCESS;
     if (result == VK_SUCCESS && !texture->backing.image) {
         result = pokopia_vk_texture_open(upload->adapter, &info->config, texture);
         texture->deferred = true;
     }
+    const uint64_t open_at = pokopia_now_ns ? pokopia_now_ns() : 0;
     if (result == VK_SUCCESS) {
         DeferredTextureUpload deferred = {upload, texture};
         result = nvn_guest_untile_compressed(&info->config, guest, count, upload_compressed_mip, &deferred);
@@ -571,7 +578,18 @@ static VkResult prepare_deferred(PokopiaLiveTextureUpload *upload, PokopiaVkText
         texture->deferred = false;
         pokopia_vk_texture_lazy_backed(texture); /* 1.3.13: may give the backing up again when memory runs out */
     }
-    if (upload->log) {
+    ++pokopia_bc_count;
+    pokopia_bc_bytes += count;
+    if (pokopia_now_ns) {
+        pokopia_bc_read_ns += read_at - started;
+        pokopia_bc_open_ns += open_at - read_at;
+        pokopia_bc_upload_ns += pokopia_now_ns() - open_at;
+    }
+    /* Avoid a synchronous log flush per texture on the replay thread. */
+    static unsigned sampled_logged;
+    if (upload->log && (result != VK_SUCCESS || sampled_logged < 16)) {
+        if (result == VK_SUCCESS)
+            ++sampled_logged;
         fprintf(upload->log, "NVN first sampled texture %ux%u format=%u guest=%#" PRIx64
                 " bytes=%zu result=%d\n", info->config.width, info->config.height, (unsigned)texture->format,
                 info->storage_address, count, (int)result);

@@ -1841,6 +1841,14 @@ static void report_stat_names(FILE *log, uint64_t window_ns)
             fprintf(log, "Texture prepare skipped (prepared this submit)=%" PRIu64 " | inline uploads=%" PRIu64
                          " KiB=%.0f\n", pokopia_prepare_skips, pokopia_inline_uploads, pokopia_inline_bytes / 1024.0);
             pokopia_prepare_skips = pokopia_inline_uploads = pokopia_inline_bytes = 0;
+            extern uint64_t pokopia_bc_count, pokopia_bc_bytes, pokopia_bc_read_ns, pokopia_bc_open_ns,
+                            pokopia_bc_upload_ns, pokopia_inline_fallbacks;
+            fprintf(log, "BC textures=%" PRIu64 " MiB=%.2f read_ms=%.1f open_ms=%.1f upload_ms=%.1f"
+                         " | ring busy=%" PRIu64 "\n", pokopia_bc_count, pokopia_bc_bytes / 1048576.0,
+                    pokopia_bc_read_ns * 1e-6, pokopia_bc_open_ns * 1e-6, pokopia_bc_upload_ns * 1e-6,
+                    pokopia_inline_fallbacks);
+            pokopia_bc_count = pokopia_bc_bytes = pokopia_bc_read_ns = pokopia_bc_open_ns = 0;
+            pokopia_bc_upload_ns = pokopia_inline_fallbacks = 0;
             fprintf(log, "GPU draw batches=%" PRIu64 " busy_ms=%.1f | linear sync ms=%.1f compares=%" PRIu64
                          " MiB=%.0f\n", pokopia_gpu_batches, pokopia_gpu_batch_ns * 1e-6, pokopia_linear_sync_ns * 1e-6,
                     pokopia_linear_sync_calls, pokopia_linear_sync_bytes / 1048576.0);
