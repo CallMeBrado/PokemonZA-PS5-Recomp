@@ -4305,7 +4305,6 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         TRACE("draw start vs=%s fs=%s ready=%d buffers=%u textures=%u\n",
               stages[0].hash ? stages[0].hash : "-", stages[1].hash ? stages[1].hash : "-",
               ready, draw.binding_count, draw.texture_count);
-        fflush(nvn_replay_trace_log);
     }
     const bool drawn = ready && config->draw_generic(config->opaque, &draw);
     if (draw.feedback[0].data) {
