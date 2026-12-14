@@ -1027,7 +1027,6 @@ VkResult pokopia_vk_copy_texture(PokopiaVkAdapter *adapter, PokopiaVkTexture *so
         !from->extent.depth || !to->extent.width || !to->extent.height || !to->extent.depth ||
         from->layers != to->layers || !from->layers || from->volume != to->volume)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    destination->host_written = true; /* 1.3.13: its guest bytes no longer hold its contents */
     const bool same_shape = from->extent.width == to->extent.width && from->extent.height == to->extent.height &&
                             from->extent.depth == to->extent.depth;
     const bool copy = same_shape && source->format == destination->format;
@@ -1160,7 +1159,10 @@ VkResult pokopia_vk_copy_texture(PokopiaVkAdapter *adapter, PokopiaVkTexture *so
         destination->layout = dst_restore;
         destination->stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
         destination->access = VK_ACCESS_TRANSFER_WRITE_BIT;
-        /* GPU content now; a later sample must not re-upload guest bytes. */
+        /* Only a successful transfer replaces guest content and invalidates
+         * any previous sampled feedback copy of the destination. */
+        destination->host_written = true;
+        ++destination->draw_writes;
         destination->render_serial = ++adapter->render_serial;
     }
     return result;

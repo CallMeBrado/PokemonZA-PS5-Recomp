@@ -3973,15 +3973,18 @@ static bool execute_nvn_copy(void *opaque, const void *source, void *destination
  * be deferred: upload it from guest memory first, as sampling does. */
 static bool execute_nvn_copy_texture(void *opaque, const NvnReplayTextureCopy *copy)
 {
-    static unsigned logged;
+    static unsigned logged[2][2]; /* color/depth, success/failure */
     PokopiaVkTexture *source = copy->source.texture.native, *destination = copy->destination.texture.native;
-    VkResult result = VK_SUCCESS;
-    /* Z-A: depth/stencil copies fail in pokopia_vk_copy_texture (VK_ERROR_FORMAT_NOT_SUPPORTED) after preparing the
-     * source, which re-uploaded a never-rendered 1920x1080 mip chain each time (~100 ms under the graphics lock,
-     * several a frame). Decline them up front. */
-    if (source->format >= VK_FORMAT_D16_UNORM && source->format <= VK_FORMAT_D32_SFLOAT_S8_UINT)
+    if (!source || !destination)
         return false;
-    if (source->deferred || source->layout == VK_IMAGE_LAYOUT_UNDEFINED)
+    const bool depth = (source->aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+    const bool prepare = source->deferred || source->layout == VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult result = VK_SUCCESS;
+    /* Never upload an uninitialized depth pyramid from guest memory. Rendered
+     * depth can use the adapter's same-format copy or checked nearest blit. */
+    if (depth && prepare)
+        result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+    else if (prepare)
         result = pokopia_live_texture_prepare_sample(&texture_upload, &copy->source.texture);
     const NvnReplayTextureCopySide *from = &copy->source, *to = &copy->destination;
     const PokopiaVkCopyRegion src = {
@@ -3996,12 +3999,13 @@ static bool execute_nvn_copy_texture(void *opaque, const NvnReplayTextureCopy *c
     };
     if (result == VK_SUCCESS)
         result = pokopia_vk_copy_texture(opaque, source, &src, destination, &dst, copy->linear);
-    if (result != VK_SUCCESS || logged < 8) {
-        ++logged;
-        fprintf(probe_log, "NVN texture copy %ux%ux%u fmt=%d L%u/%u+%u -> %ux%ux%u fmt=%d L%u/%u+%u linear=%d result=%d\n",
+    unsigned *counter = &logged[depth][result != VK_SUCCESS];
+    if (*counter < 8) {
+        ++*counter;
+        fprintf(probe_log, "NVN texture copy %ux%ux%u fmt=%d L%u/%u+%u -> %ux%ux%u fmt=%d L%u/%u+%u linear=%d depth=%d prepare=%d result=%d\n",
                 src.extent.width, src.extent.height, src.extent.depth, (int)source->format, src.level, src.layer,
                 src.layers, dst.extent.width, dst.extent.height, dst.extent.depth, (int)destination->format, dst.level,
-                dst.layer, dst.layers, copy->linear, (int)result);
+                dst.layer, dst.layers, copy->linear, depth, prepare, (int)result);
         fflush(probe_log);
     }
     return result == VK_SUCCESS;
