@@ -210,8 +210,38 @@ static void test_bloom_inputs(void)
     assert(!bloom_zero_input(&draw, bloom, 2, &out));
 }
 
+static void test_particle_mesh(void)
+{
+    uint8_t stream[60] = {0}, *data = NULL;
+    stream[20] = 27;
+    stream[40] = 53;
+    const uint16_t indices[] = {0xffff, 1, 0, 1};
+    PokopiaGenericDraw d = {.index_count = 3, .first_index = 1, .base_vertex = 1,
+        .vertex_shader.hash = "3ce33b8eeb056ddc", .index_type = VK_INDEX_TYPE_UINT16,
+        .indices = {indices, sizeof indices}, .binding_count = 2, .instance_count = 4};
+    d.bindings[0].stride = 20;
+    d.bindings[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+    d.streams[0] = (PokopiaLiveDrawSpan){stream, sizeof stream};
+    PokopiaGenericDraw out;
+    assert(expand_particle_mesh(&d, &out, &data) && data);
+    assert(out.vertex_count == 3 && !out.index_count && !out.first_index && !out.base_vertex);
+    assert(out.bindings[0].stride == 32 && out.streams[0].bytes == 96 && out.instance_count == 4);
+    assert(data[0] == 53 && data[32] == 27 && data[64] == 53);
+    free(data);
+    data = NULL;
+    d.base_vertex = 2;
+    assert(!expand_particle_mesh(&d, &out, &data) && !data);
+    d.base_vertex = -1;
+    assert(!expand_particle_mesh(&d, &out, &data) && !data);
+    d.first_index = UINT32_MAX;
+    assert(!expand_particle_mesh(&d, &out, &data) && !data);
+    d.vertex_shader.hash = "unrelated";
+    assert(expand_particle_mesh(&d, &out, &data) && !data);
+}
+
 int main(void)
 {
+    test_particle_mesh();
     test_bloom_inputs();
     test_sampled_aspects();
     test_stream_bounds();

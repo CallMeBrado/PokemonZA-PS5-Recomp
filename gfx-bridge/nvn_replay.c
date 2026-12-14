@@ -3798,6 +3798,47 @@ static const ParsedResources *parsed_resources(const char *resources)
  * loader reads and clears it at each present to keep frame generation off on loading screens. */
 volatile unsigned nvn_replay_world_draws;
 
+/* Particle meshes read positions and packed UVs from a short indexed
+ * stream plus separate per-instance data. This variant does not consume
+ * VertexIndex. Expand its mesh stream in index order for the PS5 fetch
+ * path and keep the per-instance bindings intact. */
+static bool expand_particle_mesh(PokopiaGenericDraw *d, PokopiaGenericDraw *out, uint8_t **data)
+{
+    if (!d->index_count || !d->vertex_shader.hash || strcmp(d->vertex_shader.hash, "3ce33b8eeb056ddc"))
+        return true;
+    if (!d->binding_count || d->bindings[0].binding || d->bindings[0].stride != 20 ||
+        d->bindings[0].inputRate != VK_VERTEX_INPUT_RATE_VERTEX || !d->streams[0].data || !d->indices.data ||
+        d->index_count > 65536)
+        return false;
+    for (unsigned i = 1; i < d->binding_count; ++i)
+        if (d->bindings[i].inputRate != VK_VERTEX_INPUT_RATE_INSTANCE)
+            return false;
+    const unsigned width = d->index_type == VK_INDEX_TYPE_UINT32 ? 4 : 2;
+    if ((uint64_t)d->first_index + d->index_count > d->indices.bytes / width)
+        return false;
+    uint8_t *vertices = calloc(d->index_count, 32);
+    if (!vertices)
+        return false;
+    for (size_t i = 0; i < d->index_count; ++i) {
+        uint32_t index = 0;
+        memcpy(&index, (const uint8_t *)d->indices.data + (d->first_index + i) * width, width);
+        const int64_t at = (int64_t)index + d->base_vertex;
+        if (at < 0 || (uint64_t)at >= d->streams[0].bytes / 20) {
+            free(vertices);
+            return false;
+        }
+        memcpy(vertices + i * 32, (const uint8_t *)d->streams[0].data + at * 20, 20);
+    }
+    *data = vertices;
+    *out = *d;
+    out->bindings[0].stride = 32;
+    out->streams[0] = (PokopiaLiveDrawSpan){vertices, d->index_count * 32};
+    out->indices = (PokopiaLiveDrawSpan){0};
+    out->vertex_count = d->index_count;
+    out->first_vertex = out->base_vertex = out->first_index = out->index_count = 0;
+    return true;
+}
+
 /* The first Z-A bloom upsample levels have no smaller input yet.
  * The shader always reads RGB from both optional slots. Reuse the
  * valid source with a constant black swizzle so it can still produce
@@ -4404,7 +4445,11 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
               stages[0].hash ? stages[0].hash : "-", stages[1].hash ? stages[1].hash : "-",
               ready, draw.binding_count, draw.texture_count);
     }
-    const bool drawn = ready && config->draw_generic(config->opaque, &draw);
+    uint8_t *mesh = NULL;
+    PokopiaGenericDraw expanded;
+    const bool drawn = ready && expand_particle_mesh(&draw, &expanded, &mesh) &&
+                       config->draw_generic(config->opaque, mesh ? &expanded : &draw);
+    free(mesh);
     if (draw.feedback[0].data) {
         static unsigned reported;
         if (nvn_replay_error_log && reported < 8) {
