@@ -1823,6 +1823,8 @@ static void generic_scene_probe(FILE *log, const PokopiaGenericDraw *d, const Ge
         {"972813ea03201cf3", 1852}, {"fc191c469c5461a8", 1852}, {"ff54628e27b83d6b", 1852},
         {"413eefe35b70764f", 1852}, {"583233278c8fd69a", 1852},
         {"7ba2c66ccb9848aa", 1860}, {"904f985c3dfb9d59", 1860},
+        {"803188d8e3364878", 1544}, {"76b97c2db4e16653", 1544},
+        {"3ce33b8eeb056ddc", 1548}, {"1d0f13e652d1f3e2", 1664},
     };
     static unsigned traces;
     if (!d->vertex_shader.hash || traces >= 16)
@@ -1873,6 +1875,10 @@ static void generic_scene_probe(FILE *log, const PokopiaGenericDraw *d, const Ge
         const bool outside = (instance || low <= high) && ((!instance && low < 0) ||
                              (b.stride && (uint64_t)last > (d->streams[i].bytes ? d->streams[i].bytes - 1 : 0) / b.stride));
         fprintf(log, " vb%u=%zu/%u%s", b.binding, d->streams[i].bytes, b.stride, outside ? "!start" : "");
+    }
+    for (unsigned i = 0; i < d->attribute_count; ++i) {
+        const VkVertexInputAttributeDescription a = d->attributes[i];
+        fprintf(log, " a%u=%u+%u/f%d", a.location, a.binding, a.offset, (int)a.format);
     }
     fprintf(log, " blend=%#x", key->blend_bits);
     for (unsigned i = 0; i < key->color_count; ++i)
