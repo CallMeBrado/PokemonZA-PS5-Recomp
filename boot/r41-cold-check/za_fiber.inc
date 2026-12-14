@@ -46,6 +46,9 @@ typedef struct ZaContinuation {
     uint64_t slot, sp, lr;
     void *host;
     void *stack;
+    /* Lifted callers retain their Ctx pointer across a yield. A movable
+     * stack must never point at a worker that may already be running again. */
+    Ctx registers;
     unsigned count;
     GuestCatch *catches[GUEST_CATCH_DEPTH];
 } ZaContinuation;
@@ -54,13 +57,51 @@ typedef struct ZaContinuation {
  * A freshly-entered stack and a resumed one both publish their predecessor
  * only once the switch has finished saving it. */
 typedef struct {
-    ZaContinuation *parked, *outgoing, *running;
+    ZaContinuation *root, *outgoing, *running;
     Ctx *cpu;
     bool retiring;
 } ZaScheduler;
 static _Thread_local ZaScheduler za_scheduler;
 
-static void za_arrive(void)
+/* Only heap-backed fibers migrate. A worker's native stack must resume
+ * on that worker, even when two roots use the same guest slot. */
+static atomic_flag za_park_lock = ATOMIC_FLAG_INIT;
+static ZaContinuation *za_parked;
+
+static void za_lock(void)
+{
+    while (atomic_flag_test_and_set_explicit(&za_park_lock, memory_order_acquire))
+        __asm__ volatile("pause");
+}
+
+static ZaContinuation *za_take(ZaScheduler *s, uint64_t slot)
+{
+    if (s->root && s->root->slot == slot) {
+        ZaContinuation *root = s->root;
+        s->root = NULL;
+        return root;
+    }
+    za_lock();
+    ZaContinuation **link = &za_parked;
+    while (*link && (*link)->slot != slot)
+        link = &(*link)->next;
+    ZaContinuation *target = *link;
+    if (target)
+        *link = target->next;
+    atomic_flag_clear_explicit(&za_park_lock, memory_order_release);
+    return target;
+}
+
+/* Horizon uses the address of a worker's original Ctx for thread identity. */
+__attribute__((noinline)) Ctx *za_worker_context(Ctx *cpu)
+{
+    ZaScheduler *s = &za_scheduler;
+    return s->running && &s->running->registers == cpu ? s->cpu : cpu;
+}
+
+/* Reload TLS on the receiving thread. No scheduler pointer captured before
+ * za_swap_stack is safe to use after a cross-worker resume. */
+static __attribute__((noinline)) void za_arrive(void)
 {
     ZaScheduler *s = &za_scheduler;
     ZaContinuation *prev = s->outgoing;
@@ -68,15 +109,23 @@ static void za_arrive(void)
     if (s->retiring) {
         free(prev->stack);
         free(prev);
+    } else if (!prev->stack) {
+        s->root = prev;
     } else {
-        prev->next = s->parked;
-        s->parked = prev;
+        za_lock();
+        prev->next = za_parked;
+        za_parked = prev;
+        atomic_flag_clear_explicit(&za_park_lock, memory_order_release);
+    }
+    if (!s->running->stack) {
+        free(s->running);
+        s->running = NULL;
     }
 }
 
 static void za_start_fiber(void)
 {
-    Ctx *cpu = za_scheduler.cpu;
+    Ctx *cpu = &za_scheduler.running->registers;
     za_arrive();
     call_indirect(cpu, cpu->x[30]);
     guest_trap("fiber entry returned without switching", cpu->x[30]);
@@ -101,12 +150,7 @@ void __wrap_f_7500143a74(Ctx *cpu)
         }
         s->cpu = cpu;
     }
-    ZaContinuation **p = &s->parked;
-    while (*p && (*p)->slot != to)
-        p = &(*p)->next;
-    ZaContinuation *target = *p;
-    if (target)
-        *p = target->next;
+    ZaContinuation *target = za_take(s, to);
     here->slot = from;
     here->sp = sp;
     here->lr = lr;
@@ -118,7 +162,7 @@ void __wrap_f_7500143a74(Ctx *cpu)
         fprintf(za_fiber_log, "Fiber cpu=%p %#" PRIx64 " -> %#" PRIx64 " lr=%#" PRIx64 " -> %#" PRIx64
                 " sp=%#" PRIx64 " -> %#" PRIx64 " found=%d parked=%#" PRIx64 " stack=%p\n",
                 (void *)cpu, from, to, lr, cpu->x[30], sp, cpu->x[31], !!target,
-                s->parked ? s->parked->slot : 0, here->stack);
+                s->root ? s->root->slot : 0, here->stack);
         fflush(za_fiber_log);
     }
     if (target && (target->sp != cpu->x[31] || target->lr != cpu->x[30])) {
@@ -144,6 +188,11 @@ void __wrap_f_7500143a74(Ctx *cpu)
         __asm__ volatile("fnstcw %0" : "=m"(frame->fp_control));
         target->host = frame;
     }
+    /* The SDK restored SP, LR and the guest callee-saved registers in
+     * the outgoing Ctx. Transfer that state, including this worker's TLS,
+     * to the stable Ctx used by the destination's native call chain. */
+    Ctx *resume = target->stack ? &target->registers : s->cpu;
+    *resume = *cpu;
     s->outgoing = here;
     s->running = target;
     s->retiring = done;
@@ -152,8 +201,4 @@ void __wrap_f_7500143a74(Ctx *cpu)
         memcpy(guest_catches, target->catches, guest_catch_count * sizeof(GuestCatch *));
     za_swap_stack(&here->host, target->host);
     za_arrive();
-    if (!here->stack && !s->parked) {
-        s->running = NULL;
-        free(here);
-    }
 }

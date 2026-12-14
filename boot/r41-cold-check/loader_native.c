@@ -8159,6 +8159,15 @@ static void guest_svc_inner(Ctx *context, uint32_t number);
 
 void guest_svc(Ctx *context, uint32_t number)
 {
+#if defined(__PROSPERO__) && defined(POKOPIA_GFX) && !defined(POKOPIA_GAME_MODULE)
+    /* The kernel and profiler identify the worker by its original context.
+     * A fiber keeps its own stable register buffer across worker changes. */
+    extern Ctx *za_worker_context(Ctx *);
+    Ctx *fiber_context = context;
+    context = za_worker_context(fiber_context);
+    if (context != fiber_context)
+        *context = *fiber_context;
+#endif
 #if defined(__PROSPERO__) && defined(POKOPIA_GFX)
     delay_at_svc();
 #endif
@@ -8257,6 +8266,10 @@ void guest_svc(Ctx *context, uint32_t number)
     }
 #else
     guest_svc_inner(context, number);
+#endif
+#if defined(__PROSPERO__) && defined(POKOPIA_GFX) && !defined(POKOPIA_GAME_MODULE)
+    if (context != fiber_context)
+        *fiber_context = *context;
 #endif
 }
 

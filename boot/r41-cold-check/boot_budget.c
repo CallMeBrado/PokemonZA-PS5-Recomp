@@ -676,6 +676,13 @@ typedef struct {
 static _Thread_local GuestCatch *guest_catches[GUEST_CATCH_DEPTH];
 static _Thread_local unsigned guest_catch_count;
 
+/* The guest body can yield and resume on a different worker. A separate
+ * call prevents the compiler caching the initial thread's TLS address. */
+static __attribute__((noinline)) void restore_catch_depth(unsigned depth)
+{
+    guest_catch_count = depth;
+}
+
 void nx_catch_call(Ctx *cpu, void (*body)(Ctx *, uint64_t))
 {
     GuestCatch rec = {.cfa = cpu->x[31]};
@@ -692,9 +699,9 @@ void nx_catch_call(Ctx *cpu, void (*body)(Ctx *, uint64_t))
             break;
         }
         pad = rec.pad;
-        guest_catch_count = depth + 1;
+        restore_catch_depth(depth + 1);
     }
-    guest_catch_count = depth;
+    restore_catch_depth(depth);
 }
 
 #if defined(__PROSPERO__) && defined(POKOPIA_GFX) && !defined(POKOPIA_GAME_MODULE)
