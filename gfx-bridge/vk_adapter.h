@@ -87,6 +87,7 @@ typedef struct {
     VkSurfaceKHR surface;
     PokopiaPresent present;
 #endif
+    struct PokopiaDepthScale *depth_scale;
 } PokopiaVkAdapter;
 
 bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log);

@@ -1068,6 +1068,319 @@ VkResult pokopia_vk_clear_color_region(PokopiaVkAdapter *adapter, PokopiaVkTextu
     return clear_attachment(adapter, texture, area, VK_IMAGE_ASPECT_COLOR_BIT, value);
 }
 
+/* Some drivers support D32S8 transfers but no nearest depth blits. Use
+ * disjoint depth/stencil planes in one device-local buffer, decimate the
+ * raw bits in compute, then transfer both planes back. No CPU readback.
+ * Input and output fit in 12.36 MiB at full HD and half resolution.
+ *
+ * Compile this kernel with glslangValidator -V --target-env vulkan1.0 -Os,
+ * then spirv-opt --strip-debug --compact-ids.
+#version 450
+// A D32 word per depth texel, a packed byte per S8 texel.
+// One invocation owns all four lanes of one destination stencil word.
+layout(local_size_x=64) in;
+layout(push_constant) uniform Size { uint width, height, factor; } dst;
+layout(set=0,binding=0,std430) buffer Scratch { uint data[]; };
+void main() {
+    uint first = gl_GlobalInvocationID.x * 4u;
+    uint count = dst.width * dst.height;
+    if (first >= count) return;
+    uint scale = dst.factor;
+    uint srcWidth = dst.width * scale;
+    uint srcCount = count * scale * scale;
+    uint dstBase = srcCount + srcCount / 4u;
+    uint src = (first / dst.width * scale + scale / 2u) * srcWidth
+               + (first % dst.width * scale + scale / 2u);
+    uint stencil = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint at = src + i * scale;
+        data[dstBase + first + i] = data[at];
+        uint s = data[srcCount + at / 4u] >> ((at & 3u) * 8u);
+        stencil |= (s & 255u) << (i * 8u);
+    }
+    data[dstBase + count + first / 4u] = stencil;
+}
+ */
+static const uint32_t depth_scale_spv[] = {
+    0x07230203, 0x00010000, 0x0008000b, 0x0000005c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0006000f, 0x00000005, 0x00000002, 0x6e69616d, 0x00000000, 0x00000003, 0x00060010, 0x00000002,
+    0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x00000003, 0x0000000b, 0x0000001c,
+    0x00030047, 0x00000004, 0x00000002, 0x00050048, 0x00000004, 0x00000000, 0x00000023, 0x00000000,
+    0x00050048, 0x00000004, 0x00000001, 0x00000023, 0x00000004, 0x00050048, 0x00000004, 0x00000002,
+    0x00000023, 0x00000008, 0x00040047, 0x00000005, 0x00000006, 0x00000004, 0x00030047, 0x00000006,
+    0x00000003, 0x00050048, 0x00000006, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000007,
+    0x00000021, 0x00000000, 0x00040047, 0x00000007, 0x00000022, 0x00000000, 0x00040047, 0x00000008,
+    0x0000000b, 0x00000019, 0x00020013, 0x00000009, 0x00030021, 0x0000000a, 0x00000009, 0x00040015,
+    0x0000000b, 0x00000020, 0x00000000, 0x00040017, 0x0000000c, 0x0000000b, 0x00000003, 0x00040020,
+    0x0000000d, 0x00000001, 0x0000000c, 0x0004003b, 0x0000000d, 0x00000003, 0x00000001, 0x0004002b,
+    0x0000000b, 0x0000000e, 0x00000000, 0x00040020, 0x0000000f, 0x00000001, 0x0000000b, 0x0004002b,
+    0x0000000b, 0x00000010, 0x00000004, 0x0005001e, 0x00000004, 0x0000000b, 0x0000000b, 0x0000000b,
+    0x00040020, 0x00000011, 0x00000009, 0x00000004, 0x0004003b, 0x00000011, 0x00000012, 0x00000009,
+    0x00040015, 0x00000013, 0x00000020, 0x00000001, 0x0004002b, 0x00000013, 0x00000014, 0x00000000,
+    0x00040020, 0x00000015, 0x00000009, 0x0000000b, 0x0004002b, 0x00000013, 0x00000016, 0x00000001,
+    0x00020014, 0x00000017, 0x0004002b, 0x00000013, 0x00000018, 0x00000002, 0x0004002b, 0x0000000b,
+    0x00000019, 0x00000002, 0x0003001d, 0x00000005, 0x0000000b, 0x0003001e, 0x00000006, 0x00000005,
+    0x00040020, 0x0000001a, 0x00000002, 0x00000006, 0x0004003b, 0x0000001a, 0x00000007, 0x00000002,
+    0x00040020, 0x0000001b, 0x00000002, 0x0000000b, 0x0004002b, 0x0000000b, 0x0000001c, 0x00000003,
+    0x0004002b, 0x0000000b, 0x0000001d, 0x00000008, 0x0004002b, 0x0000000b, 0x0000001e, 0x000000ff,
+    0x0004002b, 0x0000000b, 0x0000001f, 0x00000040, 0x0004002b, 0x0000000b, 0x00000020, 0x00000001,
+    0x0006002c, 0x0000000c, 0x00000008, 0x0000001f, 0x00000020, 0x00000020, 0x00050036, 0x00000009,
+    0x00000002, 0x00000000, 0x0000000a, 0x000200f8, 0x00000021, 0x000300f7, 0x00000022, 0x00000000,
+    0x000300fb, 0x0000000e, 0x00000023, 0x000200f8, 0x00000023, 0x00050041, 0x0000000f, 0x00000024,
+    0x00000003, 0x0000000e, 0x0004003d, 0x0000000b, 0x00000025, 0x00000024, 0x00050084, 0x0000000b,
+    0x00000026, 0x00000025, 0x00000010, 0x00050041, 0x00000015, 0x00000027, 0x00000012, 0x00000014,
+    0x0004003d, 0x0000000b, 0x00000028, 0x00000027, 0x00050041, 0x00000015, 0x00000029, 0x00000012,
+    0x00000016, 0x0004003d, 0x0000000b, 0x0000002a, 0x00000029, 0x00050084, 0x0000000b, 0x0000002b,
+    0x00000028, 0x0000002a, 0x000500ae, 0x00000017, 0x0000002c, 0x00000026, 0x0000002b, 0x000300f7,
+    0x0000002d, 0x00000000, 0x000400fa, 0x0000002c, 0x0000002e, 0x0000002d, 0x000200f8, 0x0000002e,
+    0x000200f9, 0x00000022, 0x000200f8, 0x0000002d, 0x00050041, 0x00000015, 0x0000002f, 0x00000012,
+    0x00000018, 0x0004003d, 0x0000000b, 0x00000030, 0x0000002f, 0x00050084, 0x0000000b, 0x00000031,
+    0x00000028, 0x00000030, 0x00050084, 0x0000000b, 0x00000032, 0x0000002b, 0x00000030, 0x00050084,
+    0x0000000b, 0x00000033, 0x00000032, 0x00000030, 0x00050086, 0x0000000b, 0x00000034, 0x00000033,
+    0x00000010, 0x00050080, 0x0000000b, 0x00000035, 0x00000033, 0x00000034, 0x00050086, 0x0000000b,
+    0x00000036, 0x00000026, 0x00000028, 0x00050084, 0x0000000b, 0x00000037, 0x00000036, 0x00000030,
+    0x00050086, 0x0000000b, 0x00000038, 0x00000030, 0x00000019, 0x00050080, 0x0000000b, 0x00000039,
+    0x00000037, 0x00000038, 0x00050084, 0x0000000b, 0x0000003a, 0x00000039, 0x00000031, 0x00050089,
+    0x0000000b, 0x0000003b, 0x00000026, 0x00000028, 0x00050084, 0x0000000b, 0x0000003c, 0x0000003b,
+    0x00000030, 0x00050080, 0x0000000b, 0x0000003d, 0x0000003c, 0x00000038, 0x00050080, 0x0000000b,
+    0x0000003e, 0x0000003a, 0x0000003d, 0x000200f9, 0x0000003f, 0x000200f8, 0x0000003f, 0x000700f5,
+    0x0000000b, 0x00000040, 0x0000000e, 0x0000002d, 0x00000041, 0x00000042, 0x000700f5, 0x0000000b,
+    0x00000043, 0x0000000e, 0x0000002d, 0x00000044, 0x00000042, 0x000500b0, 0x00000017, 0x00000045,
+    0x00000043, 0x00000010, 0x000400f6, 0x00000046, 0x00000042, 0x00000000, 0x000400fa, 0x00000045,
+    0x00000042, 0x00000046, 0x000200f8, 0x00000042, 0x00050084, 0x0000000b, 0x00000047, 0x00000043,
+    0x00000030, 0x00050080, 0x0000000b, 0x00000048, 0x0000003e, 0x00000047, 0x00050080, 0x0000000b,
+    0x00000049, 0x00000035, 0x00000026, 0x00050080, 0x0000000b, 0x0000004a, 0x00000049, 0x00000043,
+    0x00060041, 0x0000001b, 0x0000004b, 0x00000007, 0x00000014, 0x00000048, 0x0004003d, 0x0000000b,
+    0x0000004c, 0x0000004b, 0x00060041, 0x0000001b, 0x0000004d, 0x00000007, 0x00000014, 0x0000004a,
+    0x0003003e, 0x0000004d, 0x0000004c, 0x00050086, 0x0000000b, 0x0000004e, 0x00000048, 0x00000010,
+    0x00050080, 0x0000000b, 0x0000004f, 0x00000033, 0x0000004e, 0x00060041, 0x0000001b, 0x00000050,
+    0x00000007, 0x00000014, 0x0000004f, 0x0004003d, 0x0000000b, 0x00000051, 0x00000050, 0x000500c7,
+    0x0000000b, 0x00000052, 0x00000048, 0x0000001c, 0x00050084, 0x0000000b, 0x00000053, 0x00000052,
+    0x0000001d, 0x000500c2, 0x0000000b, 0x00000054, 0x00000051, 0x00000053, 0x000500c7, 0x0000000b,
+    0x00000055, 0x00000054, 0x0000001e, 0x00050084, 0x0000000b, 0x00000056, 0x00000043, 0x0000001d,
+    0x000500c4, 0x0000000b, 0x00000057, 0x00000055, 0x00000056, 0x000500c5, 0x0000000b, 0x00000041,
+    0x00000040, 0x00000057, 0x00050080, 0x0000000b, 0x00000044, 0x00000043, 0x00000016, 0x000200f9,
+    0x0000003f, 0x000200f8, 0x00000046, 0x00050080, 0x0000000b, 0x00000058, 0x00000035, 0x0000002b,
+    0x00050086, 0x0000000b, 0x00000059, 0x00000026, 0x00000010, 0x00050080, 0x0000000b, 0x0000005a,
+    0x00000058, 0x00000059, 0x00060041, 0x0000001b, 0x0000005b, 0x00000007, 0x00000014, 0x0000005a,
+    0x0003003e, 0x0000005b, 0x00000040, 0x000200f9, 0x00000022, 0x000200f8, 0x00000022, 0x000100fd,
+    0x00010038,
+};
+
+#define SCALE_FUNCTIONS(F) \
+    F(CreateBuffer) F(DestroyBuffer) F(GetBufferMemoryRequirements) F(AllocateMemory) F(FreeMemory) F(BindBufferMemory) \
+    F(CreateDescriptorSetLayout) F(DestroyDescriptorSetLayout) F(CreatePipelineLayout) F(DestroyPipelineLayout) \
+    F(CreateShaderModule) F(DestroyShaderModule) F(CreateComputePipelines) F(DestroyPipeline) \
+    F(CreateDescriptorPool) F(DestroyDescriptorPool) F(AllocateDescriptorSets) F(UpdateDescriptorSets) \
+    F(CmdCopyImageToBuffer) F(CmdCopyBufferToImage) F(CmdBindPipeline) F(CmdBindDescriptorSets) \
+    F(CmdPushConstants) F(CmdDispatch) F(CmdPipelineBarrier)
+
+typedef struct PokopiaDepthScale {
+#define SCALE_FIELD(name) PFN_vk##name name;
+    SCALE_FUNCTIONS(SCALE_FIELD)
+#undef SCALE_FIELD
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    VkDescriptorSetLayout layout;
+    VkPipelineLayout pipeline_layout;
+    VkPipeline pipeline;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+} PokopiaDepthScale;
+
+static void close_depth_scale(VkDevice device, PokopiaDepthScale *s)
+{
+    if (!s)
+        return;
+    if (s->pool)
+        s->DestroyDescriptorPool(device, s->pool, NULL);
+    if (s->pipeline)
+        s->DestroyPipeline(device, s->pipeline, NULL);
+    if (s->pipeline_layout)
+        s->DestroyPipelineLayout(device, s->pipeline_layout, NULL);
+    if (s->layout)
+        s->DestroyDescriptorSetLayout(device, s->layout, NULL);
+    if (s->buffer)
+        s->DestroyBuffer(device, s->buffer, NULL);
+    if (s->memory)
+        pokopia_vk_ledger_free(s->FreeMemory, device, s->memory);
+    free(s);
+}
+
+/* Serialized by the graphics lock. Descriptors are immutable across all
+ * batches. A barrier before each use orders scratch reuse on the same queue. */
+static VkResult open_depth_scale(PokopiaVkAdapter *adapter)
+{
+    if (adapter->depth_scale)
+        return VK_SUCCESS;
+    const VkDeviceSize bytes = 1920 * 1080 * 5 + 960 * 540 * 5;
+    if (adapter->properties.limits.maxStorageBufferRange < bytes)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkDevice d = adapter->device;
+    PokopiaDepthScale *s = calloc(1, sizeof *s);
+    if (!s)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+#define SCALE_LOAD(name) \
+    s->name = (PFN_vk##name)adapter->get_device_proc(d, "vk" #name); \
+    if (!s->name) { free(s); return VK_ERROR_INITIALIZATION_FAILED; }
+    SCALE_FUNCTIONS(SCALE_LOAD)
+#undef SCALE_LOAD
+#undef SCALE_FUNCTIONS
+
+    VkResult result;
+#define SCALE_CREATE(member, expression) do { \
+    result = (expression); \
+    if (result != VK_SUCCESS) { s->member = VK_NULL_HANDLE; goto fail; } \
+} while (0)
+    const VkBufferCreateInfo buffer_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    };
+    SCALE_CREATE(buffer, s->CreateBuffer(d, &buffer_info, NULL, &s->buffer));
+    VkMemoryRequirements req;
+    s->GetBufferMemoryRequirements(d, s->buffer, &req);
+    result = VK_ERROR_FEATURE_NOT_PRESENT;
+    for (uint32_t i = 0; i < adapter->memory.memoryTypeCount; ++i) {
+        if (!(req.memoryTypeBits & (1u << i)) ||
+            !(adapter->memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            continue;
+        const VkMemoryAllocateInfo alloc = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i,
+        };
+        result = pokopia_vk_ledger_allocate(s->AllocateMemory, d, &alloc, &s->memory, VK_LEDGER_COPY);
+        if (result == VK_SUCCESS)
+            break;
+        s->memory = VK_NULL_HANDLE;
+        if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            break;
+    }
+    if (result != VK_SUCCESS)
+        goto fail;
+    result = s->BindBufferMemory(d, s->buffer, s->memory, 0);
+    if (result != VK_SUCCESS)
+        goto fail;
+
+    const VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    const VkDescriptorSetLayoutCreateInfo layout_info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding,
+    };
+    SCALE_CREATE(layout, s->CreateDescriptorSetLayout(d, &layout_info, NULL, &s->layout));
+    const VkPushConstantRange params = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 3 * sizeof(uint32_t)};
+    const VkPipelineLayoutCreateInfo pl = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &s->layout,
+        .pushConstantRangeCount = 1, .pPushConstantRanges = &params,
+    };
+    SCALE_CREATE(pipeline_layout, s->CreatePipelineLayout(d, &pl, NULL, &s->pipeline_layout));
+    const VkShaderModuleCreateInfo module = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof depth_scale_spv, .pCode = depth_scale_spv,
+    };
+    VkShaderModule shader;
+    result = s->CreateShaderModule(d, &module, NULL, &shader);
+    if (result != VK_SUCCESS)
+        goto fail;
+    const VkComputePipelineCreateInfo compute = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = s->pipeline_layout,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                  .module = shader, .pName = "main"},
+    };
+    result = s->CreateComputePipelines(d, VK_NULL_HANDLE, 1, &compute, NULL, &s->pipeline);
+    s->DestroyShaderModule(d, shader, NULL);
+    if (result != VK_SUCCESS)
+        goto fail;
+    const VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    const VkDescriptorPoolCreateInfo pool = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pool_size,
+    };
+    SCALE_CREATE(pool, s->CreateDescriptorPool(d, &pool, NULL, &s->pool));
+#undef SCALE_CREATE
+    const VkDescriptorSetAllocateInfo set = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = s->pool,
+        .descriptorSetCount = 1, .pSetLayouts = &s->layout,
+    };
+    result = s->AllocateDescriptorSets(d, &set, &s->set);
+    if (result != VK_SUCCESS)
+        goto fail;
+    const VkDescriptorBufferInfo buffer = {s->buffer, 0, bytes};
+    const VkWriteDescriptorSet write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer,
+    };
+    s->UpdateDescriptorSets(d, 1, &write, 0, NULL);
+    adapter->depth_scale = s;
+    return VK_SUCCESS;
+
+fail:
+    close_depth_scale(d, s);
+    return result;
+}
+
+static bool full_depth_plane(const PokopiaVkTexture *image, const PokopiaVkCopyRegion *region)
+{
+    return image->format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+        image->aspects == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+        image->array_layers == 1 && !image->volume_layers && !region->volume &&
+        !region->level && !region->layer && region->layers == 1 && region->extent.depth == 1 &&
+        !region->offset.x && !region->offset.y && !region->offset.z &&
+        region->extent.width == image->extent.width && region->extent.height == image->extent.height;
+}
+
+/* The adapter creates single-sample images. Width divisible by four ensures
+ * every stencil word belongs to a single invocation and lies in one row. */
+static bool can_scale_depth(const PokopiaVkTexture *source, const PokopiaVkCopyRegion *from,
+                            const PokopiaVkTexture *destination, const PokopiaVkCopyRegion *to)
+{
+    if (source->layout == VK_IMAGE_LAYOUT_UNDEFINED || source->backing.image == destination->backing.image ||
+        !full_depth_plane(source, from) || !full_depth_plane(destination, to) ||
+        from->extent.width > 1920 || from->extent.height > 1080 ||
+        !to->extent.width || !to->extent.height || to->extent.width % 4)
+        return false;
+    const uint32_t factor = from->extent.width / to->extent.width;
+    return (factor == 2 || factor == 4) && from->extent.width == to->extent.width * factor &&
+           from->extent.height == (uint64_t)to->extent.height * factor;
+}
+
+static void depth_scratch_barrier(const PokopiaDepthScale *s, VkCommandBuffer command,
+                                  VkPipelineStageFlags src, VkAccessFlags reads, VkPipelineStageFlags dst,
+                                  VkAccessFlags writes)
+{
+    const VkBufferMemoryBarrier buffer = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = reads, .dstAccessMask = writes,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = s->buffer, .size = VK_WHOLE_SIZE,
+    };
+    s->CmdPipelineBarrier(command, src, dst, 0, 0, NULL, 1, &buffer, 0, NULL);
+}
+
+static void record_depth_scale(const PokopiaDepthScale *s, VkCommandBuffer command, const PokopiaVkTexture *source,
+                               const PokopiaVkTexture *destination)
+{
+    const uint32_t w = destination->extent.width, h = destination->extent.height;
+    const uint32_t args[] = {w, h, source->extent.width / w};
+    const uint32_t pixels = source->extent.width * source->extent.height;
+    VkBufferImageCopy planes[2] = {
+        {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}},
+        {.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .bufferOffset = 4u * pixels},
+    };
+    planes[0].imageExtent = planes[1].imageExtent = (VkExtent3D){source->extent.width, source->extent.height, 1};
+    const VkPipelineStageFlags transfer = VK_PIPELINE_STAGE_TRANSFER_BIT, compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    depth_scratch_barrier(s, command, transfer | compute, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, transfer | compute,
+                          VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    s->CmdCopyImageToBuffer(command, source->backing.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->buffer, 2, planes);
+    depth_scratch_barrier(s, command, transfer, VK_ACCESS_TRANSFER_WRITE_BIT, compute, VK_ACCESS_SHADER_READ_BIT);
+    s->CmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipeline);
+    s->CmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipeline_layout, 0, 1, &s->set, 0, NULL);
+    s->CmdPushConstants(command, s->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof args, args);
+    s->CmdDispatch(command, (w * h + 255) / 256, 1, 1);
+    depth_scratch_barrier(s, command, compute, VK_ACCESS_SHADER_WRITE_BIT, transfer, VK_ACCESS_TRANSFER_READ_BIT);
+    planes[0].bufferOffset = 5u * pixels;
+    planes[1].bufferOffset = 5u * pixels + 4u * w * h;
+    planes[0].imageExtent = planes[1].imageExtent = (VkExtent3D){w, h, 1};
+    s->CmdCopyBufferToImage(command, s->buffer, destination->backing.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, planes);
+}
+
+
 /* nvnCommandBufferCopyTextureToTexture. Layout tracking covers the whole
  * image: both images move to transfer layouts for the copy and return to the
  * layout they had (a destination that was undefined stays TRANSFER_DST). */
@@ -1084,6 +1397,7 @@ VkResult pokopia_vk_copy_texture(PokopiaVkAdapter *adapter, PokopiaVkTexture *so
                             from->extent.depth == to->extent.depth;
     const bool copy = same_shape && source->format == destination->format;
     const bool depth_stencil = source->aspects != VK_IMAGE_ASPECT_COLOR_BIT;
+    bool scale_depth = false;
     if (!copy) {
         /* Blits cannot change block-compressed or depth/stencil formats. */
         if (bc_format(source->format) || bc_format(destination->format) ||
@@ -1095,8 +1409,14 @@ VkResult pokopia_vk_copy_texture(PokopiaVkAdapter *adapter, PokopiaVkTexture *so
         if (!(src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
             !(dst_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) ||
             (linear && !depth_stencil &&
-             !(src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)))
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+             !(src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))) {
+            if (!can_scale_depth(source, from, destination, to))
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            const VkResult opened = open_depth_scale(adapter);
+            if (opened != VK_SUCCESS)
+                return opened;
+            scale_depth = true;
+        }
         if (depth_stencil)
             linear = false;
     }
@@ -1108,7 +1428,7 @@ VkResult pokopia_vk_copy_texture(PokopiaVkAdapter *adapter, PokopiaVkTexture *so
     PFN_vkCmdPipelineBarrier barrier = (PFN_vkCmdPipelineBarrier)proc(device, "vkCmdPipelineBarrier");
     PFN_vkCmdCopyImage copy_image = (PFN_vkCmdCopyImage)proc(device, "vkCmdCopyImage");
     PFN_vkCmdBlitImage blit_image = (PFN_vkCmdBlitImage)proc(device, "vkCmdBlitImage");
-    if (!begin || !end || !barrier || !copy_image || !blit_image)
+    if (!begin || !end || !barrier || !copy_image || (!scale_depth && !blit_image))
         return VK_ERROR_INITIALIZATION_FAILED;
 
     const bool same = source == destination;
@@ -1168,7 +1488,9 @@ VkResult pokopia_vk_copy_texture(PokopiaVkAdapter *adapter, PokopiaVkTexture *so
     if (result == VK_SUCCESS) {
         barrier(command, wait_stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, same ? 1 : 2,
                 same ? &before[1] : before);
-        if (copy) {
+        if (scale_depth) {
+            record_depth_scale(adapter->depth_scale, command, source, destination);
+        } else if (copy) {
             const VkImageCopy region = {
                 .srcSubresource = src_layers, .srcOffset = from->offset,
                 .dstSubresource = dst_layers, .dstOffset = to->offset, .extent = from->extent,
@@ -1236,6 +1558,8 @@ static PFN_vkGetInstanceProcAddr open_loader(PokopiaVkAdapter *adapter)
 void pokopia_vk_close(PokopiaVkAdapter *adapter)
 {
     if (adapter->device && adapter->wait_idle && adapter->wait_idle(adapter->device) == VK_SUCCESS) {
+        close_depth_scale(adapter->device, adapter->depth_scale);
+        adapter->depth_scale = NULL;
         pokopia_vk_texture_close(adapter, &adapter->feedback_snapshot);
         if (adapter->neutral_cube.backing.image)
             pokopia_vk_texture_close(adapter, &adapter->neutral_cube);
@@ -1260,6 +1584,7 @@ void pokopia_vk_close(PokopiaVkAdapter *adapter)
     if (adapter->loader)
         FreeLibrary((HMODULE)adapter->loader);
 #endif
+    free(adapter->depth_scale); /* host record only if the device failed to idle */
     *adapter = (PokopiaVkAdapter){0};
 }
 
