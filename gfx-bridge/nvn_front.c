@@ -1874,13 +1874,16 @@ static NvnFrontReplyKind get_texture_view(NvnFront *front, uint32_t offset, uint
     case 0x5EEBB0: bit = 4; values[0] = view[7] >> 6; break;                                        /* depth/stencil */
     default:       bit = 5; values[0] = view[6]; break;                                             /* target */
     }
-    for (unsigned i = 0; i < count; ++i) {
-        uint8_t *out = write_guest(front, x[1 + i], 4);
-        if (!out)
+    /* A guest map miss can retry this query under the loader lock. Avoid
+     * partial writes on the fast path, including outputs aliasing the view. */
+    const uint32_t present = (view[7] >> bit) & 1u;
+    uint8_t *out[4];
+    for (unsigned i = 0; i < count; ++i)
+        if (!(out[i] = write_guest(front, x[1 + i], 4)))
             return NVN_FRONT_INVALID_GUEST;
-        write32(out, values[i]);
-    }
-    x[0] = (view[7] >> bit) & 1u;
+    for (unsigned i = 0; i < count; ++i)
+        write32(out[i], values[i]);
+    x[0] = present;
     return NVN_FRONT_HANDLED;
 }
 
@@ -2827,7 +2830,7 @@ bool nvn_front_may_own(const NvnFront *front, uint64_t pc)
  * passed in (builders and state objects). They never touch the front's object
  * lists, so the loader may run them without its global lock. Audited handlers:
  * device_builder, set/get_pool_builder, set/get_buffer_builder,
- * set_texture_builder, set_texture_view, set_sampler_builder, vertex_attrib_state,
+ * set_texture_builder, set/get_texture_view, set_sampler_builder, vertex_attrib_state,
  * vertex_stream_state, color_state, channel_mask_state, polygon_state,
  * depth_stencil_state, blend_state, multisample_state. texture_query is
  * excluded (find_object). Anything not listed keeps the locked path. */
@@ -2851,6 +2854,9 @@ static bool pure_offset(uint32_t offset)
     case TEXTURE_VIEW_SET_DEFAULTS: case TEXTURE_VIEW_SET_LEVELS: case TEXTURE_VIEW_SET_LAYERS:
     case TEXTURE_VIEW_SET_FORMAT: case TEXTURE_VIEW_SET_SWIZZLE: case TEXTURE_VIEW_SET_DEPTH_STENCIL:
     case TEXTURE_VIEW_SET_TARGET:
+    /* Texture views are plain 16-byte guest structures. These six queries
+     * never resolve a texture or access the replay worker's resource lists. */
+    case 0x5EEB20: case 0x5EEB40: case 0x5EEB60: case 0x5EEB80: case 0x5EEBB0: case 0x5EEBD0:
     case SAMPLER_BUILDER_SET_DEVICE: case SAMPLER_BUILDER_DEFAULTS: case SAMPLER_BUILDER_SET_FILTER:
     case SAMPLER_BUILDER_SET_WRAP: case SAMPLER_BUILDER_SET_LOD_CLAMP: case SAMPLER_BUILDER_SET_LOD_BIAS:
     case SAMPLER_BUILDER_SET_COMPARE: case SAMPLER_BUILDER_SET_BORDER: case SAMPLER_BUILDER_SET_BORDER_I:
@@ -2940,7 +2946,7 @@ const char *nvn_front_dispatch_named(NvnFront *front, uint64_t pc, uint64_t x[32
         *out = lookup(front, proc, x);
         return out->key ? out->key : out->name;
     }
-    if (front->pending_destroy && !nvn_front_shared && !nvn_front_lock_free)
+    if (!nvn_front_lock_free && !nvn_front_shared && front->pending_destroy)
         destroy_pending_textures(front);
     out->kind = dispatch(front, proc->sdk_offset, x, scalar);
     out->key = proc->name;

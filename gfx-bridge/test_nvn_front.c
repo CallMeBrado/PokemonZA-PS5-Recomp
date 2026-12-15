@@ -457,6 +457,20 @@ static void test_texture_view(NvnFront *front, Probe *probe, uint64_t loader)
     };
     assert(!memcmp(view, expected, sizeof expected));
 
+    const uint32_t queries[] = {0x5eeb20, 0x5eeb40, 0x5eeb60, 0x5eeb80, 0x5eebb0, 0x5eebd0};
+    const uint32_t answers[][4] = {{255, 3}, {0x1234, 0x8002}, {0xabcdef38}, {2, 3, 4, 5}, {1}, {1}};
+    for (unsigned i = 0; i < 6; ++i) {
+        const uint64_t pc = UINT64_C(0x7500000000) + queries[i];
+        assert(nvn_front_is_pure_call(front, pc));
+        uint64_t args[32] = {TEXTURE_VIEW, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12};
+        memset(guest(probe, OUTPUT, 16), 0, 16);
+        assert(nvn_front_dispatch(front, pc, args).kind == NVN_FRONT_HANDLED && args[0] == 1);
+        assert(!memcmp(guest(probe, OUTPUT, 16), answers[i], 16));
+    }
+    uint64_t bad_pair[32] = {TEXTURE_VIEW, TEXTURE_VIEW, BASE + sizeof probe->memory - 1};
+    assert(nvn_front_dispatch(front, 0x75005eeb20ULL, bad_pair).kind == NVN_FRONT_INVALID_GUEST);
+    assert(!memcmp(view, expected, sizeof expected));
+
     uint64_t regs[32] = { BASE + sizeof probe->memory - 15 };
     assert(nvn_front_dispatch(front, defaults, regs).kind == NVN_FRONT_INVALID_GUEST);
     probe->unreadable_byte = TEXTURE_VIEW + 7;
