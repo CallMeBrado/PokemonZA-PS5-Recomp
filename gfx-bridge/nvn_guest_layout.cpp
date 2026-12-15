@@ -10,6 +10,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 /* The portable upstream layout only uses this for unique packaged shapes. */
 void nxrt::logf(LogLevel, const char *tag, const char *format, ...)
@@ -85,6 +86,45 @@ bool nvn_guest_texture_layout(const NvnFrontTextureConfig *config,
 static VkResult untile_texture(const NvnFrontTextureConfig *config, const void *tiled,
     size_t tiled_bytes, NvnGuestCompressedMipUpload upload, void *opaque, bool compressed_only);
 
+/* One camera turn can bring in hundreds of textures at once. Full
+ * 64-byte by 8-row groups have no edge pieces. Hoist the byte-order
+ * choice out of the loop and copy each row from four fixed offsets. */
+template<bool switch2>
+static void untile_full_groups(const tegra::LevelLayout &level, const uint8_t *src, uint8_t *dst)
+{
+    const size_t pitch = level.linear_row_stride;
+    const size_t height = level.gob_blocks_y;
+    for (size_t gy = 0; gy < level.blocks_y / 8; ++gy) {
+        const size_t group = (gy / height) * (pitch / 64) * height + gy % height;
+        const uint8_t *row = src + group * 512;
+        for (size_t x = 0; x < pitch; x += 64) {
+            const uint8_t *g = row + (x / 64) * height * 512;
+            for (size_t y = 0; y < 8; ++y) {
+                const size_t offset = switch2 ? (y / 4) * 128 + (y % 4) * 16 : (y / 2) * 64 + (y % 2) * 16;
+                const size_t step = switch2 ? 64 : 32;
+                uint8_t *out = dst + (gy * 8 + y) * pitch + x;
+                std::memcpy(out,      g + offset,              16);
+                std::memcpy(out + 16, g + offset + step,       16);
+                std::memcpy(out + 32, g + offset + 256,        16);
+                std::memcpy(out + 48, g + offset + 256 + step, 16);
+            }
+        }
+    }
+}
+
+static void untile_layer(const tegra::TextureDesc &desc, const tegra::LevelLayout &level,
+                         const uint8_t *src, uint8_t *dst)
+{
+    if (level.depth != 1 || level.gob_blocks_z != 1 || level.blocks_y % 8 ||
+        level.linear_row_stride % 64 || level.linear_row_stride != uint64_t(level.blocks_x) * desc.bytes_per_block) {
+        tegra::untile_level(desc, level, src, dst);
+    } else if (desc.gob_switch2) {
+        untile_full_groups<true>(level, src, dst);
+    } else {
+        untile_full_groups<false>(level, src, dst);
+    }
+}
+
 VkResult nvn_guest_untile_compressed(const NvnFrontTextureConfig *config, const void *tiled,
     size_t tiled_bytes, NvnGuestCompressedMipUpload upload, void *opaque)
 {
@@ -159,7 +199,7 @@ static VkResult untile_texture(const NvnFrontTextureConfig *config, const void *
             const uint32_t layers = std::min(layers_per_batch[mip], texture.layers - first);
             for (uint32_t i = 0; i < layers; ++i) {
                 const uint64_t offset = (first + i) * stride + level.tiled_offset;
-                tegra::untile_level(texture.desc, level, source + offset, linear + i * layer_bytes);
+                untile_layer(texture.desc, level, source + offset, linear + i * layer_bytes);
             }
             /* A volume level passes its z slices as the layer count; the
              * callback knows the texture is 3D. */
