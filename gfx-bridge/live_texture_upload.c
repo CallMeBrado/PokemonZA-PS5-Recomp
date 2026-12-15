@@ -10,6 +10,9 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 enum {
     TEXTURE_2D = 1, TEXTURE_3D = 2, TEXTURE_2D_ARRAY = 4, TEXTURE_CUBE = 8, TEXTURE_CUBE_ARRAY = 9,
@@ -629,6 +632,45 @@ static VkResult prepare_uncompressed(PokopiaLiveTextureUpload *upload, PokopiaVk
     return result;
 }
 
+/* The battle HUD samples two 2048x2048 glyph atlases. Compare every
+ * visible byte, ignoring pitch padding. Equal rows dominate, so reduce
+ * full vectors once per row instead of branching on each word. */
+static bool linear_row_equal(const uint8_t *a, const uint8_t *b, size_t bytes)
+{
+#if defined(__AVX2__)
+    if (bytes >= 128) {
+        __m256i diff0 = _mm256_setzero_si256(), diff1 = diff0;
+        do {
+            for (unsigned k = 0; k < 128; k += 64) {
+                const __m256i a0 = _mm256_loadu_si256((const __m256i *)(a + k));
+                const __m256i b0 = _mm256_loadu_si256((const __m256i *)(b + k));
+                const __m256i a1 = _mm256_loadu_si256((const __m256i *)(a + k + 32));
+                const __m256i b1 = _mm256_loadu_si256((const __m256i *)(b + k + 32));
+                diff0 = _mm256_or_si256(diff0, _mm256_xor_si256(a0, b0));
+                diff1 = _mm256_or_si256(diff1, _mm256_xor_si256(a1, b1));
+            }
+            bytes -= 128;
+            a += 128;
+            b += 128;
+        } while (bytes >= 128);
+        const __m256i diff = _mm256_or_si256(diff0, diff1);
+        if (!_mm256_testz_si256(diff, diff))
+            return false;
+    }
+#endif
+    return !bytes || !memcmp(a, b, bytes);
+}
+
+static void linear_commit_rows(uint8_t *shadow, const uint8_t *packed, size_t pitch,
+                               size_t row_bytes, size_t top, size_t bottom)
+{
+    if (pitch == row_bytes)
+        memcpy(shadow + top * pitch, packed, (bottom - top) * row_bytes);
+    else
+        for (size_t row = top; row < bottom; ++row)
+            memcpy(shadow + row * pitch, packed + (row - top) * row_bytes, row_bytes);
+}
+
 /* R66: pitch-linear textures the CPU writes directly (the font glyph cache)
  * never pass through an NVN call. Compare the guest rows with the bytes last
  * copied in and upload the changed row range on each sample. */
@@ -650,23 +692,25 @@ static VkResult sync_linear(PokopiaLiveTextureUpload *upload, PokopiaVkTexture *
     const size_t rows = storage.footprint.rows, row_bytes = storage.footprint.row_bytes, pitch = storage.pitch;
     const bool first = !texture->guest_shadow;
     size_t top = 0, bottom = rows;
-    if (first) {
-        texture->guest_shadow = malloc(bytes);
-        if (!texture->guest_shadow)
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
-    } else {
+    if (!first) {
         const uint8_t *shadow = texture->guest_shadow;
-        while (top < rows && !memcmp(guest + top * pitch, shadow + top * pitch, row_bytes))
+        while (top < rows && linear_row_equal(guest + top * pitch, shadow + top * pitch, row_bytes))
             ++top;
         if (top == rows)
             return VK_SUCCESS;
-        while (bottom > top && !memcmp(guest + (bottom - 1) * pitch, shadow + (bottom - 1) * pitch, row_bytes))
+        while (bottom > top + 1 &&
+               linear_row_equal(guest + (bottom - 1) * pitch, shadow + (bottom - 1) * pitch, row_bytes))
             --bottom;
     }
     const size_t count = (bottom - top) * row_bytes;
     uint8_t *packed = malloc(count);
     if (!packed)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uint8_t *shadow = first ? malloc(bytes) : texture->guest_shadow;
+    if (!shadow) {
+        free(packed);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     for (size_t row = top; row < bottom; ++row)
         memcpy(packed + (row - top) * row_bytes, guest + row * pitch, row_bytes);
     const uint32_t block_height = storage.footprint.rows ? info->config.height / (uint32_t)storage.footprint.rows : 1;
@@ -674,9 +718,15 @@ static VkResult sync_linear(PokopiaLiveTextureUpload *upload, PokopiaVkTexture *
     const Region region = {.x = 0, .y = (uint32_t)top * block_height, .width = info->config.width,
                            .height = (uint32_t)(bottom - top) * block_height};
     const VkResult result = stage_image(upload, texture, full, region, 0, 1, true, packed, count);
+    /* The guest may have changed while stage_image ran. Remember exactly
+     * the rows we submitted so a later write will still be detected. */
+    if (result == VK_SUCCESS) {
+        linear_commit_rows(shadow, packed, pitch, row_bytes, top, bottom);
+        texture->guest_shadow = shadow;
+    } else if (first) {
+        free(shadow);
+    }
     free(packed);
-    if (result == VK_SUCCESS)
-        memcpy(texture->guest_shadow, guest, bytes);
     static unsigned logged;
     if (upload->log && (first || result != VK_SUCCESS || logged < 16)) {
         ++logged;
