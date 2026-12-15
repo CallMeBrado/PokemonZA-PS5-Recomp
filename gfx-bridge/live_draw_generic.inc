@@ -1304,8 +1304,10 @@ static VkResult generic_upload(const PokopiaVkAdapter *adapter, const DrawFuncti
     unsigned instance_streams = 0;
     for (uint32_t i = 0; i < draw->binding_count; ++i)
         instance_streams += draw->bindings[i].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
-    const bool particle = instance_streams >= 4 && draw->binding_count <= instance_streams + 1 &&
-                          draw->uniform_count >= 5 && draw->uniform_count <= 9;
+    /* The Battle Zone boundary uses four vertex and six fragment blocks. */
+    const bool particle = draw->transient_mesh ||
+                          (instance_streams >= 4 && draw->binding_count <= instance_streams + 1 &&
+                           draw->uniform_count >= 5 && draw->uniform_count <= 10);
     const bool direct_uniforms = !particle && !(pokopia_debug_flags & (1u << 17));
     for (uint32_t i = 0; i < draw->uniform_count; ++i) {
         const PokopiaLiveDrawSpan *data = &draw->uniforms[i].data;
@@ -1405,12 +1407,23 @@ static VkResult generic_upload(const PokopiaVkAdapter *adapter, const DrawFuncti
         for (uint32_t i = 0; i < draw->uniform_count; ++i)
             if (work->uniform_bytes[i] && !work->uniform_buffers[i])
                 memcpy(base + work->uniform_offsets[i], draw->uniforms[i].data.data, work->uniform_bytes[i]);
-        for (uint32_t i = 0; i < draw->binding_count; ++i)
-            if (!work->stream_buffers[i])
+        /* Expanded meshes can be freed and allocated again at the same
+         * address before this batch ends. Their address is not a cache key. */
+        for (uint32_t i = 0; i < draw->binding_count; ++i) {
+            if (work->stream_buffers[i] || !draw->streams[i].bytes)
+                continue;
+            if (particle)
+                memcpy(base + work->stream_offsets[i], draw->streams[i].data, draw->streams[i].bytes);
+            else
                 work->stream_offsets[i] = generic_place(base, work->stream_offsets[i], draw->streams[i].data,
-                                                        draw->streams[i].bytes);
-        if (!work->index_buffer)
-            work->index_offset = generic_place(base, work->index_offset, draw->indices.data, draw->indices.bytes);
+                                                       draw->streams[i].bytes);
+        }
+        if (!work->index_buffer && draw->indices.bytes) {
+            if (particle)
+                memcpy(base + work->index_offset, draw->indices.data, draw->indices.bytes);
+            else
+                work->index_offset = generic_place(base, work->index_offset, draw->indices.data, draw->indices.bytes);
+        }
         if (!generic_shared.coherent) {
             const VkMappedMemoryRange range = {
                 .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = generic_shared.memory, .size = VK_WHOLE_SIZE,

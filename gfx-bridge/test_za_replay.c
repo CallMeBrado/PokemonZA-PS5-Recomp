@@ -426,6 +426,7 @@ static void test_particle_mesh(void)
     d.streams[0] = (PokopiaLiveDrawSpan){stream, sizeof stream};
     PokopiaGenericDraw out;
     assert(expand_particle_mesh(&d, &out, &data, false) && data);
+    assert(out.transient_mesh && !d.transient_mesh);
     assert(out.vertex_count == 3 && !out.index_count && !out.first_index && !out.base_vertex);
     assert(out.bindings[0].stride == 32 && out.streams[0].bytes == 96 && out.instance_count == 4);
     assert(data[0] == 53 && data[32] == 27 && data[64] == 53);

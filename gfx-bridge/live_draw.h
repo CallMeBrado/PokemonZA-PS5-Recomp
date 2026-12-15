@@ -128,6 +128,7 @@ typedef struct {
     uint32_t storage_count;
     PokopiaVkTexture *fragment_image; /* optional write target, set 3 binding 32 */
     bool float_storage_alias, alpha_to_coverage;
+    bool transient_mesh; /* Vertex data is only valid for the duration of this call. */
     PokopiaGenericTexture textures[POKOPIA_GENERIC_TEXTURES];
     uint32_t texture_count;
     VkVertexInputBindingDescription bindings[POKOPIA_GENERIC_STREAMS];

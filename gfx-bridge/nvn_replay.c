@@ -4140,6 +4140,7 @@ static bool expand_particle_mesh(const PokopiaGenericDraw *d, PokopiaGenericDraw
     }
     *data = vertices;
     *out = *d;
+    out->transient_mesh = true;
     out->bindings[0].stride = 32;
     out->streams[0] = (PokopiaLiveDrawSpan){vertices, d->index_count * 32};
     out->indices = (PokopiaLiveDrawSpan){0};
