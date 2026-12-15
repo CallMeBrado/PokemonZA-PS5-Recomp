@@ -6075,6 +6075,58 @@ static uint64_t replay_enqueue_item(int kind, void *object, const uint64_t *args
 }
 #endif
 
+#if defined(__PROSPERO__)
+#include "za_shader_io.h"
+
+static void write_shader_record(const ZaShaderRecord *item)
+{
+    const char *hash = item->hash;
+    if (!item->code_bytes) {
+        static FILE *file;
+        if (!file)
+            file = fopen("/data/pokemon-za/shaders-used.txt", "a");
+        if (file) {
+            fprintf(file, "%s\n", hash);
+            fflush(file);
+        }
+        return;
+    }
+    const unsigned stage = item->stage;
+    const uint32_t code_bytes = item->code_bytes, control_bytes = item->control_bytes;
+    const uint32_t program_bytes = item->program_bytes;
+    static const char *const stages[] = {"vertex", "fragment", "geometry", "tess_control", "tess_evaluation",
+                                         "compute"};
+    mkdir("/data/pokemon-za/debug/missing", 0777);
+    char path[256];
+    snprintf(path, sizeof path, "/data/pokemon-za/debug/missing/code_%s.bin", hash);
+    FILE *file = fopen(path, "wb");
+    if (!file)
+        return;
+    const bool code_ok = fwrite(item->data, 1, code_bytes, file) == code_bytes;
+    if (fclose(file) || !code_ok)
+        return;
+    snprintf(path, sizeof path, "/data/pokemon-za/debug/missing/ctrl_%s.bin", hash);
+    file = fopen(path, "wb");
+    if (!file)
+        return;
+    const bool ctrl_ok = fwrite(item->data + code_bytes, 1, control_bytes, file) == control_bytes;
+    if (fclose(file) || !ctrl_ok)
+        return;
+    const bool fresh = access("/data/pokemon-za/debug/missing/manifest.tsv", F_OK) != 0;
+    file = fopen("/data/pokemon-za/debug/missing/manifest.tsv", "a");
+    if (!file)
+        return;
+    if (fresh)
+        fputs("id\tstage\tcode_off\tcode_size\tctrl_off\tctrl_size\tprogram_start\tprogram_bytes\tconst_off\tconst_size\t"
+              "code_sha1_16\tcode_file\tctrl_file\n", file);
+    fprintf(file, "run_%s\t%s\t0x0\t%#x\t0x0\t%#x\t0x0\t%#x\t%#x\t%#x\t%s\tcode_%s.bin\tctrl_%s.bin\n", hash,
+            stages[stage], code_bytes, control_bytes, program_bytes, item->constants_offset,
+            item->constants_bytes, hash, hash, hash);
+    fclose(file);
+    fprintf(probe_log, "Saved missing %s shader %s for translation\n", stages[stage], hash);
+    fflush(probe_log);
+}
+
 /* R88: blocks of shaders the translated cache lacks, saved in the translation
  * harness's corpus layout (manifest.tsv, code_<hash>.bin, ctrl_<hash>.bin) under
  * debug/missing, once each. */
@@ -6087,7 +6139,6 @@ static void save_missing_shader(const NvnFrontShaderData *shader, const char *ha
             return;
     if (saved_count == 4096 || !shader->code || !shader->control || strlen(hash) != 16)
         return;
-    snprintf(saved[saved_count++], sizeof saved[0], "%s", hash);
     const uint8_t *control = shader->control;
     uint32_t control_bytes, program_bytes;
     memcpy(&control_bytes, control + 0x30, 4);
@@ -6114,38 +6165,16 @@ static void save_missing_shader(const NvnFrontShaderData *shader, const char *ha
     }
     if (control_bytes < (version == 1 ? 0x20u : NVN_SHADER_CONTROL_PREFIX_BYTES) || control_bytes > 0x10000)
         return;
-    static const char *const stages[] = {"vertex", "fragment", "geometry", "tess_control", "tess_evaluation",
-                                         "compute"};
     const unsigned stage = (unsigned)shader->parsed.stage;
-    if (stage >= sizeof stages / sizeof stages[0])
+    if (stage >= 6)
         return;
-    mkdir("/data/pokemon-za/debug/missing", 0777);
-    char path[256];
-    snprintf(path, sizeof path, "/data/pokemon-za/debug/missing/code_%s.bin", hash);
-    FILE *file = fopen(path, "wb");
-    if (!file)
-        return;
-    fwrite(shader->code, 1, shader->parsed.code_bytes, file);
-    fclose(file);
-    snprintf(path, sizeof path, "/data/pokemon-za/debug/missing/ctrl_%s.bin", hash);
-    file = fopen(path, "wb");
-    if (!file)
-        return;
-    fwrite(control, 1, control_bytes, file);
-    fclose(file);
-    const bool fresh = access("/data/pokemon-za/debug/missing/manifest.tsv", F_OK) != 0;
-    file = fopen("/data/pokemon-za/debug/missing/manifest.tsv", "a");
-    if (!file)
-        return;
-    if (fresh)
-        fputs("id\tstage\tcode_off\tcode_size\tctrl_off\tctrl_size\tprogram_start\tprogram_bytes\tconst_off\tconst_size\t"
-              "code_sha1_16\tcode_file\tctrl_file\n", file);
-    fprintf(file, "run_%s\t%s\t0x0\t%#x\t0x0\t%#x\t0x0\t%#x\t%#x\t%#x\t%s\tcode_%s.bin\tctrl_%s.bin\n", hash,
-            stages[stage], shader->parsed.code_bytes, control_bytes, program_bytes, shader->parsed.constants_offset,
-            shader->parsed.constants_bytes, hash, hash, hash);
-    fclose(file);
-    fprintf(probe_log, "Saved missing %s shader %s for translation\n", stages[stage], hash);
-    fflush(probe_log);
+    const ZaShaderRecord record = {
+        .stage = stage, .code_bytes = shader->parsed.code_bytes, .control_bytes = control_bytes,
+        .program_bytes = program_bytes, .constants_offset = shader->parsed.constants_offset,
+        .constants_bytes = shader->parsed.constants_bytes
+    };
+    if (queue_shader_record(&record, hash, shader->code, control))
+        memcpy(saved[saved_count++], hash, 17);
 }
 
 /* Every shader the game links, once each, appended to shaders-used.txt: played on a
@@ -6156,7 +6185,6 @@ static void note_used_shader(const char *hash)
     enum { SLOTS = 1 << 16 };
     static uint64_t *seen;
     static unsigned count;
-    static FILE *file;
     char *end;
     const uint64_t key = strtoull(hash, &end, 16);
     if (strlen(hash) != 16 || *end || !key || count >= SLOTS / 2)
@@ -6169,13 +6197,9 @@ static void note_used_shader(const char *hash)
             return;
     seen[at] = key;
     ++count;
-    if (!file)
-        file = fopen("/data/pokemon-za/shaders-used.txt", "a");
-    if (file) {
-        fprintf(file, "%s\n", hash);
-        fflush(file);
-    }
+    queue_shader_record(&(ZaShaderRecord){0}, hash, NULL, NULL);
 }
+#endif
 
 /* R87: RGBA8 texel buffers standing in for 2D placeholders bound as buffer
  * textures (one per size, refreshed from the placeholder's bytes per submit). */
