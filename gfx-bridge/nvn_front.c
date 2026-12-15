@@ -189,6 +189,7 @@ typedef struct Pool {
 
 typedef struct {
     const Pool *pool;
+    uint64_t device, storage; /* Immutable sort keys. Avoid chasing pools on every probe. */
     uint64_t max_end; /* Largest pool end up to this entry on the same device. */
 } PoolIndexEntry;
 
@@ -713,8 +714,8 @@ static size_t pool_upper_bound(const NvnFront *front, uint64_t device, uint64_t 
     size_t lo = 0, hi = front->pool_index_count;
     while (lo < hi) {
         const size_t mid = lo + (hi - lo) / 2;
-        const NvnFrontPoolConfig *config = &front->pool_index[mid].pool->config;
-        if (config->device < device || (config->device == device && config->storage <= address))
+        const PoolIndexEntry *entry = &front->pool_index[mid];
+        if (entry->device < device || (entry->device == device && entry->storage <= address))
             lo = mid + 1;
         else
             hi = mid;
@@ -754,7 +755,9 @@ static void index_pool(NvnFront *front, const Pool *pool)
     const size_t at = pool_upper_bound(front, pool->config.device, pool->config.storage);
     PoolIndexEntry *entries = front->pool_index;
     memmove(entries + at + 1, entries + at, (front->pool_index_count - at) * sizeof *entries);
-    entries[at].pool = pool;
+    entries[at] = (PoolIndexEntry){
+        .pool = pool, .device = pool->config.device, .storage = pool->config.storage,
+    };
     ++front->pool_index_count;
     refresh_pool_ends(front, at);
 }
@@ -3011,10 +3014,9 @@ bool nvn_front_resolve_pool(const NvnFront *front, uint64_t device_address, uint
         size_t i = pool_upper_bound(front, device_address, buffer_address);
         while (i) {
             const PoolIndexEntry *entry = &front->pool_index[--i];
-            const NvnFrontPoolConfig *config = &entry->pool->config;
-            if (config->device != device_address || entry->max_end < end)
+            if (entry->device != device_address || entry->max_end < end)
                 break;
-            if (config->storage + config->size < end)
+            if (entry->storage + entry->pool->config.size < end)
                 continue;
             if (match)
                 return false;
