@@ -443,7 +443,13 @@ static void save_compute_bindings(ComputeBindings *saved, const PassState *pass,
     memcpy(saved->textures, pass->textures[stage], sizeof saved->textures);
 }
 
+typedef struct {
+    size_t remaining, reuse, scene;
+    uint64_t age;
+} ListTrim;
+
 struct NvnReplay {
+    ListTrim trim;
     ComputeBindings executed_compute;
     XfbProbe xfb_history[XFB_HISTORY];
     XfbMatch xfb_samples[XFB_SAMPLES];
@@ -662,34 +668,37 @@ static bool retain_frequent_list(const RecordedList *list, uint64_t next_handle)
            handle_sequence(next_handle) - handle_sequence(list->handle) <= (UINT64_C(1) << 23);
 }
 
-/* Z-A: evicts from the oldest end of the chain until at most keep_count lists and keep_bytes bytes remain.
- * A list used recently (or pinned) goes back to the head instead, so the chain stays in rough LRU order and a
- * trim only touches what it frees. Sorting all ~150k lists each time cost ~0.9 s per trim. */
-static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
+/* One sweep of the tail, split across EndRecording calls. Keep the
+ * retention allowances for the entire sweep, including pinned entries.
+ * A newly added list never extends an in-progress sweep. */
+static ListTrim begin_list_trim(const NvnReplay *replay, size_t target)
 {
-    const uint64_t age = replay->list_count / 4 + 1;
-    /* Long-lived state setters are made before the first submit, or once
-     * while a scene loads. They are used by many more lists than the one-off
-     * frame batches. Give them a bounded second chance on budget trims only. */
-    size_t reserve = keep_bytes == SIZE_MAX ? 0 : keep_bytes / 3;
-    /* Give loaded scenery an independent allowance within the same cache.
-     * The allocator's emergency trim ignores both allowances. */
-    size_t scene_reserve = keep_bytes == SIZE_MAX ? 0 : keep_bytes / 4;
-    size_t moved = 0;
-    while (replay->tail && replay->list_count > LIST_CACHE_KEEP &&
-           (replay->list_count > keep_count || replay->list_bytes > keep_bytes) && moved < replay->list_count) {
+    return (ListTrim){
+        .remaining = replay->list_count,
+        .age = replay->list_count / 4 + 1,
+        .reuse = target / 3,
+        .scene = target / 4,
+    };
+}
+
+static void evict_lists(NvnReplay *replay, ListTrim *trim, size_t keep_count, size_t keep_bytes, size_t visits)
+{
+    while (replay->tail && replay->list_count > LIST_CACHE_KEEP && visits && trim->remaining &&
+           (replay->list_count > keep_count || replay->list_bytes > keep_bytes)) {
+        --visits;
+        --trim->remaining;
         RecordedList *list = replay->tail;
         const uint64_t idle = replay->use_clock - list->last_use;
-        const bool scene = list->handle && list->scene_list && list->bytes <= scene_reserve;
+        const bool scene = list->handle && list->scene_list && list->bytes <= trim->scene;
         if (scene)
-            scene_reserve -= list->bytes;
-        const bool reuse = !scene && list->handle && list->bytes <= reserve &&
+            trim->scene -= list->bytes;
+        const bool reuse = !scene && list->handle && list->bytes <= trim->reuse &&
             (list->handle < replay->bootstrap_end || retain_small_list(list, replay->next_handle) ||
              (list->uses >= 2 && idle < (UINT64_C(1) << 23)) ||
              retain_frequent_list(list, replay->next_handle));
         if (reuse)
-            reserve -= list->bytes;
-        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < age || scene || reuse) {
+            trim->reuse -= list->bytes;
+        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < trim->age || scene || reuse) {
             if (list == replay->lists)
                 break;
             /* unlink from the tail, relink at the head */
@@ -700,7 +709,6 @@ static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
             list->pprev = &replay->lists;
             replay->lists->pprev = &list->next;
             replay->lists = list;
-            ++moved;
             continue;
         }
         mark_retired(replay, list->handle, list->count ? RETIRED_OPS : RETIRED_EMPTY);
@@ -709,25 +717,43 @@ static void evict_lists(NvnReplay *replay, size_t keep_count, size_t keep_bytes)
     }
 }
 
-/* R65: out of host heap. Drop the least recently submitted half of the lists
- * (keeping the newest LIST_CACHE_KEEP) so the allocation can be retried. */
+/* A failed allocation still needs immediate reclamation. */
 static void evict_lists_for_heap(NvnReplay *replay)
 {
-    evict_lists(replay, replay->list_count / 2, SIZE_MAX);
+    ListTrim emergency = begin_list_trim(replay, 0);
+    replay->trim.remaining = 0;
+    evict_lists(replay, &emergency, replay->list_count / 2, SIZE_MAX, SIZE_MAX);
 }
 
 extern FILE *nvn_replay_error_log;
 
-/* Leave one eighth of the list budget free after a trim. */
+/* Previously the first recording over 192 MiB freed 24 MiB while every
+ * other encoder waited. Start earlier, amortizing the scan over the next
+ * recordings. A large burst can still trigger immediate reclamation. */
+enum {
+    LIST_TRIM_START = LIST_CACHE_BYTES - (8u << 20),
+    LIST_TRIM_TARGET = LIST_CACHE_BYTES - (16u << 20),
+    LIST_TRIM_VISITS = 12,
+};
+
 static void trim_lists(NvnReplay *replay)
 {
-    if (replay->list_bytes <= LIST_CACHE_BYTES)
-        return;
+    if (!replay->trim.remaining) {
+        if (replay->list_bytes <= LIST_TRIM_START)
+            return;
+        replay->trim = begin_list_trim(replay, LIST_TRIM_TARGET);
+    }
+    const bool pressure = replay->list_bytes > LIST_CACHE_BYTES;
     struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (pressure)
+        clock_gettime(CLOCK_MONOTONIC, &t0);
     const size_t before = replay->list_count;
     const uint64_t evicted_before = nvn_replay_lists_evicted;
-    evict_lists(replay, SIZE_MAX, LIST_CACHE_BYTES / 8 * 7);
+    evict_lists(replay, &replay->trim, SIZE_MAX, LIST_TRIM_TARGET, pressure ? SIZE_MAX : LIST_TRIM_VISITS);
+    if (replay->list_bytes <= LIST_TRIM_TARGET || replay->list_count <= LIST_CACHE_KEEP)
+        replay->trim.remaining = 0;
+    if (!pressure)
+        return;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     static unsigned logged;

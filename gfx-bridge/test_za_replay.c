@@ -422,6 +422,56 @@ static void test_particle_mesh(void)
     assert(expand_particle_mesh(&d, &out, &data) && !data);
 }
 
+static void test_incremental_trim(void)
+{
+    NvnReplay *r = calloc(1, sizeof *r);
+    assert(r);
+    r->use_clock = 100000;
+    r->next_handle = FIRST_LIST_HANDLE + 8 * 380;
+    /* Account for the stream sizes without allocating 190 MiB of data. */
+    for (unsigned i = 0; i < 380; ++i) {
+        RecordedList *p = calloc(1, sizeof *p);
+        assert(p);
+        p->handle = FIRST_LIST_HANDLE + 8 * i;
+        p->bytes = 512u << 10;
+        p->operations = (uint8_t *)(p + 1);
+        p->pinned = i == 0;
+        p->scene_list = i == 1;
+        p->next = r->lists;
+        if (r->lists)
+            r->lists->pprev = &p->next;
+        else
+            r->tail = p;
+        p->pprev = &r->lists;
+        r->lists = p;
+        RecordedList **bucket = handle_bucket(r, p->handle);
+        p->hash_next = *bucket;
+        *bucket = p;
+        ++r->list_count;
+        r->list_bytes += p->bytes;
+    }
+    trim_lists(r);
+    assert(r->list_count == 380 - LIST_TRIM_VISITS + 2);
+    assert(r->trim.remaining == 380 - LIST_TRIM_VISITS);
+    const size_t scene = r->trim.scene;
+    assert(scene == LIST_TRIM_TARGET / 4 - (512u << 10));
+    trim_lists(r);
+    assert(r->trim.scene == scene);
+    assert(find_list(r, FIRST_LIST_HANDLE) && find_list(r, FIRST_LIST_HANDLE + 8));
+    assert(!find_list(r, FIRST_LIST_HANDLE + 16));
+    trim_lists(r);
+    assert(!r->trim.remaining && r->list_bytes == LIST_TRIM_TARGET);
+    r->list_bytes += 20u << 20;
+    trim_lists(r);
+    assert(r->list_bytes == LIST_TRIM_TARGET && !r->trim.remaining);
+    size_t before = r->list_count;
+    evict_lists_for_heap(r);
+    assert(r->list_count == before / 2 && find_list(r, FIRST_LIST_HANDLE));
+    while (r->lists)
+        remove_list(r, &r->lists);
+    free(r);
+}
+
 static void test_scene_lists(void)
 {
     NvnReplay *replay = calloc(1, sizeof *replay);
@@ -567,6 +617,7 @@ int main(void)
 {
     test_storage_outputs();
     test_compute_submit();
+    test_incremental_trim();
     test_scene_lists();
     test_delayed_second_call();
     test_particle_depth();
