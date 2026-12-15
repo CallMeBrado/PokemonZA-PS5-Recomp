@@ -536,6 +536,28 @@ static void test_particle_mesh(void)
     assert(expand_particle_mesh(&d, &out, &data, true) && !data);
 }
 
+static RecordedList *add_trim_list(NvnReplay *r, unsigned i, size_t bytes)
+{
+    RecordedList *p = calloc(1, sizeof *p);
+    assert(p);
+    p->handle = FIRST_LIST_HANDLE + 8 * i;
+    p->bytes = bytes;
+    p->operations = (uint8_t *)(p + 1);
+    p->next = r->lists;
+    if (r->lists)
+        r->lists->pprev = &p->next;
+    else
+        r->tail = p;
+    p->pprev = &r->lists;
+    r->lists = p;
+    RecordedList **bucket = handle_bucket(r, p->handle);
+    p->hash_next = *bucket;
+    *bucket = p;
+    ++r->list_count;
+    r->list_bytes += p->bytes;
+    return p;
+}
+
 static void test_incremental_trim(void)
 {
     NvnReplay *r = calloc(1, sizeof *r);
@@ -544,25 +566,9 @@ static void test_incremental_trim(void)
     r->next_handle = FIRST_LIST_HANDLE + 8 * 380;
     /* Account for the stream sizes without allocating 190 MiB of data. */
     for (unsigned i = 0; i < 380; ++i) {
-        RecordedList *p = calloc(1, sizeof *p);
-        assert(p);
-        p->handle = FIRST_LIST_HANDLE + 8 * i;
-        p->bytes = 512u << 10;
-        p->operations = (uint8_t *)(p + 1);
+        RecordedList *p = add_trim_list(r, i, 512u << 10);
         p->pinned = i == 0;
         p->scene_list = i == 1;
-        p->next = r->lists;
-        if (r->lists)
-            r->lists->pprev = &p->next;
-        else
-            r->tail = p;
-        p->pprev = &r->lists;
-        r->lists = p;
-        RecordedList **bucket = handle_bucket(r, p->handle);
-        p->hash_next = *bucket;
-        *bucket = p;
-        ++r->list_count;
-        r->list_bytes += p->bytes;
     }
     trim_lists(r);
     assert(r->list_count == 380 - LIST_TRIM_VISITS + 2);
@@ -581,6 +587,39 @@ static void test_incremental_trim(void)
     size_t before = r->list_count;
     evict_lists_for_heap(r);
     assert(r->list_count == before / 2 && find_list(r, FIRST_LIST_HANDLE));
+    while (r->lists)
+        remove_list(r, &r->lists);
+    free(r);
+}
+
+static void test_late_skinning_lists(void)
+{
+    NvnReplay *r = calloc(1, sizeof *r);
+    assert(r);
+    r->use_clock = 2000000;
+    r->next_handle = FIRST_LIST_HANDLE + 8 * 1951286;
+    /* The first ten writers were recorded at load and first called when
+     * the runner changed detail level. Give the sweep room for exactly
+     * that set. A second set must not bypass the cache limit. */
+    for (unsigned i = 0; i < 90; ++i) {
+        RecordedList *p = add_trim_list(r, i, 512);
+        p->count = 1;
+        p->feedback_list = i < 20 || i == 30;
+    }
+    const size_t target = 32 * 10 * 512;
+    ListTrim trim = begin_list_trim(r, target);
+    assert(trim.feedback + trim.reuse == target / 3);
+    evict_lists(r, &trim, 70, SIZE_MAX, 6);
+    assert(trim.feedback == 4 * 512 && r->list_count == 90);
+    evict_lists(r, &trim, 70, SIZE_MAX, SIZE_MAX);
+    assert(!trim.feedback && r->list_count == 70);
+    for (unsigned i = 0; i < 30; ++i)
+        assert(!!find_list(r, FIRST_LIST_HANDLE + 8 * i) == (i < 10));
+    /* Failed allocation can still reclaim the protected entries. */
+    ListTrim emergency = begin_list_trim(r, 0);
+    assert(!emergency.feedback);
+    evict_lists(r, &emergency, 69, SIZE_MAX, 1);
+    assert(r->list_count == 69 && !find_list(r, FIRST_LIST_HANDLE + 8 * 30));
     while (r->lists)
         remove_list(r, &r->lists);
     free(r);
@@ -732,6 +771,7 @@ int main(void)
     test_storage_outputs();
     test_compute_submit();
     test_incremental_trim();
+    test_late_skinning_lists();
     test_scene_lists();
     test_delayed_second_call();
     test_particle_depth();

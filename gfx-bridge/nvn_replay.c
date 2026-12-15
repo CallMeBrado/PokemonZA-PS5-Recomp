@@ -226,6 +226,7 @@ typedef struct Recording {
     BufferRange xfb_outputs[4];
     uint64_t xfb_control;
     bool xfb_active, xfb_discard, xfb_written;
+    bool recorded_feedback; /* persists across BeginTransformFeedback calls */
     uint64_t encoder, device;
     uint64_t targets[COLOR_TARGETS];
     uint32_t depth_level, depth_layer;
@@ -286,7 +287,8 @@ typedef struct RecordedList {
     /* R65: owned stream handed over from the recording. */
     uint8_t *operations;
     uint16_t uses; /* references from other command lists, saturates at REUSE_THRESHOLD */
-    bool scene_list; /* recorded during a large burst between queue submits */
+    bool scene_list : 1; /* recorded during a large burst between queue submits */
+    bool feedback_list : 1; /* directly records skinning, not a flattened caller */
     bool aligned_draws; /* stream contains a native, unpacked Draw */
     unsigned pinned; /* R76: executing; never evicted or freed meanwhile */
     size_t capacity, used; /* allocated and initialized operation bytes */
@@ -444,7 +446,7 @@ static void save_compute_bindings(ComputeBindings *saved, const PassState *pass,
 }
 
 typedef struct {
-    size_t remaining, reuse, scene;
+    size_t remaining, reuse, scene, feedback;
     uint64_t age;
 } ListTrim;
 
@@ -676,7 +678,8 @@ static ListTrim begin_list_trim(const NvnReplay *replay, size_t target)
     return (ListTrim){
         .remaining = replay->list_count,
         .age = replay->list_count / 4 + 1,
-        .reuse = target / 3,
+        .reuse = target / 3 - target / 32,
+        .feedback = target / 32,
         .scene = target / 4,
     };
 }
@@ -689,16 +692,23 @@ static void evict_lists(NvnReplay *replay, ListTrim *trim, size_t keep_count, si
         --trim->remaining;
         RecordedList *list = replay->tail;
         const uint64_t idle = replay->use_clock - list->last_use;
-        const bool scene = list->handle && list->scene_list && list->bytes <= trim->scene;
+        /* A nearby character can first use a different set of skinning
+         * lists millions of handles after loading. Losing the writers
+         * leaves the mesh drawing its last pose. Reserve part of the
+         * reuse budget for these small lists, even before first use. */
+        const bool feedback = list->feedback_list && list->handle && list->bytes <= trim->feedback;
+        if (feedback)
+            trim->feedback -= list->bytes;
+        const bool scene = !feedback && list->handle && list->scene_list && list->bytes <= trim->scene;
         if (scene)
             trim->scene -= list->bytes;
-        const bool reuse = !scene && list->handle && list->bytes <= trim->reuse &&
+        const bool reuse = !feedback && !scene && list->handle && list->bytes <= trim->reuse &&
             (list->handle < replay->bootstrap_end || retain_small_list(list, replay->next_handle) ||
              (list->uses >= 2 && idle < (UINT64_C(1) << 23)) ||
              retain_frequent_list(list, replay->next_handle));
         if (reuse)
             trim->reuse -= list->bytes;
-        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < trim->age || scene || reuse) {
+        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < trim->age || feedback || scene || reuse) {
             if (list == replay->lists)
                 break;
             /* unlink from the tail, relink at the head */
@@ -2976,8 +2986,10 @@ static NvnFrontReplyKind record_feedback(NvnReplay *replay, Recording *r, uint32
     d->sampler_pool = r->sampler_pool;
     snapshot_draw_storage(replay, r, d);
     const NvnFrontReplyKind result = append_metered(replay, r, &operation, 16, 0);
-    if (result == NVN_FRONT_HANDLED)
+    if (result == NVN_FRONT_HANDLED) {
         r->xfb_written = true;
+        r->recorded_feedback = true;
+    }
     return result;
 unsupported:
     note_skip("feedback: unsupported input or output range");
@@ -5637,6 +5649,7 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     *list = (RecordedList){ .next = replay->lists, .device = recording->device,
         .handle = replay->next_handle, .count = recording->count, .bytes = bytes,
         .aligned_draws = recording->aligned_draws,
+        .feedback_list = recording->recorded_feedback && bytes <= 4096,
         .last_use = ++replay->use_clock, .operations = operations, .capacity = capacity, .used = recording->used };
     replay->list_bytes += bytes;
     ++replay->list_count;
