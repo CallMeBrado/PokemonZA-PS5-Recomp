@@ -608,7 +608,7 @@ static void test_late_skinning_lists(void)
     }
     const size_t target = 32 * 10 * 512;
     ListTrim trim = begin_list_trim(r, target);
-    assert(trim.feedback + trim.reuse == target / 3);
+    assert(trim.feedback + trim.meshes + trim.reuse == target / 3);
     evict_lists(r, &trim, 70, SIZE_MAX, 6);
     assert(trim.feedback == 4 * 512 && r->list_count == 90);
     evict_lists(r, &trim, 70, SIZE_MAX, SIZE_MAX);
@@ -620,6 +620,55 @@ static void test_late_skinning_lists(void)
     assert(!emergency.feedback);
     evict_lists(r, &emergency, 69, SIZE_MAX, 1);
     assert(r->list_count == 69 && !find_list(r, FIRST_LIST_HANDLE + 8 * 30));
+    while (r->lists)
+        remove_list(r, &r->lists);
+    free(r);
+}
+
+static void test_late_skinned_meshes(void)
+{
+    /* A 1,512-vertex mesh from the PS5 feedback trace. Different passes
+     * can bind different targets while sharing all three streams. */
+    Draw draw = {.attribute_count = 4, .state.index_count = 6000,
+        .streams = {{0x10000, 18144}, {0x20000, 6048}, {0x30000, 6048}},
+        .stream_info = {{.stride = 12}, {.stride = 4}, {.stride = 4}},
+        .attributes = {{34, 0, 0, true}, {105, 0, 1, true}, {0}, {105, 0, 2, true}}};
+    assert(skinned_mesh_draw(&draw));
+    draw.streams[2].size -= 4;
+    assert(!skinned_mesh_draw(&draw));
+    draw.streams[2].size += 4;
+    draw.stream_info[0].stride = 36;
+    assert(!skinned_mesh_draw(&draw));
+    draw.stream_info[0].stride = 12;
+    draw.stream_info[1].divisor = 1;
+    assert(!skinned_mesh_draw(&draw));
+    draw.stream_info[1].divisor = 0;
+    draw.attributes[3].enabled = false;
+    assert(!skinned_mesh_draw(&draw));
+    draw.attributes[3].enabled = true;
+    draw.indirect = 0x40000;
+    assert(!skinned_mesh_draw(&draw));
+    draw.indirect = 0;
+
+    NvnReplay *r = calloc(1, sizeof *r);
+    assert(r);
+    r->use_clock = 65000000;
+    r->next_handle = FIRST_LIST_HANDLE + 8 * 30185333;
+    /* At this age the general reuse heuristic has expired. A full
+     * reader allowance must leave space for the animation writers. */
+    for (unsigned i = 0; i < 110; ++i) {
+        RecordedList *p = add_trim_list(r, i, 768);
+        p->count = 2;
+        p->uses = i % 2 ? REUSE_THRESHOLD : 0;
+        p->skinned_mesh = i < 34 && skinned_mesh_draw(&draw);
+        p->feedback_list = i >= 34 && i < 44;
+    }
+    ListTrim trim = begin_list_trim(r, 32 * 33 * 768);
+    evict_lists(r, &trim, 100, SIZE_MAX, 33);
+    assert(!trim.meshes && trim.feedback == 33 * 768);
+    evict_lists(r, &trim, 100, SIZE_MAX, SIZE_MAX);
+    for (unsigned i = 0; i < 53; ++i)
+        assert(!!find_list(r, FIRST_LIST_HANDLE + 8 * i) == (i < 33 || (i >= 34 && i < 44)));
     while (r->lists)
         remove_list(r, &r->lists);
     free(r);
@@ -792,6 +841,7 @@ int main(void)
     test_compute_submit();
     test_incremental_trim();
     test_late_skinning_lists();
+    test_late_skinned_meshes();
     test_missing_list_report();
     test_scene_lists();
     test_delayed_second_call();

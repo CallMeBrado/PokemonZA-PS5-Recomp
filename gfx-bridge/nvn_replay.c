@@ -227,6 +227,7 @@ typedef struct Recording {
     uint64_t xfb_control;
     bool xfb_active, xfb_discard, xfb_written;
     bool recorded_feedback; /* persists across BeginTransformFeedback calls */
+    bool recorded_skinned_mesh;
     uint64_t encoder, device;
     uint64_t targets[COLOR_TARGETS];
     uint32_t depth_level, depth_layer;
@@ -289,6 +290,7 @@ typedef struct RecordedList {
     uint16_t uses; /* references from other command lists, saturates at REUSE_THRESHOLD */
     bool scene_list : 1; /* recorded during a large burst between queue submits */
     bool feedback_list : 1; /* directly records skinning, not a flattened caller */
+    bool skinned_mesh : 1; /* indexed draw consuming the three output streams */
     bool aligned_draws; /* stream contains a native, unpacked Draw */
     unsigned pinned; /* R76: executing; never evicted or freed meanwhile */
     size_t capacity, used; /* allocated and initialized operation bytes */
@@ -446,7 +448,7 @@ static void save_compute_bindings(ComputeBindings *saved, const PassState *pass,
 }
 
 typedef struct {
-    size_t remaining, reuse, scene, feedback;
+    size_t remaining, reuse, scene, feedback, meshes;
     uint64_t age;
 } ListTrim;
 
@@ -678,8 +680,9 @@ static ListTrim begin_list_trim(const NvnReplay *replay, size_t target)
     return (ListTrim){
         .remaining = replay->list_count,
         .age = replay->list_count / 4 + 1,
-        .reuse = target / 3 - target / 32,
+        .reuse = target / 3 - 2 * (target / 32),
         .feedback = target / 32,
+        .meshes = target / 32,
         .scene = target / 4,
     };
 }
@@ -696,19 +699,23 @@ static void evict_lists(NvnReplay *replay, ListTrim *trim, size_t keep_count, si
          * lists millions of handles after loading. Losing the writers
          * leaves the mesh drawing its last pose. Reserve part of the
          * reuse budget for these small lists, even before first use. */
-        const bool feedback = list->feedback_list && list->handle && list->bytes <= trim->feedback;
-        if (feedback)
-            trim->feedback -= list->bytes;
-        const bool scene = !feedback && list->handle && list->scene_list && list->bytes <= trim->scene;
+        /* Each pose feeds several passes. Keep their readers in a
+         * separate allowance so they cannot displace the pose writers. */
+        size_t *allowance = list->feedback_list ? &trim->feedback : &trim->meshes;
+        const bool character = (list->feedback_list || list->skinned_mesh) && list->handle &&
+                               list->bytes <= *allowance;
+        if (character)
+            *allowance -= list->bytes;
+        const bool scene = !character && list->handle && list->scene_list && list->bytes <= trim->scene;
         if (scene)
             trim->scene -= list->bytes;
-        const bool reuse = !feedback && !scene && list->handle && list->bytes <= trim->reuse &&
+        const bool reuse = !character && !scene && list->handle && list->bytes <= trim->reuse &&
             (list->handle < replay->bootstrap_end || retain_small_list(list, replay->next_handle) ||
              (list->uses >= 2 && idle < (UINT64_C(1) << 23)) ||
              retain_frequent_list(list, replay->next_handle));
         if (reuse)
             trim->reuse -= list->bytes;
-        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < trim->age || feedback || scene || reuse) {
+        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < trim->age || character || scene || reuse) {
             if (list == replay->lists)
                 break;
             /* unlink from the tail, relink at the head */
@@ -3006,6 +3013,26 @@ unsupported:
 static NvnFrontReplyKind record_draw_strict(NvnReplay *replay, const uint64_t x[32], bool indexed,
                                             bool base_vertex, bool instanced);
 
+/* Match the position, normal and tangent streams emitted by record_feedback.
+ * This is only a cache hint. Do not look up or read the guest buffers. */
+static bool skinned_mesh_draw(const Draw *draw)
+{
+    if (!draw->state.index_count || draw->indirect || draw->attribute_count < 4 ||
+        (draw->stream_info[0].stride & 0xfff) != 12)
+        return false;
+    const size_t bytes = draw->streams[1].size;
+    if (!bytes || (bytes & 3) || bytes > SIZE_MAX / 3 ||
+        draw->streams[0].size != 3 * bytes || draw->streams[2].size != bytes)
+        return false;
+    for (unsigned i = 0; i < 3; ++i) {
+        const NvnFrontVertexAttribInfo *a = &draw->attributes[i == 2 ? 3 : i];
+        if (!a->enabled || a->stream != i || a->offset || draw->stream_info[i].divisor ||
+            (i && (draw->stream_info[i].stride & 0xfff) != 4) || !feedback_range(draw->streams[i]))
+            return false;
+    }
+    return true;
+}
+
 /* R50: a draw whose state the bridge does not model is dropped, but the
  * guest's command memory is charged exactly as for a recorded draw. */
 /* R61: record a draw for the general path. It keeps the full binding state
@@ -3198,7 +3225,10 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     state->instance_count = instanced ? (uint32_t)x[7] : 1;
     state->first_instance = instanced ? (uint32_t)x[6] : 0;
     const size_t bytes = indirect ? 32 : !indexed ? 16 : !base_vertex ? 24 : (state->base_vertex ? 72 : 48);
-    return append_metered(replay, r, &operation, bytes, 0);
+    const NvnFrontReplyKind result = append_metered(replay, r, &operation, bytes, 0);
+    if (result == NVN_FRONT_HANDLED && !r->recorded_skinned_mesh && skinned_mesh_draw(draw))
+        r->recorded_skinned_mesh = true;
+    return result;
 }
 
 static NvnFrontReplyKind record_draw(NvnReplay *replay, const uint64_t x[32], bool indexed,
@@ -5657,6 +5687,7 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
         .handle = replay->next_handle, .count = recording->count, .bytes = bytes,
         .aligned_draws = recording->aligned_draws,
         .feedback_list = recording->recorded_feedback && bytes <= 4096,
+        .skinned_mesh = recording->recorded_skinned_mesh && bytes <= 4096,
         .last_use = ++replay->use_clock, .operations = operations, .capacity = capacity, .used = recording->used };
     replay->list_bytes += bytes;
     ++replay->list_count;
