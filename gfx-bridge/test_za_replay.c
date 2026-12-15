@@ -8,6 +8,39 @@
 
 static bool reject_charge;
 uint64_t (*pokopia_now_ns)(void);
+volatile unsigned pokopia_debug_flags;
+
+bool nvn_front_get_device_modes(NvnFront *front, uint64_t device, NvnFrontDeviceModes *modes)
+{
+    (void)front;
+    (void)device;
+    *modes = (NvnFrontDeviceModes){.window_origin = NVN_FRONT_WINDOW_ORIGIN_UPPER_LEFT,
+                                 .depth_mode = NVN_FRONT_DEPTH_NEAR_IS_ZERO};
+    return true;
+}
+
+/* Direct mesh recording needs neither shader tracing nor a feedback writer. */
+bool nvn_front_get_program(NvnFront *front, uint64_t address, NvnFrontProgramInfo *info)
+{
+    (void)front;
+    (void)address;
+    (void)info;
+    abort();
+}
+
+bool pokopia_vk_program_stage(const PokopiaVkProgram *program, NvnShaderStage stage, PokopiaVkProgramStage *info)
+{
+    (void)program;
+    (void)stage;
+    (void)info;
+    abort();
+}
+
+uint32_t nvn_guest_buffer_texel_bytes(uint32_t format)
+{
+    (void)format;
+    abort();
+}
 
 bool nvn_front_get_command_buffer(NvnFront *front, uint64_t address, NvnFrontCommandBufferInfo *out)
 {
@@ -674,6 +707,56 @@ static void test_late_skinned_meshes(void)
     free(r);
 }
 
+static void test_character_replay_after_trim(void)
+{
+    NvnReplay *r = calloc(1, sizeof *r);
+    assert(r);
+    r->config.read_guest = test_read_guest;
+    r->next_handle = FIRST_LIST_HANDLE;
+    /* Record eleven parts in three passes. Exercise the actual recorder
+     * and packed command stream, without assigning any retention flags. */
+    uint64_t handles[33];
+    for (unsigned i = 0; i < 33; ++i) {
+        assert(begin_recording(r, 1) == NVN_FRONT_HANDLED);
+        Recording *rec = r->recordings;
+        rec->program[0] = 1;
+        rec->program[1] = 2;
+        rec->raster_bound = 15;
+        rec->polygon_mode = 2;
+        rec->attribute_count = rec->stream_count = 4;
+        const unsigned stride[] = {12, 4, 4, 28};
+        const unsigned stream[] = {0, 1, 3, 2};
+        for (unsigned k = 0; k < 4; ++k) {
+            rec->streams[k].stride = stride[k];
+            rec->vertex[k] = (BufferRange){0x10000 + 0x10000 * k, (512 + i % 11) * stride[k]};
+            rec->attributes[k] = (NvnFrontVertexAttribInfo){k ? 105 : 34, 0, stream[k], true};
+        }
+        uint64_t x[32] = {1, 4, 1, 600 + 3 * i, 0x60000};
+        assert(record_draw_general(r, x, true, false, false, false) == NVN_FRONT_HANDLED);
+        assert(end_recording(r, x) == NVN_FRONT_HANDLED);
+        handles[i] = x[0];
+    }
+    /* Age the handles and force a normal sweep. Account for the bytes
+     * of large unrelated lists without allocating their contents. */
+    for (unsigned i = 33; i < 219; ++i)
+        add_trim_list(r, i, 1u << 20);
+    r->next_handle = FIRST_LIST_HANDLE + 8 * 30185333;
+    r->use_clock += 65000000;
+    do {
+        trim_lists(r);
+    } while (r->trim.remaining);
+    assert(r->list_bytes <= LIST_TRIM_TARGET);
+    for (unsigned i = 0; i < 242; ++i) {
+        uint64_t x[32] = {1, 33, (uintptr_t)handles};
+        assert(begin_recording(r, 1) == NVN_FRONT_HANDLED);
+        assert(call_commands(r, x, false) == NVN_FRONT_HANDLED);
+        assert(r->recordings->count == 33 && !r->recordings->recorded_skinned_mesh);
+        assert(end_recording(r, x) == NVN_FRONT_HANDLED);
+    }
+    assert(!missing_list_refs);
+    nvn_replay_destroy(r);
+}
+
 static void test_missing_list_report(void)
 {
     NvnReplay *r = calloc(1, sizeof *r);
@@ -842,6 +925,7 @@ int main(void)
     test_incremental_trim();
     test_late_skinning_lists();
     test_late_skinned_meshes();
+    test_character_replay_after_trim();
     test_missing_list_report();
     test_scene_lists();
     test_delayed_second_call();

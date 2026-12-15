@@ -259,9 +259,10 @@ call for one set came about 1.95 million command handles after recording.
 The cache had already evicted those commands. The character could move
 with a fixed pose while every draw still reported success.
 
-The replay cache now reserves 5.5 MiB of its existing reuse allowance for
-compact lists that directly record transform feedback. Normal expiration
-on handle finalization and emergency reclamation still apply. Look for
+The replay cache reserves 5.5 MiB of its existing reuse allowance for
+compact lists that directly record transform feedback and a separate
+5.5 MiB for the indexed passes that read the three output streams.
+Handle finalization and emergency reclamation still apply. Look for
 `missing_list_refs` in each graphics report. It counts missing references
 from calls and copies during that interval, separately from queue submits.
 
@@ -280,6 +281,14 @@ sample delivered 2,345 real frames in 40.093 seconds (58.49 fps) with
 zero generated frames. Five frames exceeded 33.4 ms and two exceeded
 50 ms. The longest was 75.4 ms. This sample used the animation fix
 with capture idle during attacks. Battle timing still varies.
+
+A later PS5 session logged 7,986 missing references during a close
+approach after roughly 22 minutes. Some handles were over 30 million
+recordings old. The standalone replay test models this with 11 parts,
+three passes and 242 frames. The exact pass breakdown is inferred.
+In a host comparison the previous cache discarded all 33 mesh lists,
+and the separate mesh allowance retained all 33. This checks command
+replay only. The long-session visibility fix still needs a PS5 retest.
 
 ## Other checks and limitations
 
