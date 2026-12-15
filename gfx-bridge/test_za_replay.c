@@ -310,6 +310,28 @@ static void test_stream_bounds(void)
     assert(!next_payload(&list, &pos, &kind, &size) && !pos);
 }
 
+static void test_single_layer_view(void)
+{
+    NvnFrontTextureDescriptorInfo desc = {.has_view = true,
+        .view = {0, 0, 1, 0, 0, 1, TARGET_2D_ARRAY, 0x3f, 73, 0, 0, 0, 1, 1, 1, 2}};
+    desc.texture.create_info.config = (NvnFrontTextureConfig){
+        .target = TARGET_2D, .depth = 1, .levels = 1, .format = 73};
+    NvnFrontTextureDescriptorInfo copy = desc;
+    normalize_single_layer_view(&copy, TARGET_2D_ARRAY);
+    assert(copy.view[6] == TARGET_2D);
+    copy.view[6] = TARGET_2D_ARRAY;
+    assert(!memcmp(copy.view, desc.view, sizeof desc.view));
+    normalize_single_layer_view(&copy, TARGET_CUBE);
+    assert(copy.view[6] == TARGET_2D_ARRAY);
+    copy.view[0] = 1;
+    normalize_single_layer_view(&copy, TARGET_2D_ARRAY);
+    assert(copy.view[6] == TARGET_2D_ARRAY);
+    copy.view[0] = 0;
+    copy.view[2] = 2;
+    normalize_single_layer_view(&copy, TARGET_2D_ARRAY);
+    assert(copy.view[6] == TARGET_2D_ARRAY);
+}
+
 static void test_sampled_aspects(void)
 {
     const VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -635,6 +657,7 @@ int main(void)
     test_bloom_inputs();
     test_cube_placeholder();
     test_narration_inputs();
+    test_single_layer_view();
     test_sampled_aspects();
     test_packed_lists();
     test_stream_bounds();

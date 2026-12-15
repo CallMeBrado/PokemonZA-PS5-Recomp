@@ -3451,6 +3451,20 @@ static bool draw_abi(const char *resources, unsigned stage, DrawAbi *abi)
     return true;
 }
 
+/* Battle effects request a one-layer array view of a 2D image. The shader
+ * determines which of the two compatible Vulkan view types is bound. Leave
+ * the mip, format, aspect and swizzle checks to the usual resolver. */
+static void normalize_single_layer_view(NvnFrontTextureDescriptorInfo *desc, uint32_t expected_target)
+{
+    const NvnFrontTextureConfig *cfg = &desc->texture.create_info.config;
+    if ((expected_target != TARGET_2D_ARRAY && expected_target != TARGET_2D) ||
+        cfg->target != TARGET_2D || cfg->depth != 1 || !desc->has_view ||
+        (desc->view[7] & 34u) != 34u || desc->view[6] != TARGET_2D_ARRAY ||
+        desc->view[0] || desc->view[1] || desc->view[2] != 1 || desc->view[3])
+        return;
+    desc->view[6] = TARGET_2D;
+}
+
 /* R66: swizzle_out (general draws only) accepts a component swizzle; the
  * pinned paths pass NULL and still require the identity. A view of the whole
  * mip chain is the same as no level selection. */
@@ -3916,6 +3930,8 @@ static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t r
         return false;
     }
     PokopiaLiveDrawSample sample = {0};
+    if (native->array_layers == 1)
+        normalize_single_layer_view(&desc, expected_target);
     if (!resolve_sampled_view(&desc, &sample, out->swizzle)) {
         uint16_t layer, layers;
         uint32_t format;
