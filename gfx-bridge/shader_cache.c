@@ -29,6 +29,7 @@ typedef struct {
 struct NvnShaderCache {
     char *directory;
     CacheRow *rows;
+    char *manifest; /* read-only packed index, shared by all rendering threads */
     size_t count;
     size_t stage_col, status_col, size_col, resources_col, pack_offset_col;
     size_t zbytes_col; /* R96: optional spv_zbytes, the zlib-compressed size in the pack (0: raw) */
@@ -288,6 +289,22 @@ static NvnShaderCacheStatus index_rows(NvnShaderCache *cache, FILE *file, char *
     for (size_t i = 1; i < cache->count; ++i)
         if (cache->rows[i - 1].key == cache->rows[i].key)
             return NVN_SHADER_CACHE_INVALID_CACHE;
+    /* Packed shader metadata is immutable until the cache is closed. Keep
+     * small manifests in memory to avoid opening and seeking results.tsv
+     * twice per shader (at link and first use) under the graphics lock.
+     * Larger packs and allocation failures retain the file-backed path. */
+    if (cache->pack_offset_col != SIZE_MAX && offset <= (16u << 20)) {
+        char *data = malloc((size_t)offset + 1);
+        if (data && !seek_file(file, 0, SEEK_SET) && fread(data, 1, offset, file) == offset) {
+            data[offset] = 0;
+            for (uint32_t i = 0; i < offset; ++i)
+                if (data[i] == '\n')
+                    data[i] = 0;
+            cache->manifest = data;
+        } else {
+            free(data);
+        }
+    }
     return NVN_SHADER_CACHE_OK;
 }
 
@@ -329,6 +346,7 @@ void nvn_shader_cache_close(NvnShaderCache *cache)
 {
     if (!cache)
         return;
+    free(cache->manifest);
     free(cache->rows);
     free(cache->directory);
     free(cache);
@@ -598,25 +616,33 @@ static NvnShaderCacheStatus lookup_shader(const NvnShaderCache *cache, uint64_t 
     if (!row)
         return NVN_SHADER_CACHE_MISSING;
 
-    FILE *file = open_cache_file(cache->directory, "results.tsv");
-    if (!file)
-        return NVN_SHADER_CACHE_IO;
-    char *line = malloc((size_t)row->length + 1);
-    if (!line) {
-        fclose(file);
-        return NVN_SHADER_CACHE_OUT_OF_MEMORY;
-    }
-    NvnShaderCacheStatus result;
-    ShaderRecord record;
-    if (seek_file(file, row->offset, SEEK_SET) != 0 || fread(line, 1, row->length, file) != row->length) {
-        result = ferror(file) ? NVN_SHADER_CACHE_IO : NVN_SHADER_CACHE_INVALID_CACHE;
+    char *scratch = NULL;
+    const char *line;
+    if (cache->manifest) {
+        line = cache->manifest + row->offset;
     } else {
-        line[row->length] = '\0';
-        uint64_t saved_key;
-        result = read_key(field_at(line, 0), &saved_key) && saved_key == key
-               ? parse_shader_record(cache, line, out->stage, &record) : NVN_SHADER_CACHE_INVALID_CACHE;
+        FILE *file = open_cache_file(cache->directory, "results.tsv");
+        if (!file)
+            return NVN_SHADER_CACHE_IO;
+        scratch = malloc((size_t)row->length + 1);
+        if (!scratch) {
+            fclose(file);
+            return NVN_SHADER_CACHE_OUT_OF_MEMORY;
+        }
+        if (seek_file(file, row->offset, SEEK_SET) != 0 || fread(scratch, 1, row->length, file) != row->length) {
+            const bool io_error = ferror(file);
+            fclose(file);
+            free(scratch);
+            return io_error ? NVN_SHADER_CACHE_IO : NVN_SHADER_CACHE_INVALID_CACHE;
+        }
+        fclose(file);
+        scratch[row->length] = 0;
+        line = scratch;
     }
-    fclose(file);
+    ShaderRecord record;
+    uint64_t saved_key;
+    NvnShaderCacheStatus result = read_key(field_at(line, 0), &saved_key) && saved_key == key
+        ? parse_shader_record(cache, line, out->stage, &record) : NVN_SHADER_CACHE_INVALID_CACHE;
 
     if (result == NVN_SHADER_CACHE_OK) {
         char *resources = malloc(record.resources.length + 1);
@@ -634,7 +660,7 @@ static NvnShaderCacheStatus lookup_shader(const NvnShaderCache *cache, uint64_t 
             }
         }
     }
-    free(line);
+    free(scratch);
     return result;
 }
 
