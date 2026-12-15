@@ -215,7 +215,9 @@ the second opponent in the night fight and completed the daytime fight.
 These tests used isolated profiles at 1080p, a 60 fps cap and no generated
 frames. Loading and screenshot capture are outside the measured windows.
 The logs showed zero failed draws, skipped replays or unsupported shaders
-during the windows below. This does not establish that all effects are correct.
+during the windows below. Those counters excluded missing secondary
+command lists, which affected the nighttime route. See the follow-up
+animation test below.
 
 | Test | Frames | Seconds | FPS | Longest frame | Over 50 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -247,6 +249,37 @@ changed between runs. A first turn or a new pipeline can still hitch.
 
 Urbain and the opposing trainers were visible in the captured close-ups.
 Intermittent disappearance or flashing at close range remains unverified.
+
+### Close-range running animation in the Battle Zone
+
+To reproduce on PS5, load the nighttime checkpoint, wait until about
+two minutes after launch and follow Urbain through the alley. The game
+records a set of skinning commands for each level of detail. The first
+call for one set came about 1.95 million command handles after recording.
+The cache had already evicted those commands. The character could move
+with a fixed pose while every draw still reported success.
+
+The replay cache now reserves 5.5 MiB of its existing reuse allowance for
+compact lists that directly record transform feedback. Normal expiration
+on handle finalization and emergency reclamation still apply. Look for
+`missing_list_refs` in each graphics report. It counts missing references
+from calls and copies during that interval, separately from queue submits.
+
+In a 480-frame trace before the change, ten skinning commands were
+missing for 82 consecutive frames. Repeating the approach with 0bd0c91
+gave 81 distinct pose inputs over 81 frames at the same detail level.
+All sampled mesh reads had matching writers. The five-second approach
+window delivered 300 real frames in 5.006 seconds with a longest frame
+of 24.7 ms. A separate capture showed the turn and alternating strides
+through the alley and archway. Capture and trace export stalls are
+excluded from these timing results.
+
+The follow-up run reached the second opponent without any logged
+command list misses during the approach or the battle. The attack
+sample delivered 2,345 real frames in 40.093 seconds (58.49 fps) with
+zero generated frames. Five frames exceeded 33.4 ms and two exceeded
+50 ms. The longest was 75.4 ms. This sample used the animation fix
+with capture idle during attacks. Battle timing still varies.
 
 ## Other checks and limitations
 
