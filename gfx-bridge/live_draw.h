@@ -63,7 +63,8 @@ VkResult pokopia_live_draw(PokopiaVkAdapter *adapter, const PokopiaLiveDraw *dra
  * recorded NVN state already converted to Vulkan terms. */
 enum {
     POKOPIA_GENERIC_UNIFORMS = 16, POKOPIA_GENERIC_TEXTURES = 40, /* R73: lit shaders bind up to 29 */
-    POKOPIA_GENERIC_STREAMS = 8, POKOPIA_GENERIC_ATTRIBUTES = 16,
+    /* The first battle binds all nine streams in a single instanced draw. */
+    POKOPIA_GENERIC_STREAMS = 9, POKOPIA_GENERIC_ATTRIBUTES = 16,
     POKOPIA_GENERIC_STORAGE = 32, /* 16 per graphics stage */
 };
 

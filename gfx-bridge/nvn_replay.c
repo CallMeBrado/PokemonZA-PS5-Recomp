@@ -54,7 +54,7 @@ enum { TEXTURE_SLOTS = 32, UNIFORM_BUFFERS = 16, COMPUTE_STORAGE_SLOTS = 16 };
 enum { STENCIL_VALUE_MASK, STENCIL_WRITE_MASK, STENCIL_REFERENCE, STENCIL_VALUE_COUNT };
 
 /* R61: what the general draw path keeps beyond the pinned path's snapshot. */
-enum { GENERIC_UNIFORM_SLOTS = 14,   /* Z-A: uniform slots up to 13 (c[16]) */ GENERIC_VERTEX_TEXTURES = TEXTURE_SLOTS, GENERIC_STREAM_SLOTS = 8, GENERIC_ATTRIBUTE_SLOTS = 16 };
+enum { GENERIC_UNIFORM_SLOTS = 14,   /* Z-A: uniform slots up to 13 (c[16]) */ GENERIC_VERTEX_TEXTURES = TEXTURE_SLOTS, GENERIC_STREAM_SLOTS = POKOPIA_GENERIC_STREAMS, GENERIC_ATTRIBUTE_SLOTS = POKOPIA_GENERIC_ATTRIBUTES };
 
 /* Only state values decoded by the front end, never guest pointers. A
  * zero mask is a real setter and must be distinguishable from no setter. */
@@ -3137,7 +3137,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         if (i >= GENERIC_ATTRIBUTE_SLOTS)
             { note_skip("general record: vertex attribute beyond 16"); return NVN_FRONT_BOUNDARY; }
         if (attribute->stream >= GENERIC_STREAM_SLOTS || attribute->stream >= r->stream_count)
-            { note_skip("general record: vertex attribute reads a stream beyond 8 or not set"); return NVN_FRONT_BOUNDARY; }
+            { note_skip("general record: vertex stream outside snapshot or not set"); return NVN_FRONT_BOUNDARY; }
         /* R65: divisor 1 is a per-instance stream; larger divisors need an extension. */
         if (r->streams[attribute->stream].divisor > 1)
             { note_skip("general record: instanced stream divisor above 1"); return NVN_FRONT_BOUNDARY; }

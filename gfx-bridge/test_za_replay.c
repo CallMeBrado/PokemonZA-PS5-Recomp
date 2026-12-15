@@ -64,6 +64,16 @@ static void test_recording_storage(void)
 static void test_draw_encoding(void)
 {
     Draw draw = {.generic = true, .target = 19, .target_count = 1, .color_write_masks = 15};
+    /* Battle transition. Attribute 10 consumes stream 8, with all lower
+     * streams enabled. Both binding metadata and ranges must round trip. */
+    _Static_assert(GENERIC_STREAM_SLOTS >= 9, "battle vertex streams");
+    draw.attribute_count = 11;
+    for (unsigned i = 0; i < 9; ++i) {
+        draw.streams[i] = (BufferRange){0x80000 + i * 4096, 4096};
+        draw.stream_info[i] = (NvnFrontVertexStreamInfo){.stride = 16, .divisor = i == 8};
+    }
+    for (unsigned i = 0; i < 11; ++i)
+        draw.attributes[i] = (NvnFrontVertexAttribInfo){.enabled = true, .stream = i < 3 ? 0 : i - 2};
     draw.uniforms[1][13] = (BufferRange){0x42000, 128};
     draw.indirect = 0x7b394b5a40;
     draw.index = (BufferRange){0x7b36626174, 2};
