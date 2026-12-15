@@ -1216,6 +1216,9 @@ enum { TARGET_2D = 1, TARGET_3D = 2, TARGET_2D_ARRAY = 4, TARGET_CUBE = 8, FORMA
 enum { SKIP_HASHES = 96 };
 typedef enum { SKIP_BIND, SKIP_RECORD, SKIP_RUN, SKIP_CLEAR, SKIP_COPY, SKIP_KINDS } SkipKind;
 static uint64_t skip_counts[SKIP_KINDS], skip_totals[SKIP_KINDS];
+/* A missing secondary list never reaches submit or draw replay. Count
+ * these references separately even when the reason table is full. */
+static uint64_t missing_list_refs;
 /* R53: short reason notes for skipped commands. R62: counted, and every
  * report prints the running total of each note that grew since the last one,
  * so the log shows which reasons are common rather than only that they occur. */
@@ -1305,14 +1308,17 @@ static void note_skipped_shader(unsigned stage, const char *hash)
 void nvn_replay_report_skips(FILE *log)
 {
     static const char *const kinds[] = {"bind", "record", "run", "clear", "copy"};
-    bool any = false;
+    if (!log)
+        return;
+    const uint64_t missing = __atomic_exchange_n(&missing_list_refs, 0, __ATOMIC_RELAXED);
+    bool any = missing != 0;
     for (size_t i = 0; i < skip_note_count; ++i)
         any = any || skip_note_counts[i] != skip_note_printed[i];
     for (unsigned i = 0; i < SKIP_KINDS; ++i)
         any = any || skip_counts[i];
     for (size_t i = 0; i < skip_hash_count; ++i)
         any = any || !skip_hashes[i].reported;
-    if (!any || !log)
+    if (!any)
         return;
     fputs("Graphics skipped", log);
     for (unsigned i = 0; i < SKIP_KINDS; ++i) {
@@ -1324,6 +1330,7 @@ void nvn_replay_report_skips(FILE *log)
     fprintf(log, " unsupported_shaders=%zu lists=%zu/%zuKiB evicted=%llu evicted_submits=%llu", skip_hash_count,
             nvn_replay_cached_lists, nvn_replay_cached_list_bytes / 1024,
             (unsigned long long)nvn_replay_lists_evicted, (unsigned long long)nvn_replay_evicted_submits);
+    fprintf(log, " missing_list_refs=%llu", (unsigned long long)missing);
     for (size_t i = 0; i < skip_hash_count; ++i) {
         if (!skip_hashes[i].reported) {
             fprintf(log, " new:%s/stage%u", skip_hashes[i].hash, skip_hashes[i].stage);
@@ -5725,6 +5732,7 @@ static void report_list_miss(NvnReplay *replay, uint64_t handle, bool copy, uint
         if (age < HANDLE_HISTORY)
             reason = (replay->retired_handles[(index % HANDLE_HISTORY) / 4] >> (2 * (index % 4))) & 3u;
     }
+    __atomic_add_fetch(&missing_list_refs, 1, __ATOMIC_RELAXED);
     note_skip(notes[reason]);
     if (age > replay->oldest_miss[reason])
         replay->oldest_miss[reason] = age;

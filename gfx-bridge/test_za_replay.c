@@ -625,6 +625,26 @@ static void test_late_skinning_lists(void)
     free(r);
 }
 
+static void test_missing_list_report(void)
+{
+    NvnReplay *r = calloc(1, sizeof *r);
+    FILE *log = tmpfile();
+    assert(r && log);
+    r->next_handle = FIRST_LIST_HANDLE + 8 * 1951286;
+    report_list_miss(r, FIRST_LIST_HANDLE, false, 0, 1);
+    report_list_miss(r, FIRST_LIST_HANDLE, true, 0, 1);
+    nvn_replay_report_skips(NULL);
+    nvn_replay_report_skips(log);
+    report_list_miss(r, FIRST_LIST_HANDLE, false, 0, 1);
+    nvn_replay_report_skips(log);
+    rewind(log);
+    char line[32768];
+    assert(fgets(line, sizeof line, log) && strstr(line, " missing_list_refs=2"));
+    assert(fgets(line, sizeof line, log) && strstr(line, " missing_list_refs=1"));
+    fclose(log);
+    free(r);
+}
+
 static void test_scene_lists(void)
 {
     NvnReplay *replay = calloc(1, sizeof *replay);
@@ -772,6 +792,7 @@ int main(void)
     test_compute_submit();
     test_incremental_trim();
     test_late_skinning_lists();
+    test_missing_list_report();
     test_scene_lists();
     test_delayed_second_call();
     test_particle_depth();
