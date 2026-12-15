@@ -5753,7 +5753,9 @@ static void rec_acquire(void)
         rec_thread.waited = stat_now_ns() - start;
     }
     atomic_store_explicit(&rec_owner_id, tag, memory_order_relaxed);
-    rec_thread.held_since = stat_now_ns();
+    /* The normal preset collects contention totals, but per-call hold
+     * diagnostics would read the clock twice inside every critical section. */
+    rec_thread.held_since = (pokopia_debug_flags & POKOPIA_DEBUG_NO_NVN_TIMING) ? 0 : stat_now_ns();
 }
 
 static void rec_release(void)
@@ -5776,7 +5778,7 @@ static void rec_lock(void)
 static void rec_unlock(void)
 {
     if (rec_thread.depth && --rec_thread.depth == 0) {
-        const uint64_t held = stat_now_ns() - rec_thread.held_since;
+        const uint64_t held = rec_thread.held_since ? stat_now_ns() - rec_thread.held_since : 0;
         static unsigned long_holds;
         if (held > UINT64_C(200000000) && long_holds < 30) {
             ++long_holds;
@@ -6288,10 +6290,12 @@ static bool dispatch_graphics(Ctx *context, uint64_t address)
         atomic_store_explicit(&host_stats->in_host, 1, memory_order_relaxed);
     }
 #endif
-    const uint64_t slow_start = stat_now_ns();   /* Z-A bring-up: NVN calls that block a frame */
     const bool handled = dispatch_graphics_inner(context, address);
-    {
-        const uint64_t slow_ns = stat_now_ns() - slow_start;
+    /* Use the same sample for the long-call diagnostic and the profile.
+     * No NVN dispatch timestamps when bit 15 disables per-call timing. */
+    const uint64_t elapsed = timed ? stat_now_ns() - start : 0;
+    if (timed) {
+        const uint64_t slow_ns = elapsed;
         static unsigned slow_logged;
         if (slow_ns > UINT64_C(200000000) && slow_logged < 60) {
             ++slow_logged;
@@ -6308,7 +6312,7 @@ static bool dispatch_graphics(Ctx *context, uint64_t address)
     }
 #endif
     if (handled && timed) {
-        const uint64_t ns = stat_now_ns() - start;
+        const uint64_t ns = elapsed;
         STAT_ADD(stat_nvn_calls, weight);
         STAT_ADD(stat_nvn_ns, ns * weight);
         stat_charge_name(ns, weight);
