@@ -927,6 +927,7 @@ typedef struct {
     atomic_int in_host, host_pc_ready;
     atomic_uint_fast64_t host_pc, host_caller, host_caller2, host_caller3; /* R76: first eboot return address when pc is in a system library */
     atomic_uint_fast64_t gfx_wait_ns, rec_wait_ns, gfx_hold_ns; /* R79: lock time by thread */
+    atomic_uint_fast64_t rec_wait_count;
     /* R96: hang watchdog. The guest graphics call in progress, the thread's
      * stack bounds, and a deep scan of its stack for return addresses. */
     atomic_uint_fast64_t op_addr;
@@ -939,7 +940,10 @@ static StatThread stat_threads[STAT_THREADS];
 static atomic_uint stat_thread_count;
 static _Thread_local StatThread *stat_thread;
 /* R96: which thread (StatThread id; 1 when it has none) holds each host lock. */
-static atomic_uint_fast64_t gfx_owner_id, rec_owner_id, kernel_owner_id;
+static atomic_uint_fast64_t gfx_owner_id, kernel_owner_id;
+/* The recording workers poll this tag while the other locks change. */
+_Alignas(64) static atomic_uint_fast64_t rec_owner_id;
+static atomic_uint_fast64_t untracked_rec_wait_ns, untracked_rec_wait_count;
 static atomic_int prof_hang_deep;
 static _Thread_local StatThread *lock_stats; /* R79: the replay worker's entry */
 static uint64_t lock_owner_tag(void)
@@ -1914,18 +1918,27 @@ static void report_stat_names(FILE *log, uint64_t window_ns)
                     pokopia_readback_slow);
             pokopia_present_ring_waits = pokopia_present_ring_wait_ns = pokopia_present_acquire_ns = 0;
             pokopia_readback_fast = pokopia_readback_slow = 0;
-            extern uint64_t rec_wait_ns, rec_wait_count;
+            /* Snapshot each worker once. The per-thread and total times
+             * cover the same waits, without a shared update per collision. */
+            uint64_t rec_ns = STAT_TAKE(untracked_rec_wait_ns), rec_count = STAT_TAKE(untracked_rec_wait_count);
+#if defined(__PROSPERO__)
+            const unsigned threads = atomic_load_explicit(&stat_thread_count, memory_order_acquire);
+            uint64_t waits[STAT_THREADS];
+            for (unsigned i = 0; i < threads && i < STAT_THREADS; ++i) {
+                waits[i] = STAT_TAKE(stat_threads[i].rec_wait_ns);
+                rec_ns += waits[i];
+                rec_count += STAT_TAKE(stat_threads[i].rec_wait_count);
+            }
+#endif
             fprintf(log, "Graphics lock waits=%" PRIu64 " ms=%.1f yields=%" PRIu64 " | recording lock waits=%" PRIu64
                          " ms=%.1f | by thread gfx_wait/rec_wait/gfx_hold ms",
                     gfx_wait_count, gfx_wait_ns * 1e-6, gfx_yields,
-                    __atomic_exchange_n(&rec_wait_count, 0, __ATOMIC_RELAXED),
-                    __atomic_exchange_n(&rec_wait_ns, 0, __ATOMIC_RELAXED) * 1e-6);
+                    rec_count, rec_ns * 1e-6);
             gfx_wait_ns = gfx_wait_count = gfx_yields = 0;
 #if defined(__PROSPERO__)
-            const unsigned threads = atomic_load_explicit(&stat_thread_count, memory_order_acquire);
             for (unsigned i = 0; i < threads && i < STAT_THREADS; ++i) {
                 StatThread *thread = &stat_threads[i];
-                const uint64_t gw = STAT_TAKE(thread->gfx_wait_ns), rw = STAT_TAKE(thread->rec_wait_ns),
+                const uint64_t gw = STAT_TAKE(thread->gfx_wait_ns), rw = waits[i],
                                gh = STAT_TAKE(thread->gfx_hold_ns);
                 if (gw + rw + gh >= UINT64_C(5000000))
                     fprintf(log, " t%" PRIu64 "=%.0f/%.0f/%.0f", (uint64_t)atomic_load(&thread->id), gw * 1e-6,
@@ -5712,7 +5725,6 @@ static _Thread_local struct {
     StatThread *entry;
     uint64_t held_since, waited;
 } rec_thread;
-uint64_t rec_wait_ns, rec_wait_count;
 static void rec_acquire(void)
 {
     if (!rec_thread.entry)
@@ -5750,10 +5762,9 @@ static void rec_release(void)
     pthread_mutex_unlock(&rec_mutex);
     const uint64_t waited = rec_thread.waited;
     if (waited) {
-        __atomic_add_fetch(&rec_wait_ns, waited, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&rec_wait_count, 1, __ATOMIC_RELAXED);
-        if (rec_thread.entry)
-            atomic_fetch_add_explicit(&rec_thread.entry->rec_wait_ns, waited, memory_order_relaxed);
+        StatThread *entry = rec_thread.entry;
+        atomic_fetch_add_explicit(entry ? &entry->rec_wait_ns : &untracked_rec_wait_ns, waited, memory_order_relaxed);
+        atomic_fetch_add_explicit(entry ? &entry->rec_wait_count : &untracked_rec_wait_count, 1, memory_order_relaxed);
     }
 }
 
