@@ -518,6 +518,7 @@ typedef struct {
     VkShaderModule module;
     char entry[256];
     bool module_shared; /* R78: owned by module_cache */
+    bool expandable_particle;
 } ProgramStage;
 
 struct PokopiaVkProgram {
@@ -556,6 +557,7 @@ static struct {
     VkDevice device;
     VkShaderModule module;
     char entry[256];
+    bool expandable_particle;
 } module_cache[MODULE_CACHE];
 
 static size_t module_slot(const char *hash, unsigned stage)
@@ -566,7 +568,8 @@ static size_t module_slot(const char *hash, unsigned stage)
     return (size_t)h & (MODULE_CACHE - 1);
 }
 
-static bool module_cached(VkDevice device, const char *hash, unsigned stage, VkShaderModule *module, char entry[256])
+static bool module_cached(VkDevice device, const char *hash, unsigned stage, VkShaderModule *module, char entry[256],
+                          bool *expandable_particle)
 {
     size_t slot = module_slot(hash, stage);
     for (unsigned probe = 0; probe < 16; ++probe, slot = (slot + 1) & (MODULE_CACHE - 1)) {
@@ -575,6 +578,7 @@ static bool module_cached(VkDevice device, const char *hash, unsigned stage, VkS
         if (module_cache[slot].device == device && module_cache[slot].stage == stage &&
             !strcmp(module_cache[slot].hash, hash)) {
             *module = module_cache[slot].module;
+            *expandable_particle = module_cache[slot].expandable_particle;
             memcpy(entry, module_cache[slot].entry, 256);
             return true;
         }
@@ -582,7 +586,8 @@ static bool module_cached(VkDevice device, const char *hash, unsigned stage, VkS
     return false;
 }
 
-static bool module_keep(VkDevice device, const char *hash, unsigned stage, VkShaderModule module, const char entry[256])
+static bool module_keep(VkDevice device, const char *hash, unsigned stage, VkShaderModule module, const char entry[256],
+                        bool expandable_particle)
 {
     size_t slot = module_slot(hash, stage);
     for (unsigned probe = 0; probe < 16; ++probe, slot = (slot + 1) & (MODULE_CACHE - 1))
@@ -590,6 +595,7 @@ static bool module_keep(VkDevice device, const char *hash, unsigned stage, VkSha
             snprintf(module_cache[slot].hash, sizeof module_cache[slot].hash, "%s", hash);
             module_cache[slot].stage = stage;
             module_cache[slot].device = device;
+            module_cache[slot].expandable_particle = expandable_particle;
             module_cache[slot].module = module;
             memcpy(module_cache[slot].entry, entry, 256);
             return true;
@@ -721,6 +727,40 @@ static uint32_t *spirv_default_w(const uint32_t *src, size_t count, unsigned loc
     return out;
 }
 
+/* These emitter layouts feed a short mesh plus per-instance streams. Expanding
+ * indices changes VertexIndex and BaseVertex. Inspect the module once, before
+ * sharing it across relinks. BuiltIns can decorate a variable or a member. */
+static bool particle_index_independent(const char *resources, const uint32_t *words, size_t count)
+{
+    if (!resources || (strcmp(resources, "cb1=s0b2 cb8=s0b9 cb9=s0b10 cb10=s0b11") &&
+                       strcmp(resources, "cb8=s0b9 cb9=s0b10 cb10=s0b11")) ||
+        !words || count <= 5 || words[0] != 0x07230203u)
+        return false;
+    enum { OP_FUNCTION = 54, OP_DECORATE = 71, OP_MEMBER_DECORATE = 72, BUILTIN = 11,
+           VERTEX_ID = 5, VERTEX_INDEX = 42, BASE_VERTEX = 4424 };
+    for (size_t i = 5; i < count;) {
+        unsigned n = words[i] >> 16, op = words[i] & 0xffffu;
+        if (!n || n > count - i)
+            return false;
+        if (op == OP_FUNCTION)
+            return true; /* All annotations precede functions. */
+        if (op == OP_DECORATE || op == OP_MEMBER_DECORATE) {
+            const unsigned d = op == OP_DECORATE ? 2 : 3;
+            if (n <= d)
+                return false;
+            if (words[i + d] == BUILTIN) {
+                if (n <= d + 1)
+                    return false;
+                const unsigned value = words[i + d + 1];
+                if (value == VERTEX_ID || value == VERTEX_INDEX || value == BASE_VERTEX)
+                    return false;
+            }
+        }
+        i += n;
+    }
+    return false;
+}
+
 bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShaderStage stage,
                                       PokopiaVkProgramModule *out)
 {
@@ -730,10 +770,12 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
     if (!pokopia_vk_program_require_stage(program, stage, &info))
         return false;
     ProgramStage *linked = (ProgramStage *)&program->stages[stage];
-    if (!linked->module && module_cached(program->device, linked->hash, stage, &linked->module, linked->entry))
+    if (!linked->module && module_cached(program->device, linked->hash, stage, &linked->module, linked->entry,
+                                          &linked->expandable_particle))
         linked->module_shared = true;
     if (linked->module) {
         out->module = linked->module;
+        out->expandable_particle = linked->expandable_particle;
         memcpy(out->entry, linked->entry, sizeof out->entry);
         out->cached = true;
         return true;
@@ -802,7 +844,11 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
     if (result == VK_SUCCESS) {
         linked->module = module;
         memcpy(linked->entry, cached.entry, sizeof linked->entry);
-        linked->module_shared = module_keep(program->device, linked->hash, stage, module, linked->entry);
+        linked->expandable_particle = stage == NVN_SHADER_VERTEX &&
+            particle_index_independent(linked->resources, cached.words, cached.word_count);
+        linked->module_shared = module_keep(program->device, linked->hash, stage, module, linked->entry,
+                                           linked->expandable_particle);
+        out->expandable_particle = linked->expandable_particle;
         out->module = module;
         memcpy(out->entry, cached.entry, sizeof out->entry);
         out->cached = true;

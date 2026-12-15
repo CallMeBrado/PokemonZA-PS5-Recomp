@@ -30,6 +30,7 @@ typedef struct {
     VkShaderModule module;
     char entry[256];
     bool cached; /* R67: owned by the program; release only forgets it */
+    bool expandable_particle; /* Mesh inputs independent of the original vertex indices. */
 } PokopiaVkProgramModule;
 
 PokopiaVkProgram *pokopia_vk_program_create(PokopiaVkAdapter *adapter);

@@ -4095,12 +4095,22 @@ volatile unsigned nvn_replay_world_draws;
  * stream plus separate per-instance data. These variants do not consume
  * VertexIndex. Expand its mesh stream in index order for the PS5 fetch
  * path and keep the per-instance bindings intact. */
-static bool expand_particle_mesh(const PokopiaGenericDraw *d, PokopiaGenericDraw *out, uint8_t **data)
+static bool expand_particle_mesh(const PokopiaGenericDraw *d, PokopiaGenericDraw *out, uint8_t **data,
+                                 bool expandable)
 {
     if (!d->index_count || !d->vertex_shader.hash)
         return true;
     const char *vs = d->vertex_shader.hash;
-    if (strcmp(vs, "3ce33b8eeb056ddc") && strcmp(vs, "972813ea03201cf3") &&
+    /* Other shaders can share the uniform layout. Restrict the generic
+     * path to the matching mesh followed by per-instance streams. */
+    if (expandable) {
+        expandable = d->binding_count >= 2 && !d->bindings[0].binding &&
+            d->bindings[0].inputRate == VK_VERTEX_INPUT_RATE_VERTEX &&
+            (d->bindings[0].stride == 20 || d->bindings[0].stride == 24);
+        for (unsigned i = 1; expandable && i < d->binding_count; ++i)
+            expandable = d->bindings[i].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+    }
+    if (!expandable && strcmp(vs, "3ce33b8eeb056ddc") && strcmp(vs, "972813ea03201cf3") &&
         strcmp(vs, "fc191c469c5461a8") && strcmp(vs, "413eefe35b70764f") &&
         strcmp(vs, "583233278c8fd69a") && strcmp(vs, "052cf9c6549b51a0"))
         return true;
@@ -4818,7 +4828,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
         select_storage_output(&draw);
     uint8_t *mesh = NULL;
     PokopiaGenericDraw expanded;
-    const bool drawn = ready && expand_particle_mesh(&draw, &expanded, &mesh) &&
+    const bool drawn = ready && expand_particle_mesh(&draw, &expanded, &mesh, modules[0].expandable_particle) &&
                        config->draw_generic(config->opaque, mesh ? &expanded : &draw);
     free(mesh);
     if (draw.feedback[0].data) {

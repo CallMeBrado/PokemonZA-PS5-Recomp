@@ -7,6 +7,29 @@
 #include <assert.h>
 #include "vk_program.c"
 
+static void test_particle_index_inputs(void)
+{
+    const char *inputs = "cb1=s0b2 cb8=s0b9 cb9=s0b10 cb10=s0b11";
+    uint32_t w[] = {
+        0x07230203, 0x10300, 0, 32, 0,
+        0x40047, 1, 11, 43,     /* InstanceIndex */
+        0x50048, 2, 0, 11, 0,   /* Position */
+        0x50036, 3, 4, 0, 5,
+    };
+    const size_t n = sizeof w / sizeof *w;
+    assert(particle_index_independent(inputs, w, n));
+    assert(particle_index_independent("cb8=s0b9 cb9=s0b10 cb10=s0b11", w, n));
+    assert(!particle_index_independent("cb1=s0b2", w, n));
+    assert(!particle_index_independent(inputs, w, n - 1));
+    w[8] = 42; /* VertexIndex */
+    assert(!particle_index_independent(inputs, w, n));
+    w[8] = 43;
+    w[13] = 4424; /* BaseVertex on a block member */
+    assert(!particle_index_independent(inputs, w, n));
+    w[9] = 0;
+    assert(!particle_index_independent(inputs, w, n));
+}
+
 static void test_instance_base(void)
 {
     uint32_t w[] = {
@@ -93,6 +116,7 @@ int main(void)
     test_visibility_masks();
     test_visibility();
     test_instance_base();
+    test_particle_index_inputs();
     /* Minimal instruction stream for the pass. Deliberately shuffled IDs
      * verify that the patch resolves types and storage. */
     uint32_t words[] = {

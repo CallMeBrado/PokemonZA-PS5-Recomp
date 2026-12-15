@@ -425,18 +425,18 @@ static void test_particle_mesh(void)
     d.bindings[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
     d.streams[0] = (PokopiaLiveDrawSpan){stream, sizeof stream};
     PokopiaGenericDraw out;
-    assert(expand_particle_mesh(&d, &out, &data) && data);
+    assert(expand_particle_mesh(&d, &out, &data, false) && data);
     assert(out.vertex_count == 3 && !out.index_count && !out.first_index && !out.base_vertex);
     assert(out.bindings[0].stride == 32 && out.streams[0].bytes == 96 && out.instance_count == 4);
     assert(data[0] == 53 && data[32] == 27 && data[64] == 53);
     free(data);
     data = NULL;
     d.base_vertex = 2;
-    assert(!expand_particle_mesh(&d, &out, &data) && !data);
+    assert(!expand_particle_mesh(&d, &out, &data, false) && !data);
     d.base_vertex = -1;
-    assert(!expand_particle_mesh(&d, &out, &data) && !data);
+    assert(!expand_particle_mesh(&d, &out, &data, false) && !data);
     d.first_index = UINT32_MAX;
-    assert(!expand_particle_mesh(&d, &out, &data) && !data);
+    assert(!expand_particle_mesh(&d, &out, &data, false) && !data);
     uint32_t wide[] = {1, 0, 1};
     uint8_t larger[48] = {0};
     larger[47] = 0x43;
@@ -446,12 +446,18 @@ static void test_particle_mesh(void)
     d.streams[0] = (PokopiaLiveDrawSpan){larger, sizeof larger};
     d.bindings[0].stride = 24;
     d.index_type = VK_INDEX_TYPE_UINT32;
-    assert(expand_particle_mesh(&d, &out, &data) && data);
+    assert(expand_particle_mesh(&d, &out, &data, false) && data);
     assert(data[23] == 0x43 && data[55] == 0 && data[87] == 0x43);
     free(data);
     data = NULL;
     d.vertex_shader.hash = "unrelated";
-    assert(expand_particle_mesh(&d, &out, &data) && !data);
+    assert(expand_particle_mesh(&d, &out, &data, false) && !data);
+    assert(expand_particle_mesh(&d, &out, &data, true) && data);
+    assert(out.vertex_count == 3 && !out.index_count && data[23] == 0x43);
+    free(data);
+    data = NULL;
+    d.bindings[1].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    assert(expand_particle_mesh(&d, &out, &data, true) && !data);
 }
 
 static void test_incremental_trim(void)
