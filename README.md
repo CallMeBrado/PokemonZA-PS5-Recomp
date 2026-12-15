@@ -19,7 +19,7 @@ shaders now use 32-lane subgroups on PS5, count each group once and reserve
 space for every visible instance. This fixed the gaps and flickering wall
 sections seen when turning the camera toward the posters.
 
-The tested local pack contains 15,595 translated shaders. A separate test
+The tested local pack contains 15,619 translated shaders. A separate test
 profile ran the opening through Prism Tower and into the daytime train scene.
 The station test used the regular save profile. The repository excludes the
 game, translated shaders, pipeline cache and saves.
@@ -68,7 +68,7 @@ pipeline cache and excluded loading and screenshots.
 On the same save, matching 1.2-second stick inputs produced nearly identical
 walking and camera-turn endpoints at 30 and 60 fps. There was a small
 difference in camera angle after turning back. These tests cover the station
-tutorial. Battle timing, cutscenes and physics elsewhere remain unverified at 60 fps.
+tutorial. See the city and battle tests below for measurements elsewhere.
 
 **30 fps.** With the restored geometry, 16 cycles of back-and-forth movement and camera
 turns on PS5 produced 5,710 presentations in 190.532 seconds (29.969 fps).
@@ -122,9 +122,9 @@ diagnostics. Each run included four pairs of turns and camera resets.
 | Camera turns after the broadcast | 1,643 | 30.048 s | 54.68 | 54.16–55.36 |
 | Repeated camera turns | 1,633 | 30.039 s | 54.36 | 52.80–55.32 |
 
-The city still falls short of a stable 60 fps. In the previous build
+These camera runs fell short of a stable 60 fps. In the previous build
 the stationary test averaged 45.01 fps and the 25-second camera test
-averaged 41.31 fps. The current camera runs averaged 54.52 fps combined.
+averaged 41.31 fps. The two camera runs averaged 54.52 fps combined.
 Twelve frame intervals exceeded 33.4 ms during the turns, with a maximum
 of 42.7 ms. The longest stationary frame took 26.2 ms.
 
@@ -170,6 +170,50 @@ cc -std=c11 -O2 horizon/test_hid_vibration.c horizon/hid.c horizon/cmif.c -o /tm
 /tmp/test_hid_vibration
 ```
 
+### Movement, battle effects and frame pacing
+
+All runs below used the native 60 fps cap, 1080p rendering and no generated
+frames. The 119.88 Hz display gives a target of 59.94 fps. The tests used
+separate profiles and excluded screenshot capture and initial loading.
+The two daylight routes cover four cycles of walking backward, turning
+the camera both ways, then walking forward. The same inputs were used
+in the nighttime test. These short tests do not cover the full city.
+
+| Test | Frames | Seconds | FPS | Longest frame | Over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Daylight plaza before incremental cleanup | 1,800 | 30.031 | 59.94 | 38.4 ms | 0 |
+| Daylight plaza after incremental cleanup | 1,800 | 30.032 | 59.94 | 38.3 ms | 0 |
+| Dialogue and battle transition | 3,591 | 60.075 | 59.78 | 75.8 ms | 2 |
+| First battle with repeated attack inputs | 2,349 | 40.072 | 58.62 | 60.8 ms | 2 |
+| Nighttime city movement | 1,800 | 30.028 | 59.94 | 49.2 ms | 0 |
+
+The renderer now spreads command list cleanup across recordings, caches
+the packed shader index and queues diagnostic file writes outside the
+graphics lock. The highest five-second p99 on the daylight route fell
+from 25.02 to 21.17 ms. The mean frame rate stayed about the same.
+New pipelines and scene changes can still cause visible stalls.
+
+The PS5 can stage large reads from the read-only archive while other
+guest threads run. The final build reserves one 8 MiB buffer for reads
+of 256 KiB to 8 MiB. The battle run used a 128 KiB lower threshold.
+The guest mapping is checked again before copying. Save files keep
+their original synchronous path.
+
+The renderer now handles nine vertex streams and single-layer array
+views in the first battle. The level, name and HP were visible on PS5.
+Compatible indexed particles are expanded into aligned vertices when
+the shader does not require the original vertex index. The larger
+experimental pack still closed the game on a later batch of battle
+effects. The tested battle subset reached the post-fight conversation.
+There were 7,293 skipped replays due to missing shader stages during
+the timed attack inputs. Each repeated draw contributes to that total.
+
+The installed local pack retained the original 15,595 shaders and 24
+additions tested together. A trial with 14 more city translations ended
+while loading the night save. The tested night route skipped 16 draws
+per frame because program stages were unavailable. Its frame times
+do not represent the cost of rendering every effect.
+
 ## Other checks and limitations
 
 The station exit glow now uses an opacity of one for the missing vertex
@@ -184,7 +228,7 @@ The Opus service now releases decoder slots when the game sends a short
 domain close request. A host test exercised 1,024 decoder lifetimes across
 two sessions sharing the same domain.
 
-The latest launch still logged two skipped draw replays and six skipped
+The station launch logged two skipped draw replays and six skipped
 clears before station gameplay. An earlier build stopped presenting frames
 in one station test. A mutex timeout race was reproduced and fixed
 separately. The cause of that earlier stall is unconfirmed.
