@@ -2761,6 +2761,14 @@ static bool snapshot_stencil(const Recording *r, unsigned face, VkStencilOpState
     return true;
 }
 
+/* Comparing every input binding with 128 writer ranges is only useful
+ * during a trace. This gate never controls recording or playback of the
+ * actual feedback commands. Bit 28 is the loader's frame trace switch. */
+static inline bool trace_xfb_ranges(void)
+{
+    return nvn_replay_trace_submits > 0 || (pokopia_debug_flags & (1u << 28));
+}
+
 /* Correlate intended outputs at record time with
  * vertex bindings on submitted draws. An overlap is evidence of resource use,
  * not proof of execution order or data content. Never inspect guest bytes. */
@@ -3043,7 +3051,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
                 r->textures[stage][slot] = replay->inherit.textures[stage][slot];
     if (indirect && (!indexed || !x[3] || !x[4] || (x[4] & 3) || r->xfb_active || r->xfb_discard))
         return NVN_FRONT_BOUNDARY;
-    if (!indirect)
+    if (!indirect && trace_xfb_ranges())
         probe_xfb_writer(replay, r, x, indexed, base_vertex, instanced);
     if (r->xfb_active || r->xfb_discard) {
         if (r->xfb_active && r->xfb_discard && !r->xfb_written && !r->program[NVN_SHADER_FRAGMENT] &&
@@ -4789,7 +4797,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
                     drawn ? "submitted" : "failed", n, stages[0].hash ? stages[0].hash : "-",
                     stage_count > 1 && stages[1].hash ? stages[1].hash : "-");
     }
-    if (drawn && !draw.feedback[0].data)
+    if (drawn && !draw.feedback[0].data && trace_xfb_ranges())
         probe_xfb_consumer(replay, device, record, &draw, stages[0].hash);
     if (drawn && draw.storage_count)
         ++texel_epoch; /* a vertex shader may have produced a later texel buffer */
