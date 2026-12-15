@@ -4106,7 +4106,7 @@ static bool expand_particle_mesh(const PokopiaGenericDraw *d, PokopiaGenericDraw
     if (expandable) {
         expandable = d->binding_count >= 2 && !d->bindings[0].binding &&
             d->bindings[0].inputRate == VK_VERTEX_INPUT_RATE_VERTEX &&
-            (d->bindings[0].stride == 20 || d->bindings[0].stride == 24);
+            (d->bindings[0].stride == 16 || d->bindings[0].stride == 20 || d->bindings[0].stride == 24);
         for (unsigned i = 1; expandable && i < d->binding_count; ++i)
             expandable = d->bindings[i].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
     }
@@ -4115,7 +4115,7 @@ static bool expand_particle_mesh(const PokopiaGenericDraw *d, PokopiaGenericDraw
         strcmp(vs, "583233278c8fd69a") && strcmp(vs, "052cf9c6549b51a0"))
         return true;
     const unsigned stride = d->bindings[0].stride;
-    if (!d->binding_count || d->bindings[0].binding || (stride != 20 && stride != 24) ||
+    if (!d->binding_count || d->bindings[0].binding || (stride != 16 && stride != 20 && stride != 24) ||
         d->bindings[0].inputRate != VK_VERTEX_INPUT_RATE_VERTEX || !d->streams[0].data || !d->indices.data ||
         d->index_count > 65536)
         return false;

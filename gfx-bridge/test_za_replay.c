@@ -456,6 +456,19 @@ static void test_particle_mesh(void)
     assert(out.vertex_count == 3 && !out.index_count && data[23] == 0x43);
     free(data);
     data = NULL;
+    /* The half-resolution hit effect has eight instance inputs after a
+     * 16-byte mesh. Don't read the next vertex into the padding. */
+    d.bindings[0].stride = 16;
+    d.binding_count = 9;
+    for (unsigned i = 1; i < d.binding_count; ++i)
+        d.bindings[i].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+    larger[31] = 0x57;
+    larger[32] = 0x19;
+    assert(expand_particle_mesh(&d, &out, &data, true) && data);
+    assert(out.binding_count == 9 && out.bindings[0].stride == 32 && out.vertex_count == 3);
+    assert(data[15] == 0x57 && !data[16] && !data[31]);
+    free(data);
+    data = NULL;
     d.bindings[1].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
     assert(expand_particle_mesh(&d, &out, &data, true) && !data);
 }
