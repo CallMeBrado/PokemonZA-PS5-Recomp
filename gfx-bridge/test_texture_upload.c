@@ -189,6 +189,11 @@ static void check_image(const NvnTextureUploadRegion *region, const uint8_t *exp
 static void check_footprint(void)
 {
     NvnTextureFootprint shape;
+    VK(nvn_texture_upload_footprint(VK_FORMAT_R8G8_UNORM, (VkExtent2D){512, 512}, 0, &shape));
+    assert(shape.bytes_per_block == 2 && shape.row_bytes == 1024 && shape.packed_bytes == 524288);
+    VK(nvn_texture_upload_footprint(VK_FORMAT_R16G16B16A16_SFLOAT, (VkExtent2D){10, 10}, 84, &shape));
+    assert(shape.bytes_per_block == 8 && shape.row_bytes == 80 && shape.packed_bytes == 800 &&
+           shape.required_source_bytes == 836);
     VK(nvn_texture_upload_footprint(VK_FORMAT_R8G8B8A8_UNORM, (VkExtent2D){6, 5}, 29, &shape));
     assert(shape.block_extent.width == 1 && shape.block_extent.height == 1 && shape.bytes_per_block == 4);
     assert(shape.row_bytes == 24 && shape.rows == 5 && shape.required_source_bytes == 140 && shape.packed_bytes == 120);
