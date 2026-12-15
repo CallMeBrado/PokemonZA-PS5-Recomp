@@ -19,7 +19,7 @@ shaders now use 32-lane subgroups on PS5, count each group once and reserve
 space for every visible instance. This fixed the gaps and flickering wall
 sections seen when turning the camera toward the posters.
 
-The tested local pack contains 15,619 translated shaders. A separate test
+The tested local pack contains 15,741 translated shaders. A separate test
 profile ran the opening through Prism Tower and into the daytime train scene.
 The station test used the regular save profile. The repository excludes the
 game, translated shaders, pipeline cache and saves.
@@ -170,7 +170,7 @@ cc -std=c11 -O2 horizon/test_hid_vibration.c horizon/hid.c horizon/cmif.c -o /tm
 /tmp/test_hid_vibration
 ```
 
-### Movement, battle effects and frame pacing
+### Earlier movement tests with 15,619 shaders
 
 All runs below used the native 60 fps cap, 1080p rendering and no generated
 frames. The 119.88 Hz display gives a target of 59.94 fps. The tests used
@@ -202,17 +202,51 @@ their original synchronous path.
 The renderer now handles nine vertex streams and single-layer array
 views in the first battle. The level, name and HP were visible on PS5.
 Compatible indexed particles are expanded into aligned vertices when
-the shader does not require the original vertex index. The larger
-experimental pack still closed the game on a later batch of battle
-effects. The tested battle subset reached the post-fight conversation.
-There were 7,293 skipped replays due to missing shader stages during
-the timed attack inputs. Each repeated draw contributes to that total.
+the shader does not require the original vertex index. The earlier set
+skipped 7,293 replay operations in the attack test and 16 draws per frame
+on the night route. The larger shader set had been closing the game
+during battle and while loading the nighttime save.
 
-The installed local pack retained the original 15,595 shaders and 24
-additions tested together. A trial with 14 more city translations ended
-while loading the night save. The tested night route skipped 16 draws
-per frame because program stages were unavailable. Its frame times
-do not represent the cost of rendering every effect.
+### Battle Zone and first battle with 15,741 shaders
+
+The local pack retains all 15,619 previous translations. The PS5 loaded
+the night checkpoint with the red Battle Zone boundary visible, reached
+the second opponent in the night fight and completed the daytime fight.
+These tests used isolated profiles at 1080p, a 60 fps cap and no generated
+frames. Loading and screenshot capture are outside the measured windows.
+The logs showed zero failed draws, skipped replays or unsupported shaders
+during the windows below. This does not establish that all effects are correct.
+
+| Test | Frames | Seconds | FPS | Longest frame | Over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nighttime movement | 1,800 | 30.029 | 59.94 | 45.1 ms | 0 |
+| Nighttime trainer introduction | 2,698 | 45.075 | 59.86 | 80.1 ms | 3 |
+| Nighttime attacks | 2,320 | 40.074 | 57.89 | 57.9 ms | 3 |
+| Daytime attacks before profiling change | 2,336 | 40.078 | 58.29 | 128.8 ms | 5 |
+| Daytime attacks after profiling change | 2,341 | 40.063 | 58.43 | 62.5 ms | 3 |
+
+The profiling change in the last row skips diagnostic timestamp reads when
+per-call NVN timing is off. The game clock and frame cap stayed the same.
+The first daytime test used d8ee646. Nighttime tests used ac4f2b4 and
+included manual movement at the end of the walk. The last daytime run
+used 2a2537c. The two daytime runs used the same attack inputs, but
+opponent actions, camera cuts and pipeline cache contents can vary.
+Battle pacing still needs work.
+
+The renderer snapshots the ten uniform blocks used by the boundary and
+copies temporary particle geometry before its memory can be reused.
+It uses a neutral cube for a single-layer 32×32 BC4 placeholder requested
+as a cube. The night trainer introduction no longer lost those draws.
+RG8 and half-float RGBA uploads also succeeded on PS5, including the
+56-layer texture encountered on the first turn.
+
+In two movement samples the same turn loaded 189 compressed textures
+(39.96 MiB). Upload time went from 23.4 to 14.1 ms. The longest frame
+in each 30-second sample was 47.2 and 45.1 ms respectively. Other code
+changed between runs. A first turn or a new pipeline can still hitch.
+
+Urbain and the opposing trainers were visible in the captured close-ups.
+Intermittent disappearance or flashing at close range remains unverified.
 
 ## Other checks and limitations
 
@@ -233,8 +267,9 @@ clears before station gameplay. An earlier build stopped presenting frames
 in one station test. A mutex timeout race was reproduced and fixed
 separately. The cause of that earlier stall is unconfirmed.
 
-These results cover the opening, station, first plaza and first battle. New shader
-compilation and loading can still cause stalls. Some shots in the narrated
+These results cover the opening, station, first plaza, first battle and
+part of the Battle Zone. New shader compilation and loading can still
+cause stalls. Some shots in the narrated
 sequence were dark on the earlier pack. The updated pack was verified in
 the plaza, and the full narration still needs a second pass. Later areas,
 other battles and the original Switch edition remain untested. See the [bring-up plan](docs/ZA_BRINGUP_PLAN.md)
