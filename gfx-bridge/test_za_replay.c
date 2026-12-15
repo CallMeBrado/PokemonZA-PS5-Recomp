@@ -26,6 +26,63 @@ bool nvn_front_charge_command_memory(NvnFront *front, uint64_t address, size_t c
     return !reject_charge;
 }
 
+static unsigned vertex_calls, index_calls;
+static VkBuffer bound_buffers[24];
+static VkDeviceSize bound_offsets[24];
+
+static VKAPI_ATTR void VKAPI_CALL mock_vertex_bind(VkCommandBuffer command, uint32_t first, uint32_t count,
+                                                   const VkBuffer *buffers, const VkDeviceSize *offsets)
+{
+    (void)command;
+    assert(count && first + count <= 24);
+    ++vertex_calls;
+    memcpy(bound_buffers + first, buffers, count * sizeof *buffers);
+    memcpy(bound_offsets + first, offsets, count * sizeof *offsets);
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_index_bind(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset,
+                                                  VkIndexType type)
+{
+    (void)command;
+    assert(buffer && offset <= 32 && (type == VK_INDEX_TYPE_UINT16 || type == VK_INDEX_TYPE_UINT32));
+    ++index_calls;
+}
+
+static void test_input_bindings(void)
+{
+    PokopiaGenericDraw d = {.binding_count = 6};
+    PokopiaInputBindings state = {0};
+    const VkBuffer heap = (VkBuffer)(uintptr_t)2, arena = (VkBuffer)(uintptr_t)1;
+    VkBuffer buffers[] = {heap, 0, heap, heap, heap, 0};
+    VkDeviceSize offsets[] = {0, 16, 32, 48, 64, 80};
+    const uint32_t slots[] = {2, 3, 4, 7, 1, 17};
+    for (unsigned i = 0; i < d.binding_count; ++i)
+        d.bindings[i].binding = slots[i];
+    pokopia_bind_streams(&state, NULL, mock_vertex_bind, &d, arena, buffers, offsets);
+    assert(vertex_calls == 4);
+    for (unsigned i = 0; i < d.binding_count; ++i) {
+        assert(bound_buffers[slots[i]] == (buffers[i] ? buffers[i] : arena));
+        assert(bound_offsets[slots[i]] == offsets[i]);
+    }
+    pokopia_bind_streams(&state, NULL, mock_vertex_bind, &d, arena, buffers, offsets);
+    assert(vertex_calls == 5); /* slot 17 bypasses the state cache */
+    d.binding_count = 3;
+    offsets[0] = 96;
+    buffers[2] = NULL;
+    pokopia_bind_streams(&state, NULL, mock_vertex_bind, &d, arena, buffers, offsets);
+    assert(vertex_calls == 7 && bound_offsets[2] == 96 && bound_buffers[4] == arena && bound_offsets[4] == 32);
+    state.valid = 0;
+    pokopia_bind_streams(&state, NULL, mock_vertex_bind, &d, arena, buffers, offsets);
+    assert(vertex_calls == 8);
+    for (unsigned i = 0; i < 2; ++i)
+        pokopia_bind_indices(&state, NULL, mock_index_bind, heap, 16, VK_INDEX_TYPE_UINT16);
+    assert(index_calls == 1);
+    pokopia_bind_indices(&state, NULL, mock_index_bind, heap, 16, VK_INDEX_TYPE_UINT32);
+    pokopia_bind_indices(&state, NULL, mock_index_bind, heap, 32, VK_INDEX_TYPE_UINT32);
+    pokopia_bind_indices(&state, NULL, mock_index_bind, arena, 32, VK_INDEX_TYPE_UINT32);
+    assert(index_calls == 4);
+}
+
 static void test_recording_storage(void)
 {
     NvnReplay *r = calloc(1, sizeof *r);
@@ -683,6 +740,7 @@ int main(void)
     test_stream_bounds();
     test_scissor_bounds();
     test_draw_encoding();
+    test_input_bindings();
     test_recording_storage();
     test_pass_state();
     test_uniform_retry();

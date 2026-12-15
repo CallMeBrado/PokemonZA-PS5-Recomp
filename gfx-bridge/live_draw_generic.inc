@@ -678,6 +678,7 @@ static struct {
         VkViewport viewport;
         VkRect2D scissor;
     } bound;
+    PokopiaInputBindings inputs;
 } generic_batch;
 uint64_t pokopia_generic_binds_skipped;
 
@@ -2307,6 +2308,11 @@ draw_only:;
     __typeof__(generic_batch.bound) *bound = &generic_batch.bound;
     if (command != generic_batch.command || (pokopia_debug_flags & 1))
         bound->valid = false;
+    PokopiaInputBindings *inputs = &generic_batch.inputs;
+    if (!bound->valid) {
+        inputs->valid = 0;
+        inputs->index = VK_NULL_HANDLE;
+    }
     if (!bound->valid || bound->pipeline != work->pipeline)
         fn->CmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, work->pipeline);
     else
@@ -2333,17 +2339,16 @@ draw_only:;
                                       {work->sets[0], draw->texture_count ? work->sets[1] : VK_NULL_HANDLE},
                                       draw->viewport, draw->scissor};
     }
-    for (uint32_t i = 0; i < draw->binding_count; ++i)
-        fn->CmdBindVertexBuffers(command, draw->bindings[i].binding, 1,
-                                 work->stream_buffers[i] ? &work->stream_buffers[i] : &work->buffer,
-                                 &work->stream_offsets[i]);
+    pokopia_bind_streams(inputs, command, fn->CmdBindVertexBuffers, draw, work->buffer,
+                         work->stream_buffers, work->stream_offsets);
     if (feedback) {
         adapter->bind_feedback(command, 0, 3, work->feedback_buffers, work->feedback_offsets, work->feedback_sizes);
         adapter->begin_feedback(command, 0, 0, NULL, NULL);
     }
     if (draw->indirect.data || draw->index_count) {
-        fn->CmdBindIndexBuffer(command, work->index_buffer ? work->index_buffer : work->buffer, work->index_offset,
-                               draw->index_type);
+        pokopia_bind_indices(inputs, command, fn->CmdBindIndexBuffer,
+                             work->index_buffer ? work->index_buffer : work->buffer, work->index_offset,
+                             draw->index_type);
         if (draw->indirect.data)
             fn->CmdDrawIndexedIndirect(command, work->indirect_buffer, work->indirect_offset, 1,
                                        sizeof(VkDrawIndexedIndirectCommand));

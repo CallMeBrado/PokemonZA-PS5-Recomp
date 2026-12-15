@@ -157,6 +157,64 @@ typedef struct {
     float depth_bias_factor, depth_bias_units;
 } PokopiaGenericDraw;
 
+/* Command-buffer state only. A fresh recording, a borrowed buffer or
+ * uncached replay invalidates both the stream mask and the index handle. */
+typedef struct {
+    VkBuffer buffers[16], index;
+    VkDeviceSize offsets[16], index_offset;
+    VkIndexType index_type;
+    uint32_t valid;
+} PokopiaInputBindings;
+
+static inline void pokopia_bind_streams(PokopiaInputBindings *state, VkCommandBuffer command,
+                                       PFN_vkCmdBindVertexBuffers bind, const PokopiaGenericDraw *draw,
+                                       VkBuffer fallback, const VkBuffer *buffers, const VkDeviceSize *offsets)
+{
+    /* Stream descriptions are in attribute order. Only combine consecutive
+     * binding numbers, even when all streams use the same imported heap. */
+    VkBuffer run[POKOPIA_GENERIC_STREAMS];
+    uint32_t first = 0, count = 0, start = 0;
+    for (uint32_t i = 0; i < draw->binding_count; ++i) {
+        const uint32_t slot = draw->bindings[i].binding;
+        const VkBuffer buffer = buffers[i] ? buffers[i] : fallback;
+        if (slot < 16) {
+            const uint32_t bit = 1u << slot;
+            if ((state->valid & bit) && state->buffers[slot] == buffer && state->offsets[slot] == offsets[i]) {
+                if (count)
+                    bind(command, first, count, run, offsets + start);
+                count = 0;
+                continue;
+            }
+            state->buffers[slot] = buffer;
+            state->offsets[slot] = offsets[i];
+            state->valid |= bit;
+        }
+        if (count && slot != first + count) {
+            bind(command, first, count, run, offsets + start);
+            count = 0;
+        }
+        if (!count) {
+            first = slot;
+            start = i;
+        }
+        run[count++] = buffer;
+    }
+    if (count)
+        bind(command, first, count, run, offsets + start);
+}
+
+static inline void pokopia_bind_indices(PokopiaInputBindings *state, VkCommandBuffer command,
+                                       PFN_vkCmdBindIndexBuffer bind, VkBuffer buffer,
+                                       VkDeviceSize offset, VkIndexType type)
+{
+    if (state->index == buffer && state->index_offset == offset && state->index_type == type)
+        return;
+    bind(command, buffer, offset, type);
+    state->index = buffer;
+    state->index_offset = offset;
+    state->index_type = type;
+}
+
 VkResult pokopia_live_clear_depth_view(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, VkRect2D area,
                                         VkImageAspectFlags aspects, VkClearDepthStencilValue value,
                                         uint32_t level, uint32_t layer);
