@@ -3840,7 +3840,8 @@ static bool neutral_cube_signature(const NvnFrontTextureConfig *config, VkFormat
 {
     return config->width == config->height &&
            ((config->width == 32 && config->format == 0x4d && native == VK_FORMAT_BC7_UNORM_BLOCK) ||
-            (config->width == 16 && config->format == 0x49 && native == VK_FORMAT_BC4_UNORM_BLOCK));
+            ((config->width == 16 || config->width == 32) &&
+             config->format == 0x49 && native == VK_FORMAT_BC4_UNORM_BLOCK));
 }
 
 static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t record_texture_pool,
@@ -3913,7 +3914,8 @@ static bool generic_resolve_texture(NvnFront *front, uint64_t device, uint64_t r
         }
     }
     /* One-layer placeholders cannot be made into valid cube views.
-     * The opening city pan also binds a 16x16 RGTC1 image to a cube slot. */
+     * The city pan uses a 16x16 RGTC1 image. The Battle Zone corners
+     * and trainer introduction bind the 32x32 version to a cube slot. */
     if (expected_target == TARGET_CUBE && target == TARGET_2D && config->depth == 1 &&
         desc.has_view && desc.view[7] == 0x3f && native->array_layers == 1 &&
         neutral_cube_signature(config, native->format)) {

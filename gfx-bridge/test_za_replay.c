@@ -416,8 +416,13 @@ static void test_cube_placeholder(void)
     config.height = 32;
     assert(!neutral_cube_signature(&config, VK_FORMAT_BC4_UNORM_BLOCK));
     config.width = 32;
+    assert(neutral_cube_signature(&config, VK_FORMAT_BC4_UNORM_BLOCK));
+    assert(!neutral_cube_signature(&config, VK_FORMAT_BC4_SNORM_BLOCK));
+    config.width = config.height = 64;
     assert(!neutral_cube_signature(&config, VK_FORMAT_BC4_UNORM_BLOCK));
+    config.width = config.height = 32;
     config.format = 0x4d;
+    assert(!neutral_cube_signature(&config, VK_FORMAT_BC4_UNORM_BLOCK));
     assert(neutral_cube_signature(&config, VK_FORMAT_BC7_UNORM_BLOCK));
 }
 
