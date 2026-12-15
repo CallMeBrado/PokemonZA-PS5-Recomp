@@ -28,6 +28,11 @@ struct HznFsp {
     HznFspReadGuest read_guest;
     HznFspWriteGuest write_guest;
     HznFspClone clone;
+    /* Optional host staging. A non-null return releases serialization for
+     * the immutable file read. End reacquires it before any guest access.
+     * The host pins this session and owns the span until dispatch returns. */
+    void *(*begin_romfs_read)(size_t bytes);
+    void (*end_romfs_read)(void);
     void *opaque;
     FILE *read_log;
     uint32_t storage_objects[16];

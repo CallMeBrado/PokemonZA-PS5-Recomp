@@ -6829,6 +6829,20 @@ static ServiceSession *service_session(uint32_t handle)
     return NULL;
 }
 
+#ifdef POKOPIA_GFX
+static void release_shared_session(SharedSession *shared, ServiceType type)
+{
+    if (!shared || --shared->refs)
+        return;
+    if (type == SERVICE_FSP)
+        hzn_fsp_close(&shared->service.fsp);
+#ifdef _WIN32
+    free(shared->root);
+#endif
+    free(shared);
+}
+#endif
+
 static void close_service(ServiceSession *service)
 {
 #ifdef POKOPIA_HWOPUS
@@ -6846,15 +6860,8 @@ static void close_service(ServiceSession *service)
         hzn_ldn_close(&service->state.ldn);
     if (service->type == SERVICE_NGC && !service->state.ngc.closed)
         hzn_ngc_close(&service->state.ngc);
-    if ((service->type == SERVICE_FSP || service->type == SERVICE_ACCOUNT || service->type == SERVICE_OFFLINE_APP) &&
-        service->state.shared && --service->state.shared->refs == 0) {
-        if (service->type == SERVICE_FSP)
-            hzn_fsp_close(&service->state.shared->service.fsp);
-#ifdef _WIN32
-        free(service->state.shared->root);
-#endif
-        free(service->state.shared);
-    }
+    if (service->type == SERVICE_FSP || service->type == SERVICE_ACCOUNT || service->type == SERVICE_OFFLINE_APP)
+        release_shared_session(service->state.shared, service->type);
 #endif
     *service = (ServiceSession){0};
 }
@@ -7283,6 +7290,36 @@ static uint32_t open_offline_session(void *opaque, HznOfflineAppKind kind)
     return handle;
 }
 
+#if defined(__PROSPERO__)
+/* One bounded scratch span for large archive reads. The kernel lock
+ * protects both reservation and consumption. Concurrent readers can
+ * still use the ordinary synchronous path without waiting for the span. */
+static bool romfs_read_busy;
+static void *begin_romfs_read(size_t bytes)
+{
+    enum { CAPACITY = 8u << 20 };
+    static uint8_t *scratch;
+    GuestBoundary *scope = pokopia_host_thread();
+    /* The audio thread streams 128 KiB chunks during the same load.
+     * Reserve the shared scratch space for larger archive reads. */
+    if (!scope || !scope->kernel_locked || bytes < (256u << 10) || bytes > CAPACITY || romfs_read_busy)
+        return NULL;
+    if (!scratch)
+        scratch = malloc(CAPACITY);
+    if (!scratch)
+        return NULL;
+    romfs_read_busy = true;
+    kernel_unlock();
+    return scratch;
+}
+
+static void end_romfs_read(void)
+{
+    kernel_lock();
+    romfs_read_busy = false;
+}
+#endif
+
 static bool init_fsp(ServiceSession *slot)
 {
     SharedSession *shared = calloc(1, sizeof *shared);
@@ -7310,6 +7347,10 @@ static bool init_fsp(ServiceSession *slot)
 #endif
 #endif
     hzn_fsp_init(&shared->service.fsp, root, write_guest, clone_fsp, shared);
+#if defined(__PROSPERO__)
+    shared->service.fsp.begin_romfs_read = begin_romfs_read;
+    shared->service.fsp.end_romfs_read = end_romfs_read;
+#endif
     hzn_fsp_set_read_log(&shared->service.fsp, probe_log);
     hzn_fsp_set_save_root(&shared->service.fsp, account_save_root, read_guest);
     shared->refs = 1;
@@ -7719,7 +7760,11 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
         return true;
     }
     if (service && service->type == SERVICE_FSP) {
-        HznFsp *fsp = &service->state.shared->service.fsp;
+        /* A close on another thread may recycle the handle during a
+         * staged archive read. Keep the domain alive through the reply. */
+        SharedSession *shared = service->state.shared;
+        ++shared->refs;
+        HznFsp *fsp = &shared->service.fsp;
         bool was_verified = fsp->romfs_verified;
 #ifndef _WIN32
         const uint64_t fsp_start = stat_now_ns();
@@ -7738,6 +7783,7 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
             fputs("Pokopia RomFS opened from verified local game data\n", probe_log);
             fflush(probe_log);
         }
+        release_shared_session(shared, SERVICE_FSP);
         context->x[0] = reply.result;
         return true;
     }

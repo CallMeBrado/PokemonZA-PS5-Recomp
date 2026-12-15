@@ -567,12 +567,29 @@ static HznFspReply storage_read(HznFsp *fsp, uint8_t *tls, size_t size,
         trace = &traced;
     const uint64_t read_start = pokopia_boot_monotonic_ns();
 #endif
+    /* Keep file I/O away from the guest mapping until the host resumes
+     * serialized execution. Never drop the lock for saves or writable files. */
+    const char *root = fsp->romfs_root;
+    const uint32_t command = fsp_current_command;
+    void (*resume)(void) = fsp->end_romfs_read;
+    void *staging = resume && fsp->begin_romfs_read ? fsp->begin_romfs_read((size_t)bytes) : NULL;
+    bool ok = false;
+    if (staging) {
+        ok = hzn_romfs_read_payload(root, offset, staging, (size_t)bytes, trace);
+        resume();
+        fsp_current_command = command; /* Another IPC may have logged while waiting. */
+        if (fsp->write_guest(fsp->opaque, request->output.address, (size_t)bytes) != output)
+            return svc_result(INVALID_ADDRESS);
+    }
 #ifdef POKOPIA_SPARSE_HEAP
     if (!hzn_heap_sparse_prepare_io(output, (size_t)bytes))
         return svc_result(INVALID_ADDRESS);
 #endif
-    uint32_t result = hzn_romfs_read_payload(fsp->romfs_root, offset, output, (size_t)bytes, trace)
-                    ? 0 : FS_GENERIC_FAILURE;
+    if (!staging)
+        ok = hzn_romfs_read_payload(root, offset, output, (size_t)bytes, trace);
+    else if (ok)
+        memcpy(output, staging, (size_t)bytes);
+    uint32_t result = ok ? 0 : FS_GENERIC_FAILURE;
     if (!result) {
         hzn_fsp_romfs_bytes += bytes;
         ++hzn_fsp_romfs_reads;
