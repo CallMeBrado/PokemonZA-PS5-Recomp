@@ -118,53 +118,60 @@ static void test_visibility(void)
     assert(!spirv_visibility(w, n, 1));
 }
 
+static void test_varyings(void)
+{
+    /* Location 6 as storage `s`; IDs deliberately shuffled. */
+#define VARYING_HEAD(s) \
+        0x07230203, 0x10300, 0, 40, 0, \
+        0x40047, 15, 30, 6, 0x40047, 25, 30, 1, 0x40047, 26, 11, 15, /* BuiltIn FragCoord is no varying */ \
+        0x30016, 6, 32, 0x40015, 3, 32, 1, 0x40017, 7, 6, 4, \
+        0x40020, 8, s, 7, 0x40020, 9, s, 6, \
+        0x4003b, 8, 15, s, 0x4003b, 8, 25, s, 0x4003b, 8, 26, s, \
+        0x4002b, 3, 10, 0, 0x4002b, 3, 12, 3
+    /* A vertex shader that writes 6.w, and all of 1. */
+    uint32_t vs[] = {VARYING_HEAD(3), 0x50036, 2, 30, 0, 31, 0x200f8, 32,
+                     0x50041, 9, 33, 15, 12, 0x3003e, 33, 14, 0x3003e, 25, 16, 0x3003e, 26, 16, 0x100fd, 0x10038};
+    const size_t vn = sizeof vs / sizeof *vs;
+    const uint64_t w6 = UINT64_C(8) << 24, x6 = UINT64_C(1) << 24, x1 = UINT64_C(1) << 4;
+    assert(spirv_varyings(vs, vn, VARYING_OUTPUT, 0, NULL) == (w6 | UINT64_C(15) << 4));
+    assert(!spirv_varyings(vs, vn, VARYING_INPUT, 0, NULL));
+    vs[vn - 12] = 34; /* a component known only at run time: any of them */
+    assert(spirv_varyings(vs, vn, VARYING_OUTPUT, 0, NULL) == (UINT64_C(15) << 24 | UINT64_C(15) << 4));
+    vs[5] = 0; /* unreadable: assume it writes everything */
+    assert(spirv_varyings(vs, vn, VARYING_OUTPUT, 0, NULL) == VARYINGS_ALL);
+
+    /* A pixel shader that reads 6.w, 6.x, 1.x and FragCoord.x. */
+    uint32_t fs[] = {VARYING_HEAD(1), 0x50036, 2, 30, 0, 31, 0x200f8, 32,
+                     0x50041, 9, 33, 15, 12, 0x4003d, 6, 34, 33, 0x50041, 9, 35, 15, 10, 0x4003d, 6, 36, 35,
+                     0x50041, 9, 37, 25, 10, 0x4003d, 6, 38, 37, 0x50041, 9, 39, 26, 10, 0x4003d, 6, 20, 39,
+                     0x100fd, 0x10038};
+    const size_t fn = sizeof fs / sizeof *fs, body = fn - 45;
+    size_t count = 0;
+    assert(spirv_varyings(fs, fn, VARYING_INPUT, VARYINGS_ALL, NULL) == (w6 | x6 | x1));
+    assert(!spirv_default_inputs(fs, fn, VARYINGS_ALL, &count));
+    assert(!spirv_default_inputs(fs, fn, w6 | x6 | x1, &count));
+    uint32_t *out = spirv_default_inputs(fs, fn, x1, &count);
+    assert(out && count == fn + 8 && out[3] == 42);
+    const uint32_t constants[] = {0x4002b, 6, 40, 0, 0x4002b, 6, 41, 0x3f800000};
+    assert(!memcmp(out + 5, fs + 5, (body - 5) * sizeof *fs) && !memcmp(out + body, constants, sizeof constants));
+    uint32_t want[sizeof fs / sizeof *fs];
+    memcpy(want, fs, sizeof fs);
+    want[body + 12] = want[body + 21] = 0x40053; /* OpCopyObject */
+    want[body + 15] = 41; /* W is 1 */
+    want[body + 24] = 40; /* X is 0 */
+    assert(!memcmp(out + body + 8, want + body, (fn - body) * sizeof *fs));
+    assert(!spirv_default_inputs(out, count, x1, &count));
+    free(out);
+    assert(!spirv_default_inputs(fs, body, x1, &count)); /* no function */
+#undef VARYING_HEAD
+}
+
 int main(void)
 {
     test_visibility_masks();
     test_visibility();
     test_instance_base();
     test_particle_index_inputs();
-    /* Minimal instruction stream for the pass. Deliberately shuffled IDs
-     * verify that the patch resolves types and storage. */
-    uint32_t words[] = {
-        0x07230203, 0x10300, 0, 20, 0,
-        0x40047, 15, 30, 0, /* location 0 */
-        0x30016, 6, 32,    /* f32 */
-        0x40015, 3, 32, 1, /* i32 */
-        0x40017, 7, 6, 4,  /* vec4 */
-        0x40020, 8, 3, 7,  /* output pointer to vec4 */
-        0x40020, 9, 3, 6,  /* output pointer to float */
-        0x4003b, 8, 15, 3, /* output */
-        0x4002b, 3, 12, 3,
-        0x4002b, 6, 14, 0x3f800000,
-        0x100fd, 0x10038,
-    };
-    const size_t n = sizeof words / sizeof words[0];
-    size_t count = 0;
-    assert(!spirv_default_w(words, n - 2, 0, &count));
-    uint32_t *out = spirv_default_w(words, n, 0, &count);
-    assert(out && count == n + 8 && out[3] == 21);
-    const uint32_t tail[] = {0x50041, 9, 20, 15, 12, 0x3003e, 20, 14, 0x100fd, 0x10038};
-    assert(!memcmp(out + n - 2, tail, sizeof tail));
-    assert(!spirv_default_w(out, count, 0, &count));
-    free(out);
-    /* Particle inputs can share the output location. Write W after
-     * function-local declarations and before either exit path. */
-    uint32_t particle[80];
-    memcpy(particle, words, (n - 2) * 4);
-    particle[8] = 4;
-    const uint32_t body[] = {0x200f8, 17, 0x4003b, 8, 18, 7, 0x100fd, 0x200f8, 19, 0x100fd, 0x10038};
-    memcpy(particle + n - 2, body, sizeof body);
-    const size_t pn = n - 2 + sizeof body / sizeof *body;
-    assert(!spirv_default_w(particle, pn, 0, &count));
-    out = spirv_default_w(particle, pn, 4, &count);
-    assert(out && count == pn + 8);
-    assert(!memcmp(out + n - 2 + 6, tail, 8 * sizeof *tail));
-    assert(!spirv_default_w(out, count, 4, &count));
-    free(out);
-    words[8] = 1; /* location 1 */
-    assert(!spirv_default_w(words, n, 0, &count));
-    words[5] = 0; /* zero-length instruction */
-    assert(!spirv_default_w(words, n, 0, &count));
-    puts("Z-A visibility, instance base screen W and particle opacity passed");
+    test_varyings();
+    puts("Z-A visibility, instance base and missing varyings passed");
 }

@@ -535,6 +535,7 @@ typedef struct {
     bool feedback_tried;
     VkShaderModule module;
     char entry[256];
+    uint64_t varyings, missing; /* what the module writes or reads; the reads it takes as 0, 0, 0, 1 */
     bool module_shared; /* R78: owned by module_cache */
     bool expandable_particle;
 } ProgramStage;
@@ -575,6 +576,7 @@ static struct {
     VkDevice device;
     VkShaderModule module;
     char entry[256];
+    uint64_t varyings, missing;
     bool expandable_particle;
 } module_cache[MODULE_CACHE];
 
@@ -586,36 +588,46 @@ static size_t module_slot(const char *hash, unsigned stage)
     return (size_t)h & (MODULE_CACHE - 1);
 }
 
-static bool module_cached(VkDevice device, const char *hash, unsigned stage, VkShaderModule *module, char entry[256],
-                          bool *expandable_particle)
+/* The inputs a pixel shader reads and its vertex shader never writes; each such set is a module of its own. */
+static uint64_t missing_varyings(unsigned stage, uint64_t varyings, uint64_t provided)
+{
+    return stage == NVN_SHADER_FRAGMENT ? varyings & ~provided : 0;
+}
+
+static bool module_cached(VkDevice device, const char *hash, unsigned stage, uint64_t provided, ProgramStage *linked)
 {
     size_t slot = module_slot(hash, stage);
     for (unsigned probe = 0; probe < 16; ++probe, slot = (slot + 1) & (MODULE_CACHE - 1)) {
         if (!module_cache[slot].module)
             return false;
         if (module_cache[slot].device == device && module_cache[slot].stage == stage &&
-            !strcmp(module_cache[slot].hash, hash)) {
-            *module = module_cache[slot].module;
-            *expandable_particle = module_cache[slot].expandable_particle;
-            memcpy(entry, module_cache[slot].entry, 256);
+            !strcmp(module_cache[slot].hash, hash) &&
+            module_cache[slot].missing == missing_varyings(stage, module_cache[slot].varyings, provided)) {
+            linked->module = module_cache[slot].module;
+            linked->expandable_particle = module_cache[slot].expandable_particle;
+            linked->varyings = module_cache[slot].varyings;
+            linked->missing = module_cache[slot].missing;
+            memcpy(linked->entry, module_cache[slot].entry, 256);
             return true;
         }
     }
     return false;
 }
 
-static bool module_keep(VkDevice device, const char *hash, unsigned stage, VkShaderModule module, const char entry[256],
-                        bool expandable_particle)
+static bool module_keep(VkDevice device, unsigned stage, const ProgramStage *linked)
 {
+    const char *hash = linked->hash;
     size_t slot = module_slot(hash, stage);
     for (unsigned probe = 0; probe < 16; ++probe, slot = (slot + 1) & (MODULE_CACHE - 1))
         if (!module_cache[slot].module) {
             snprintf(module_cache[slot].hash, sizeof module_cache[slot].hash, "%s", hash);
             module_cache[slot].stage = stage;
             module_cache[slot].device = device;
-            module_cache[slot].expandable_particle = expandable_particle;
-            module_cache[slot].module = module;
-            memcpy(module_cache[slot].entry, entry, 256);
+            module_cache[slot].expandable_particle = linked->expandable_particle;
+            module_cache[slot].varyings = linked->varyings;
+            module_cache[slot].missing = linked->missing;
+            module_cache[slot].module = linked->module;
+            memcpy(module_cache[slot].entry, linked->entry, 256);
             return true;
         }
     return false;
@@ -673,75 +685,125 @@ bool pokopia_vk_program_require_stage(const PokopiaVkProgram *program, NvnShader
     return false;
 }
 
-/* Z-A's deferred pass divides by location 0.w, and the station glow
- * multiplies opacity by 4.w. Both translated vertex shaders leave that
- * component undefined. Supply one only when W is unwritten. */
-static uint32_t *spirv_default_w(const uint32_t *src, size_t count, unsigned location, size_t *new_count)
+/* Varyings of a stage, one bit per component of locations 0..15: what a vertex
+ * shader writes (storage Output), or what a pixel shader reads one component
+ * at a time (Input). With `constant`, reads outside `provided` become copies
+ * of 0, or of 1 for W: what the Switch's GPU supplies for a component that the
+ * vertex shader leaves out. In Vulkan it is undefined, and Z-A's effects rely
+ * on it (the shape of water drops, the opacity of glows, screen W). */
+enum { VARYING_INPUT = 1, VARYING_OUTPUT = 3 };
+#define VARYINGS_ALL UINT64_MAX
+static uint64_t spirv_varyings(uint32_t *words, size_t count, unsigned storage, uint64_t provided,
+                               const uint32_t constant[2])
 {
-    enum { TYPE_INT = 21, TYPE_FLOAT = 22, TYPE_VECTOR = 23, TYPE_POINTER = 32,
-           CONSTANT = 43, VARIABLE = 59, STORE = 62, ACCESS = 65, DECORATE = 71,
-           RETURN = 253, OUTPUT = 3, LOCATION = 30 };
-    if (count < 5 || src[0] != 0x07230203u || !src[3] || src[3] == UINT32_MAX)
+    enum { TYPE_FLOAT = 22, CONSTANT = 43, FUNCTION_CALL = 57, VARIABLE = 59, LOAD = 61, STORE = 62,
+           COPY_MEMORY = 63, COPY_SIZED = 64, ACCESS = 65, DECORATE = 71, COPY_OBJECT = 83, LOCATION = 30 };
+    typedef struct {
+        uint32_t index; /* of a constant, + 1 */
+        uint8_t location, components; /* location + 1; the components a pointer covers */
+    } Id;
+    if (!words || count < 5 || words[0] != 0x07230203u || !words[3] || words[3] > (1u << 22))
+        return storage == VARYING_OUTPUT ? VARYINGS_ALL : 0; /* unknown: supply nothing */
+    const uint32_t bound = words[3];
+    Id *ids = calloc(bound, sizeof *ids);
+    uint8_t *located = calloc(bound, 1);
+    uint64_t used = 0;
+    uint32_t f32 = 0;
+    bool valid = ids && located;
+    for (size_t i = 5, n; valid && i < count; i += n) {
+        uint32_t *w = words + i;
+        n = w[0] >> 16;
+        if (!n || n > count - i) {
+            valid = false;
+            break;
+        }
+        switch (w[0] & 0xffffu) {
+        case DECORATE:
+            if (n == 4 && w[2] == LOCATION && w[1] < bound && w[3] < 16)
+                located[w[1]] = (uint8_t)(w[3] + 1);
+            break;
+        case TYPE_FLOAT:
+            if (n == 3 && w[2] == 32)
+                f32 = w[1];
+            break;
+        case CONSTANT:
+            if (n == 4 && w[2] < bound && w[3] < 4)
+                ids[w[2]].index = w[3] + 1;
+            break;
+        case VARIABLE:
+            if (n >= 4 && w[2] < bound && w[3] == storage && located[w[2]])
+                ids[w[2]] = (Id){.location = located[w[2]], .components = 15};
+            break;
+        case ACCESS:
+            if (n >= 5 && w[2] < bound && w[3] < bound && w[4] < bound && ids[w[3]].location) {
+                const uint32_t index = ids[w[4]].index;
+                ids[w[2]].location = ids[w[3]].location;
+                ids[w[2]].components = n == 5 && ids[w[3]].components == 15 && index ?
+                                       (uint8_t)(1u << (index - 1)) : 15;
+            }
+            break;
+        case STORE:
+            if (storage == VARYING_OUTPUT && n >= 3 && w[1] < bound && ids[w[1]].location)
+                used |= (uint64_t)ids[w[1]].components << (4 * (ids[w[1]].location - 1));
+            break;
+        case FUNCTION_CALL:
+        case COPY_MEMORY:
+        case COPY_SIZED:
+            for (size_t k = 1; storage == VARYING_OUTPUT && k < n; ++k)
+                if (w[k] < bound && ids[w[k]].location)
+                    used |= UINT64_C(15) << (4 * (ids[w[k]].location - 1));
+            break;
+        case LOAD:
+            if (storage == VARYING_INPUT && n == 4 && w[1] == f32 && w[3] < bound && ids[w[3]].location) {
+                const unsigned components = ids[w[3]].components;
+                const uint64_t bit = (uint64_t)components << (4 * (ids[w[3]].location - 1));
+                if (components & (components - 1))
+                    break; /* not one component */
+                used |= bit;
+                if (constant && !(provided & bit)) {
+                    w[0] = (4u << 16) | COPY_OBJECT;
+                    w[3] = constant[components == 8];
+                }
+            }
+            break;
+        }
+    }
+    free(ids);
+    free(located);
+    return valid ? used : storage == VARYING_OUTPUT ? VARYINGS_ALL : 0;
+}
+
+/* The pixel shader for a vertex shader that writes only `provided`; NULL when it reads nothing else. */
+static uint32_t *spirv_default_inputs(const uint32_t *src, size_t count, uint64_t provided, size_t *new_count)
+{
+    enum { TYPE_FLOAT = 22, CONSTANT = 43, FUNCTION = 54, ADDED = 8 };
+    if (!src || count < 5 || src[0] != 0x07230203u || !src[3] || src[3] > UINT32_MAX - 2)
         return NULL;
-    uint32_t loc = 0, f32 = 0, i32 = 0, vec4 = 0, scalar_ptr = 0, vector_ptr = 0;
-    uint32_t output = 0, one = 0, three = 0;
-    size_t end = 0, entry = 0;
-    for (size_t i = 5; i < count;) {
-        const uint32_t *w = src + i;
-        const uint32_t n = w[0] >> 16, op = w[0] & 0xffffu;
+    uint32_t f32 = 0;
+    size_t function = 0;
+    for (size_t i = 5, n; i < count && !function; i += n) {
+        n = src[i] >> 16;
         if (!n || n > count - i)
             return NULL;
-        if (op == DECORATE && n == 4 && w[2] == LOCATION && w[3] == location)
-            loc = w[1];
-        if (op == TYPE_FLOAT && n == 3 && w[2] == 32)
-            f32 = w[1];
-        if (op == TYPE_INT && n == 4 && w[2] == 32 && w[3] == 1)
-            i32 = w[1];
-        if (op == TYPE_VECTOR && n == 4 && w[2] == f32 && w[3] == 4)
-            vec4 = w[1];
-        if (op == TYPE_POINTER && n == 4 && w[2] == OUTPUT) {
-            if (w[3] == f32) scalar_ptr = w[1];
-            if (w[3] == vec4) vector_ptr = w[1];
-        }
-        if (op == VARIABLE && n == 4 && w[1] == vector_ptr && w[2] == loc && w[3] == OUTPUT)
-            output = w[2];
-        if (op == CONSTANT && n == 4) {
-            if (w[1] == f32 && w[3] == 0x3f800000u) one = w[2];
-            if (w[1] == i32 && w[3] == 3) three = w[2];
-        }
-        /* Let future translations that already initialize W stand. */
-        if (output && ((op == ACCESS && n >= 5 && w[3] == output && w[4] == three) ||
-                       (op == STORE && n >= 3 && w[1] == output)))
-            return NULL;
-        /* The particle shader has early returns. Initialize in the entry
-         * block after the function-local variable declarations. */
-        if (op == 248 && n == 2 && !entry) /* OpLabel */
-            entry = i + n;
-        else if (i == entry && op == VARIABLE)
-            entry += n;
-        if (op == RETURN) {
-            if ((!location && end) || n != 1)
-                return NULL;
-            end = i;
-        }
-        i += n;
+        if ((src[i] & 0xffffu) == TYPE_FLOAT && n == 3 && src[i + 2] == 32)
+            f32 = src[i + 1];
+        if ((src[i] & 0xffffu) == FUNCTION)
+            function = i;
     }
-    if (location && end)
-        end = entry;
-    if (!end || !output || !scalar_ptr || !one || !three)
-        return NULL;
-    const uint32_t id = src[3];
-    const uint32_t extra[] = {(5u << 16) | ACCESS, scalar_ptr, id, output, three,
-                              (3u << 16) | STORE, id, one};
-    const size_t added = sizeof extra / sizeof *extra;
-    uint32_t *out = malloc((count + added) * sizeof *out);
+    uint32_t *out = f32 && function ? malloc((count + ADDED) * sizeof *out) : NULL;
     if (!out)
         return NULL;
-    memcpy(out, src, end * sizeof *src);
-    out[3] = id + 1;
-    memcpy(out + end, extra, sizeof extra);
-    memcpy(out + end + added, src + end, (count - end) * sizeof *src);
-    *new_count = count + added;
+    const uint32_t id = src[3], constant[] = {id, id + 1};
+    const uint32_t extra[ADDED] = {(4u << 16) | CONSTANT, f32, id, 0, (4u << 16) | CONSTANT, f32, id + 1, 0x3f800000u};
+    memcpy(out, src, function * sizeof *src);
+    memcpy(out + function, extra, sizeof extra);
+    memcpy(out + function + ADDED, src + function, (count - function) * sizeof *src);
+    out[3] = id + 2;
+    if (!(spirv_varyings(out, count + ADDED, VARYING_INPUT, provided, constant) & ~provided)) {
+        free(out);
+        return NULL;
+    }
+    *new_count = count + ADDED;
     return out;
 }
 
@@ -780,7 +842,7 @@ static bool particle_index_independent(const char *resources, const uint32_t *wo
 }
 
 bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShaderStage stage,
-                                      PokopiaVkProgramModule *out)
+                                      uint64_t provided, PokopiaVkProgramModule *out)
 {
     if (!program || !out || out->module || (unsigned)stage > NVN_SHADER_COMPUTE)
         return false;
@@ -788,10 +850,17 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
     if (!pokopia_vk_program_require_stage(program, stage, &info))
         return false;
     ProgramStage *linked = (ProgramStage *)&program->stages[stage];
-    if (!linked->module && module_cached(program->device, linked->hash, stage, &linked->module, linked->entry,
-                                          &linked->expandable_particle))
+    if (linked->module && linked->missing != missing_varyings(stage, linked->varyings, provided)) {
+        /* The same pixel shader with another vertex shader. */
+        if (!linked->module_shared)
+            program->destroy(program->device, linked->module, NULL);
+        linked->module = VK_NULL_HANDLE;
+        linked->module_shared = false;
+    }
+    if (!linked->module && module_cached(program->device, linked->hash, stage, provided, linked))
         linked->module_shared = true;
     if (linked->module) {
+        out->varyings = linked->varyings;
         out->module = linked->module;
         out->expandable_particle = linked->expandable_particle;
         memcpy(out->entry, linked->entry, sizeof out->entry);
@@ -847,19 +916,24 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
             guarded_count = count;
         }
     }
-    const bool particle_w = !strcmp(linked->hash, "3ce33b8eeb056ddc");
-    if (stage == NVN_SHADER_VERTEX && (particle_w || !strcmp(linked->hash, "66765f6f1c05da6b"))) {
+    uint64_t varyings = 0, missing = 0;
+    if (stage == NVN_SHADER_VERTEX || stage == NVN_SHADER_FRAGMENT) {
+        varyings = spirv_varyings(guarded ? guarded : cached.words, guarded ? guarded_count : cached.word_count,
+                                  stage == NVN_SHADER_VERTEX ? VARYING_OUTPUT : VARYING_INPUT, VARYINGS_ALL, NULL);
+        missing = missing_varyings(stage, varyings, provided);
+    }
+    if (missing) {
         size_t count;
-        uint32_t *fixed = spirv_default_w(guarded ? guarded : cached.words,
-                                         guarded ? guarded_count : cached.word_count, particle_w ? 4 : 0, &count);
+        uint32_t *fixed = spirv_default_inputs(guarded ? guarded : cached.words,
+                                               guarded ? guarded_count : cached.word_count, provided, &count);
         if (fixed) {
             free(guarded);
             guarded = fixed;
             guarded_count = count;
-            if (program->log)
-                fputs(particle_w ? "Z-A particle vertex opacity initialized\n" :
-                                   "Z-A fullscreen vertex output W initialized for deferred lighting\n", program->log);
         }
+        if (program->log)
+            fprintf(program->log, "Pixel shader %s: inputs %016llx are not written by its vertex shader%s\n",
+                    linked->hash, (unsigned long long)missing, fixed ? "; read as 0, 0, 0, 1" : " (not corrected)");
     }
     const VkShaderModuleCreateInfo create_info = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -874,8 +948,10 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
         memcpy(linked->entry, cached.entry, sizeof linked->entry);
         linked->expandable_particle = stage == NVN_SHADER_VERTEX &&
             particle_index_independent(linked->resources, cached.words, cached.word_count);
-        linked->module_shared = module_keep(program->device, linked->hash, stage, module, linked->entry,
-                                           linked->expandable_particle);
+        linked->varyings = varyings;
+        linked->missing = missing;
+        linked->module_shared = module_keep(program->device, stage, linked);
+        out->varyings = varyings;
         out->expandable_particle = linked->expandable_particle;
         out->module = module;
         memcpy(out->entry, cached.entry, sizeof out->entry);
