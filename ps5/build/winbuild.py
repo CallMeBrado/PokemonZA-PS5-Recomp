@@ -455,15 +455,13 @@ class Build:
             units = []
             sources = []
             for source in sorted(lift.glob("*.cpp")):
-                extra = ["-I", str(packed / "include")]
+                extra = ["-I", str(packed / "include"), "-I", str(lift)]     # lift: the units' funcs.h
                 obj_dir = obj
                 if name == "main" and source.stem == "c_125":
                     source = prepare_za_timing(source, packed / "za-timing")
-                    extra += ["-I", str(lift)]
                     obj_dir = packed / "obj-za-timing"
                 if (name, source.stem) in ZA_PATCHES:
                     source = prepare_za_patch(name, source, packed / f"za-{name}")
-                    extra += ["-I", str(lift)]
                     obj_dir = packed / f"obj-za-{name}"
                 if source.stem.startswith("c_"):     # code; the rest are the module's tables
                     sources.append(source)
@@ -475,7 +473,7 @@ class Build:
         self.build_glue()
 
     def wrap_units(self, name, sources, folder):
-        """The small files that are compiled in place of the game's units, see game_units.py."""
+        """Prepares the units for the compiler, see game_units.py."""
         result = subprocess.run([sys.executable, "-B", str(HERE / "game_units.py"), name, str(self.cfg["modules_dir"] / f"{name}.bin"),
                                  GAME_MODULES[name], str(folder)], input="\n".join(map(str, sources)), capture_output=True, text=True)
         if result.returncode:

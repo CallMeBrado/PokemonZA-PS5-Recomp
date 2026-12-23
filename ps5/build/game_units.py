@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Prepares the units of recompiled game code for the compiler: each gets a small file that includes game_unit.h and the
-unit itself. Checks what game_unit.h relies on and finds the memory fences that x86 needs an instruction for."""
+"""Prepares the units of recompiled game code for the compiler: a copy of each that begins with game_unit.h and has its scratch
+registers in local variables (game_scratch.py). Checks what game_unit.h relies on and finds the memory fences that x86 needs an
+instruction for."""
 import bisect
 import concurrent.futures
+import hashlib
 import json
 from pathlib import Path
 import re
 import struct
 import sys
 
+import game_scratch
+from game_scratch import Unsupported
+
 DMB_LOAD, DMB_STORE = 0xD50339BF, 0xD5033ABF
-FUNCTION = re.compile(r"^void ([fu])_([0-9a-f]+)\(Ctx \*__restrict c.*\{$", re.M)
-
-class Unsupported(Exception):
-    pass
-
+FUNCTION = re.compile(r"^(?:__attribute__\(\(noinline\)\) )?void ([fu])_([0-9a-f]+)\(Ctx \*__restrict c.*\{$", re.M)
 
 def foreign_flags(body):
     """Does a path from the function's start or from a call reach a use of the flags without setting them? Jumps of a switch
@@ -68,7 +69,8 @@ def foreign_flags(body):
 
 
 def scan(path):
-    """(functions that use foreign flags, [(address, [(line, follows a store-exclusive loop)])] of those with fences, addresses)"""
+    """(functions that use foreign flags, [(address, [(line, follows a store-exclusive loop)])] of those with fences, addresses,
+    {function: game_scratch.analyse()})"""
     text = path.read_text(encoding="utf-8")
     flags, fences, starts = [], [], []
     heads = list(FUNCTION.finditer(text))
@@ -93,7 +95,10 @@ def scan(path):
                                   and row.startswith("  "))
                     found.append((line + k, locked))
             fences.append((int(head[2], 16), found))
-    return flags, fences, starts
+    scratch = {}
+    for name, start, end, callee in game_scratch.functions(text):
+        scratch[name] = (0, {callee: game_scratch.ALL}, {}) if callee else game_scratch.analyse(text[start:end].split("\n"))
+    return flags, fences, starts, scratch
 
 
 def needed_fences(units, image, base):
@@ -101,9 +106,9 @@ def needed_fences(units, image, base):
     fences do not match its instructions one to one keeps them all."""
     words = struct.unpack(f"<{len(image) // 4}I", image[:len(image) // 4 * 4])
     dmb = [i for i, w in enumerate(words) if w & 0xFFFFF0FF == 0xD50330BF]
-    starts = sorted(s for _, _, unit_starts in units.values() for s in unit_starts)
+    starts = sorted(s for _, _, unit_starts, _ in units.values() for s in unit_starts)
     result = {}
-    for name, (_, fences, _) in units.items():
+    for name, (_, fences, _, _) in units.items():
         lines = result[name] = []
         for address, found in fences:
             following = bisect.bisect_right(starts, address)
@@ -117,38 +122,65 @@ def needed_fences(units, image, base):
     return result
 
 
+def resolve(sources, units):
+    """game_scratch.resolve() for all functions of the module"""
+    home = {name: stem for stem, (_, _, _, scratch) in units.items() for name in scratch}
+    texts = {}
+
+    def body_of(name):
+        stem = home[name]
+        if stem not in texts:
+            text = sources[stem].read_text(encoding="utf-8")
+            texts[stem] = {f: text[start:end].split("\n") for f, start, end, _ in game_scratch.functions(text) if end}
+        return texts[stem].get(name)
+
+    return game_scratch.resolve({name: found for _, _, _, scratch in units.values() for name, found in scratch.items()}, body_of)
+
+
+def write_unit(source, dest, full, receives, keep):
+    """The copy of a unit that is compiled. #line: fences are found by their line."""
+    text = source.read_text(encoding="utf-8")
+    parts, at = [], 0
+    for name, start, end, _ in game_scratch.functions(text):
+        if end:
+            parts += text[at:start], game_scratch.rewrite(text[start:end], receives, keep.get(name, 0))
+            at = end
+    text = ('#include "nxrecomp/game_unit.h"\n'
+            f"static constexpr int nxu_full_fences[] = {{{', '.join(map(str, full or [0]))}}};\n"
+            # A call may use the Ctx it is given but keeps no pointer to it, so the caller's registers stay private to it.
+            "#pragma clang attribute push(__attribute__((noescape)), apply_to = variable(is_parameter))\n"
+            f'#line 1 "{source.as_posix()}"\n' + "".join(parts) + text[at:] + "\n#pragma clang attribute pop\n").encode()
+    if not dest.is_file() or dest.read_bytes() != text:
+        dest.write_bytes(text)
+
+
 def wrap(name, sources, image, base, folder):
-    """Writes the wrappers of a module's units. sources: {file stem: the unit to compile}."""
+    """Writes the units of a module that are compiled. sources: {file stem: the recompiler's unit}."""
     folder.mkdir(parents=True, exist_ok=True)
-    cache = folder / "scan.json"
-    stamp = [2, len(image)] + [[str(p), p.stat().st_mtime_ns, p.stat().st_size] for p in sources.values()]
-    saved = json.loads(cache.read_text()) if cache.is_file() else None
-    if saved and saved[0] == stamp:
-        full = saved[1]
-    else:
-        with concurrent.futures.ProcessPoolExecutor(12) as pool:
-            units = dict(zip(sources, pool.map(scan, sources.values())))
-        foreign = [f for flags, _, _ in units.values() for f in flags]
+    done = folder / "done.json"
+    tools = hashlib.sha256(b"".join(Path(module.__file__).read_bytes() for module in (sys.modules[__name__], game_scratch)))
+    stamp = [tools.hexdigest(), hashlib.sha256(image).hexdigest()] + [[str(p), p.stat().st_mtime_ns, p.stat().st_size] for p in sources.values()]
+    if done.is_file() and json.loads(done.read_text()) == stamp and all((folder / p.name).is_file() for p in sources.values()):
+        return
+    with concurrent.futures.ProcessPoolExecutor(12) as pool:
+        units = dict(zip(sources, pool.map(scan, sources.values())))
+        foreign = [f for flags, _, _, _ in units.values() for f in flags]
         if foreign:
             raise Unsupported(f"{name}: flags cross a call in {', '.join(foreign[:8])}; game_unit.h cannot keep them local")
         full = needed_fences(units, image, base)
-        total = sum(len(found) for _, fences, _ in units.values() for _, found in fences)
-        print(f"{name}: {total} fences, {sum(map(len, full.values()))} need an instruction", flush=True)
-        cache.write_text(json.dumps([stamp, full]))
-    for stem, source in sources.items():
-        text = ('#include "nxrecomp/game_unit.h"\n'
-                f"static constexpr int nxu_full_fences[] = {{{', '.join(map(str, full[stem] or [0]))}}};\n"
-                # A call may use the Ctx it is given but keeps no pointer to it, so the caller's registers stay private to it.
-                "#pragma clang attribute push(__attribute__((noescape)), apply_to = variable(is_parameter))\n"
-                f'#include "{source.as_posix()}"\n'
-                "#pragma clang attribute pop\n").encode()
-        dest = folder / source.name
-        if not dest.is_file() or dest.read_bytes() != text:
-            dest.write_bytes(text)
+        receives, keep = resolve(sources, units)
+        total = sum(len(found) for _, fences, _, _ in units.values() for _, found in fences)
+        print(f"{name}: {total} fences, {sum(map(len, full.values()))} need an instruction; "
+              f"{len(keep)} of {sum(len(u[3]) for u in units.values())} functions keep scratch registers in the Ctx", flush=True)
+        count = len(sources)
+        list(pool.map(write_unit, sources.values(), [folder / p.name for p in sources.values()], [full[stem] for stem in sources],
+                      [receives] * count, [{f: keep[f] for f in units[stem][3] if f in keep} for stem in sources]))
+    (folder / "scratch.json").write_text(json.dumps([receives, keep]))    # for tests of the prepared code
+    done.write_text(json.dumps(stamp))
 
 
 if __name__ == "__main__":
-    # <module> <its image> <its address, hexadecimal> <folder for the wrappers>; the units' paths on stdin, one per line
+    # <module> <its image> <its address, hexadecimal> <folder for the copies>; the units' paths on stdin, one per line
     module, image_path, address, target = sys.argv[1:]
     paths = [Path(row) for row in sys.stdin.read().splitlines() if row]
     try:

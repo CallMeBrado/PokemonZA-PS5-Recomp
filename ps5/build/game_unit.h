@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Included in front of every unit of recompiled game code (game_units.py). Does two things to the code that
- * follows, both without changing what it computes (test_neon_packed.cpp).
+ * Included in front of every unit of recompiled game code (game_units.py). Does three things to the code that
+ * follows, all without changing what it computes (test_neon_packed.cpp).
  *
  * Flags. The recompiler keeps N, Z, C and V in the Ctx: four stores for every compare. No function of the game reads flags
  * that its caller or callee has set (game_units.py checks that), so they live in a local variable of each function instead.
  * Comparisons are also kept as such: the compiler cannot see "a < b" in the usual formula with the sign bits.
+ *
+ * Exclusive monitor. A load-exclusive and its store are always in the same function, so what it remembers is a local variable,
+ * too (game_scratch.py names it in the unit's code, along with the scratch registers).
  *
  * Fences. The recompiler makes a full fence of every DMB. x86 needs no instruction for the load and store variants, nor for a
  * full one that follows a successful store-exclusive (a locked instruction). The unit's nxu_full_fences lists the lines of
@@ -74,6 +77,38 @@ NXU_FN bool cond(const Flags &f) {
         const bool r = kind == 0 ? f.Z : kind == 1 ? f.C : kind == 2 ? f.N : kind == 3 ? f.V : kind == 4 ? f.C && !f.Z : kind == 5 ? !f.L : !f.L && !f.Z;
         return (CC & 1) ? !r : r;
     }
+}
+
+/* c->ex_addr, ex_val and ex_val_hi, and the functions of ctx.h that use them */
+struct Monitor {
+    uint64_t addr, val, val_hi;
+};
+template <typename T>
+NXU_FN uint32_t stx(Ctx *c, Monitor &m, uint64_t a, T v) {
+    constexpr int bits = sizeof(T) * 8;
+    if (m.addr != a) { stx_diag(c, a, 0, 0, v, -bits); return 1; }
+    m.addr = ~0ull;
+    T expected = (T)m.val;
+    if (__atomic_compare_exchange_n((T *)(uintptr_t)a, &expected, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { c->ex_fail = 0; return 0; }
+    stx_diag(c, a, m.val, expected, v, bits);
+    return 1;
+}
+NXU_FN uint32_t stx8(Ctx *c, Monitor &m, uint64_t a, uint8_t v) { return stx<uint8_t>(c, m, a, v); }
+NXU_FN uint32_t stx16(Ctx *c, Monitor &m, uint64_t a, uint16_t v) { return stx<uint16_t>(c, m, a, v); }
+NXU_FN uint32_t stx32(Ctx *c, Monitor &m, uint64_t a, uint32_t v) { return stx<uint32_t>(c, m, a, v); }
+NXU_FN uint32_t stx64(Ctx *c, Monitor &m, uint64_t a, uint64_t v) { return stx<uint64_t>(c, m, a, v); }
+NXU_FN uint32_t stxp32(Ctx *c, Monitor &m, uint64_t a, uint32_t lo, uint32_t hi) { return stx64(c, m, a, (uint64_t)lo | (uint64_t)hi << 32); }
+NXU_FN uint32_t stxp64(Ctx *c, Monitor &m, uint64_t a, uint64_t lo, uint64_t hi) {
+    if (m.addr != a) { stx_diag(c, a, 0, 0, lo, -128); return 1; }
+    m.addr = ~0ull;
+    unsigned __int128 expected = (unsigned __int128)m.val_hi << 64 | m.val, v = (unsigned __int128)hi << 64 | lo;
+    return __atomic_compare_exchange_n((unsigned __int128 *)(uintptr_t)a, &expected, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+}
+NXU_FN void ldxp128(Monitor &m, uint64_t a, uint64_t *lo, uint64_t *hi) {
+    unsigned __int128 v = __atomic_load_n((unsigned __int128 *)(uintptr_t)a, __ATOMIC_ACQUIRE);
+    m.addr = a;
+    *lo = m.val = (uint64_t)v;
+    *hi = m.val_hi = (uint64_t)(v >> 64);
 }
 
 template <bool FULL>
