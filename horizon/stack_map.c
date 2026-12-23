@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "stack_map.h"
+#include "heap.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -38,7 +39,7 @@ static int32_t protect_source(void *base, bool accessible)
     return VirtualProtect(base, SOURCE_HOST_BYTES, protection, &previous)
         ? 0 : (int32_t)GetLastError();
 #else
-    int protection = accessible ? PROT_READ | PROT_WRITE : PROT_NONE;
+    int protection = accessible ? HZN_HEAP_PROTECTION : PROT_NONE;
     return sceKernelMprotect(base, SOURCE_HOST_BYTES, protection);
 #endif
 }
