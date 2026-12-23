@@ -409,7 +409,10 @@ static bool generic_functions_load(PokopiaVkAdapter *adapter)
  * sets to one pool sized for a whole batch. The batch is flushed when full,
  * before any other GPU submission or resource release (vk_flush.h), at the end
  * of every guest queue submit, and before present. */
-enum { GENERIC_BATCH = 512, GENERIC_ARENA_BYTES = 64u << 20, GENERIC_SLOTS = 2 }; /* R89: 6 slots measured slower per draw */
+enum { GENERIC_BATCH = 512, GENERIC_ARENA_BYTES = 96u << 20, GENERIC_SLOTS = 3 };
+/* R89: 6 slots measured slower per draw. With 2, each of the four batches of a frame waited for an earlier one. The
+ * arena is split between the slots: keep it a multiple of their number times 256. */
+_Static_assert(GENERIC_ARENA_BYTES % (GENERIC_SLOTS * 65536u) == 0, "slot starts stay aligned");
 /* R77: two batch slots. A full batch is submitted with a fence and the next one
  * is recorded in the other slot while the GPU runs it (every flush waited for
  * the GPU: ~0.6 s per 5 s). A slot's arena half, descriptor pool, per-draw
@@ -2727,6 +2730,51 @@ VkResult pokopia_live_clear_range(PokopiaVkAdapter *adapter, PokopiaVkTexture *t
 VkResult pokopia_live_generic_clear_color(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, const float rgba[4])
 {
     return pokopia_live_clear_range(adapter, texture, rgba, 0, 0, 1);
+}
+
+/* A clear of a part of an image, recorded into the draw batch: on its own it had to wait for the GPU to finish
+ * everything (1.7 ms of every frame outdoors). */
+VkResult pokopia_live_clear_color_area(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, VkRect2D area,
+                                       const float rgba[4])
+{
+    if (!adapter || !texture || !texture->backing.image || !texture->view || !texture->stages ||
+        texture->aspects != VK_IMAGE_ASPECT_COLOR_BIT || texture->array_layers != 1 ||
+        (texture->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && texture->format <= VK_FORMAT_BC7_SRGB_BLOCK) ||
+        area.offset.x < 0 || area.offset.y < 0 ||
+        !area.extent.width || !area.extent.height ||
+        (uint64_t)area.offset.x + area.extent.width > texture->extent.width ||
+        (uint64_t)area.offset.y + area.extent.height > texture->extent.height ||
+        adapter->render_serial == UINT64_MAX || !generic_functions_load(adapter))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    const DrawFunctions *fn = &generic_functions;
+    VkResult result = generic_batch_open(adapter, fn);
+    if (result != VK_SUCCESS)
+        return result;
+    generic_end_rendering();
+    ++generic_ops_epoch;
+    const VkCommandBuffer command = generic_batch.command;
+    const VkAccessFlags access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    generic_barrier(fn, command, texture, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, access);
+    VkRenderingAttachmentInfo attachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = texture->view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    memcpy(attachment.clearValue.color.float32, rgba, sizeof attachment.clearValue.color.float32);
+    const VkRenderingInfo rendering = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = area, .layerCount = 1,
+        .colorAttachmentCount = 1, .pColorAttachments = &attachment,
+    };
+    fn->CmdBeginRendering(command, &rendering);
+    fn->CmdEndRendering(command);
+    texture->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    texture->stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    texture->access = access;
+    ++texture->draw_writes;
+    texture->host_written = true;
+    texture->render_serial = ++adapter->render_serial;
+    return VK_SUCCESS;
 }
 
 /* R78: a whole-image depth/stencil clear recorded into the draw batch (a

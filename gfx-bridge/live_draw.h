@@ -215,6 +215,8 @@ static inline void pokopia_bind_indices(PokopiaInputBindings *state, VkCommandBu
     state->index_type = type;
 }
 
+VkResult pokopia_live_clear_color_area(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, VkRect2D area,
+                                       const float rgba[4]);
 VkResult pokopia_live_clear_depth_view(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, VkRect2D area,
                                         VkImageAspectFlags aspects, VkClearDepthStencilValue value,
                                         uint32_t level, uint32_t layer);

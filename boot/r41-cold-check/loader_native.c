@@ -4090,6 +4090,8 @@ static bool execute_nvn_clear(void *opaque, void *object, VkRect2D area, const f
                        area.extent.height == texture->extent.height;
     VkResult result = whole ? pokopia_live_generic_clear_color(opaque, texture, rgba) : VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (result != VK_SUCCESS)
+        result = pokopia_live_clear_color_area(opaque, texture, area, rgba);
+    if (result != VK_SUCCESS)
         result = pokopia_vk_clear_color_region(opaque, texture, area, rgba);
     if (result != VK_SUCCESS || texture->render_serial <= 8) {
         fprintf(probe_log, "NVN Vulkan color clear serial=%" PRIu64 " result=%d\n", texture->render_serial, result);
@@ -4114,6 +4116,8 @@ static bool execute_nvn_clear_depth_stencil(void *opaque, void *texture, VkRect2
                        area.extent.height == target->extent.height && target->array_layers == 1;
     VkResult result = whole ? pokopia_live_generic_clear_depth(opaque, texture, aspects, value) :
                               VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (result != VK_SUCCESS && target->array_layers == 1)
+        result = pokopia_live_clear_depth_view(opaque, texture, area, aspects, value, 0, 0);
     if (result != VK_SUCCESS)
         result = pokopia_vk_clear_depth_stencil(opaque, texture, area, aspects, value);
     if (result != VK_SUCCESS) {
