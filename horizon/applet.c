@@ -133,7 +133,7 @@ static HznAppletReply new_object(HznApplet *applet, uint8_t *tls, size_t size,
 
 /* ------------------------------------------------- R85: library applets */
 
-enum { APPLET_SWKBD = 0x11, APPLET_ERROR = 0x0e, SWKBD_OUTPUT_BYTES = 0x7d8, SWKBD_CONFIG_BYTES = 0x3d4 };
+enum { APPLET_SWKBD = 0x11, APPLET_ERROR = 0x0e, SWKBD_OUTPUT_BYTES = 0x7d8, SWKBD_CONFIG_BYTES = 0x3d4, SWKBD_USE_UTF8 = 0x3bd };
 /* 1.3.2: applets that only show something (the eShop, web pages, the photo viewer) close at once, as if the
  * player backed out at once, like the error applet: the eShop (0x14) stopped the game in five players' logs. */
 enum { APPLET_WEB = 0x13, APPLET_SHOP = 0x14, APPLET_PHOTO_VIEWER = 0x15, APPLET_OFFLINE_WEB = 0x17,
@@ -226,11 +226,11 @@ static bool run_swkbd(HznApplet *applet)
         request.max_length = hzn_cmif_read32(c + 0x3ac);
         request.min_length = hzn_cmif_read32(c + 0x3b0);
         request.password = hzn_cmif_read32(c + 0x3b4) != 0;
-        (void)c;
+        /* Z-A uses the Switch 1 layout and wants UTF-16: as UTF-8 a player named "ash" got a name of two characters,
+         * U+7361 and "h". */
+        utf8 = c[SWKBD_USE_UTF8] != 0;
+        request.utf8 = utf8;
     }
-    /* R86: the game reads the text as UTF-8 (a UTF-16 "Player" showed as "P");
-     * the Switch 2 config's own flag is not at the Switch 1 offset. */
-    utf8 = true;
     if (!request.max_length || request.max_length > 500)
         request.max_length = 500;
     uint16_t text[501] = {0};

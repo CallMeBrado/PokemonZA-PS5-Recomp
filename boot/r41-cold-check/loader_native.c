@@ -7374,7 +7374,8 @@ static bool run_applet_keyboard(void *opaque, const HznSwkbdRequest *request, ui
     if (max >= capacity)
         max = (unsigned)capacity - 1;
     const unsigned min = request->min_length <= max ? request->min_length : 0;
-    fprintf(probe_log, "Software keyboard: \"%s\" max=%u min=%u config=%" PRIu64 " bytes\n", title, max, min,
+    fprintf(probe_log, "Software keyboard: \"%s\" max=%u min=%u text=%s config=%" PRIu64 " bytes\n", title, max, min,
+            request->utf8 ? "utf-8" : "utf-16",
             request->config_size);
     fflush(probe_log);
     if (request->config) {
