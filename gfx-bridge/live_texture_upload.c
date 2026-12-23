@@ -491,6 +491,13 @@ void pokopia_button_font(void *font, uint32_t size)
     enum { FONTS = sizeof za_button_fonts / sizeof za_button_fonts[0], ROOM = 1024 };
     if (pokopia_settings.prompts == POKOPIA_PROMPTS_NINTENDO)
         return;
+    /* The game passes no size. Its font files start with eight bytes, left in place in front of the unscrambled font:
+     * a mark and the size, scrambled with a fixed key. */
+    if (!size && ((uintptr_t)font & 0xfff) >= 8) {
+        const uint8_t *const header = (const uint8_t *)font - 8;
+        if (be16(header) == 0x7f9a && be16(header + 2) == 0x0218)
+            size = (be16(header + 4) << 16 | be16(header + 6)) ^ 0x49621806u;
+    }
     unsigned known = 0;
     while (known < FONTS && za_button_fonts[known].size != size)
         ++known;
