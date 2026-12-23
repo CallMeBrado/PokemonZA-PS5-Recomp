@@ -15,6 +15,7 @@ int pokopia_guest_probe(FILE *log);
 #endif
 #ifdef __PROSPERO__
 #include "../gfx-bridge/telemetry.h"
+#include "../ps5/compat/log_writer.h"
 #endif
 
 #define STRINGIFY_INNER(value) #value
@@ -48,6 +49,7 @@ int main(void)
     if (log == NULL)
         fprintf(stderr, "Could not open %s (%s)\n", log_path, strerror(errno));
 #ifdef __PROSPERO__
+    pokopia_log_start(log);
     /* Anonymous reports, unless turned off in Port settings (docs/TELEMETRY.md); the
      * reporting thread itself starts later, from the present loop. */
     pokopia_telemetry_set_log(log_path);

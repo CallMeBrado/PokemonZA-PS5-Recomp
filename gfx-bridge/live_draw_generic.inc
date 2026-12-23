@@ -2454,9 +2454,9 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
         uint32_t instances = draw->instance_count ? draw->instance_count : 1;
         /* This full-screen draw requests layers 1..32 on a 32-slice target.
          * The final instance has no destination. Keep the original Layer
-         * calculation for the 31 valid instances and the ordinary bounds check. */
-        if (shifted && draw->fragment_shader.hash && !strcmp(draw->fragment_shader.hash, "31437e66932fcf66") &&
-            colors[0]->volume_layers == 32 && draw->first_instance == 0 && instances == 32 &&
+         * calculation for the 31 valid instances and the ordinary bounds check.
+         * The game pairs this vertex shader with several grading shaders. */
+        if (shifted && colors[0]->volume_layers == 32 && draw->first_instance == 0 && instances == 32 &&
             draw->vertex_count == 3 && !draw->index_count) {
             patched = *draw;
             instances = 31;

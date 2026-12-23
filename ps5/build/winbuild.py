@@ -327,6 +327,7 @@ class Build:
         if self.split:
             c_sources.append(REPO / "ps5/game-api/game_loader.c")
         arch, defs, incs = self.ps5_flags()
+        defs = defs + ["-Dfflush=pokopia_log_flush"]  # ps5/compat/log_writer.c
         pinned = REPO / "upstream/switch2-recomp-0.2.0"
         cpp_incs = ["-I", str(REPO / "gfx-bridge/nvn-layout-include"), "-I", str(REPO / "third_party/mihawkgen/include"), "-I", str(pinned / "runtime/include"),
                     "-I", str(pinned / "runtime/src/gfx/nvn"), "-I", str(pinned / "runtime/src/gfx/nvn/third_party"),

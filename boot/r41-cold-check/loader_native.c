@@ -33,6 +33,9 @@
 #include "../../ps5/game-api/pokopia_game_api.h"
 #if defined(__PROSPERO__)
 #include "../../gfx-bridge/telemetry.h"
+#if defined(__PROSPERO__)
+#include "../../ps5/compat/log_writer.h"
+#endif
 #endif
 #ifdef POKOPIA_BOOT_PROBE
 #include "../../boot/boot.h"
@@ -2144,6 +2147,9 @@ static _Noreturn void stop(const char *reason, uint64_t detail)
 #ifdef POKOPIA_SPARSE_HEAP
     pokopia_boot_report_heap(probe_log, "guest-stop");
 #endif
+#endif
+#if defined(__PROSPERO__)
+    pokopia_log_stop_delay();
 #endif
     fflush(probe_log);
 #if defined(POKOPIA_GFX) && !defined(_WIN32) && defined(POKOPIA_ORBIS_MEMORY_TRACE)
@@ -7890,9 +7896,13 @@ static bool service_manager_svc(Ctx *context, uint32_t number)
             stop("unsupported clock service command", reply.command);
         }
         context->x[0] = reply.result;
-        fprintf(probe_log, "time:u: HIPC request %#" PRIx32 " SVC result=%#" PRIx32 "\n",
-                request_type, reply.result);
-        fflush(probe_log);
+        static unsigned time_requests; /* the game asks about 12 times a second */
+        if (reply.result || time_requests < 32) {
+            ++time_requests;
+            fprintf(probe_log, "time:u: HIPC request %#" PRIx32 " SVC result=%#" PRIx32 "\n",
+                    request_type, reply.result);
+            fflush(probe_log);
+        }
         return true;
     }
 #ifdef POKOPIA_GFX
@@ -8546,14 +8556,18 @@ static void guest_svc_inner(Ctx *context, uint32_t number)
         }
         sync_layout_changed();
         heap_alias_snapshot(0, 0);
-        fprintf(probe_log, "%s dst=%#" PRIx64 " src=%#" PRIx64 " size=%#" PRIx64
-                " result=%#" PRIx32 " host=%#" PRIx32 "\n", number == 4 ? "MapMemory" : "UnmapMemory",
-                dst, src, bytes, result, (uint32_t)host_error);
+        static unsigned stack_maps_logged; /* Z-A starts threads all through play */
+        if (result || host_error || stack_maps_logged < 128) {
+            ++stack_maps_logged;
+            fprintf(probe_log, "%s dst=%#" PRIx64 " src=%#" PRIx64 " size=%#" PRIx64
+                    " result=%#" PRIx32 " host=%#" PRIx32 "\n", number == 4 ? "MapMemory" : "UnmapMemory",
+                    dst, src, bytes, result, (uint32_t)host_error);
 #ifdef POKOPIA_GFX
-        if (!isolated && number == 4 && !result && heap_aliases.count == 1)
-            log_guest_frames(context);
+            if (!isolated && number == 4 && !result && heap_aliases.count == 1)
+                log_guest_frames(context);
 #endif
-        fflush(probe_log);
+            fflush(probe_log);
+        }
         if (stack_map.unsafe || heap_aliases.unsafe)
             stop("stack mapping rollback failed", dst);
         context->x[0] = result;
@@ -8606,17 +8620,19 @@ static void guest_svc_inner(Ctx *context, uint32_t number)
 
     uint64_t address = context->x[2];
     MemoryInfo result = query_memory(address);
-#ifdef POKOPIA_GFX
-    const unsigned max_queries = 2048;
-#else
-    const unsigned max_queries = 128;
-#endif
-    if (++query_count > max_queries)
+    ++query_count;
+#ifndef POKOPIA_GFX
+    /* The headless probe only walks the address space once; more is a loop. */
+    if (query_count > 128)
         stop("QueryMemory iteration limit", address);
-    fprintf(probe_log, "QueryMemory #%u %#" PRIx64 " -> [%#" PRIx64 ", %#" PRIx64 ") type=%u perm=%u\n",
-            query_count, address, result.base, result.base + result.size,
-            result.type, result.permission);
-    fflush(probe_log);
+#endif
+    /* Z-A queries memory a few times a second in battle, for as long as it runs. */
+    if (query_count <= 128) {
+        fprintf(probe_log, "QueryMemory #%u %#" PRIx64 " -> [%#" PRIx64 ", %#" PRIx64 ") type=%u perm=%u\n",
+                query_count, address, result.base, result.base + result.size,
+                result.type, result.permission);
+        fflush(probe_log);
+    }
 
 #ifdef POKOPIA_BOOT_PROBE
     MemoryInfo output_region = query_memory(context->x[0]);
@@ -9046,6 +9062,7 @@ static void fatal_signal(int signal, siginfo_t *info, void *context)
         }
     }
 #if defined(__PROSPERO__)
+    pokopia_log_settle();
     pokopia_telemetry_final(close_request); /* one last anonymous report, if they are on */
 #endif
     _Exit(close_request ? 0 : 128 + signal);

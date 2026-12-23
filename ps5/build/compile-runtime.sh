@@ -20,7 +20,7 @@ c_sources=(
    gfx-bridge/shader_cache.c gfx-bridge/texture_upload.c gfx-bridge/live_texture_upload.c gfx-bridge/osk.c gfx-bridge/port_settings.c gfx-bridge/telemetry.c gfx-bridge/jpeg_encode.c
    gfx-bridge/live_draw.c gfx-bridge/live_compute.c gfx-bridge/live_present.c gfx-bridge/game_capture.c
    gfx-bridge/fsp.c gfx-bridge/romfs.c gfx-bridge/account.c gfx-bridge/orbis_memory.c
-   ps5/compat/vkloader/vkloader.c ps5/compat/vkloader/vkthunks.c ps5/compat/cold_disabled.c
+   ps5/compat/vkloader/vkloader.c ps5/compat/vkloader/vkthunks.c ps5/compat/cold_disabled.c ps5/compat/log_writer.c
    gpu-present/present.c gpu-present/frame_capture.c gpu-present/debug_mailbox.c
    horizon/stack_source.c horizon/audio_device.c horizon/audio_out.c horizon/hwopus.c horizon/bsd_ssl.c
    horizon/stpl.c horizon/offline_app.c horizon/hid.c horizon/hid_ps4.c horizon/debug_pad.c horizon/save_store.c horizon/save_profile.c
@@ -42,6 +42,7 @@ cpp_incs=(-I "$POKOPIA/gfx-bridge/nvn-layout-include" -I "$POKOPIA/third_party/m
    -I "$PINNED/tools/tiling/include")
 
 obj="$BUILD/obj/runtime"
+PS5_DEFS+=(-Dfflush=pokopia_log_flush) # ps5/compat/log_writer.c
 mkdir -p "$obj"
 failed=()
 compile() {
