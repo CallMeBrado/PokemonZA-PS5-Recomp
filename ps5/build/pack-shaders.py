@@ -8,9 +8,11 @@ reads them: every "ok" shader, zlib-compressed (spv_zbytes, padded to 4 bytes)
 unless --raw, at spv_offset. Shaders named in --order come first (the ones the
 game is known to use early), then the rest by hash. --prefer names an existing
 pack whose entries win for the keys it has (shaders retranslated for the port).
+--replace names a folder of <hash>.spv files that win over everything: shaders
+written by hand for the port (ps5/shaders), used only where the game has them.
 
     python pack-shaders.py --spirv <harness output> --out <title>/shaders [--order shader_order.txt]
-                           [--prefer <existing shaders dir>] [--raw] [--jobs N]
+                           [--prefer <existing shaders dir>] [--replace ps5/shaders] [--raw] [--jobs N]
 """
 import argparse
 import concurrent.futures
@@ -45,6 +47,7 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--order", type=Path)
     ap.add_argument("--prefer", type=Path)
+    ap.add_argument("--replace", type=Path)
     ap.add_argument("--raw", action="store_true")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     a = ap.parse_args()
@@ -66,13 +69,19 @@ def main():
         keys = [k for k in a.order.read_text(encoding="ascii").split() if k in rows or k in preferred]
     seen = set(keys)
     keys += sorted(k for k in set(ok) | set(preferred) if k not in seen)
-    print(f"{len(keys)} shaders ({len(preferred)} from the preferred pack), compress={not a.raw}", flush=True)
+    replaced = {p.stem: p.read_bytes() for p in sorted(a.replace.glob("*.spv")) if p.stem in keys} if a.replace else {}
+    print(f"{len(keys)} shaders ({len(preferred)} from the preferred pack, {len(replaced)} replaced), "
+          f"compress={not a.raw}", flush=True)
 
     a.out.mkdir(parents=True, exist_ok=True)
     pack_path, index_path = a.out / "shaders.spvpack.tmp", a.out / "results.tsv.tmp"
     prefer_pack = open(a.prefer / "shaders.spvpack", "rb") if preferred else None
 
     def load(key):
+        if key in replaced:
+            fields = (preferred[key][0] if key in preferred else rows[key][:len(columns)]).copy()
+            fields[size_col] = str(len(replaced[key]))
+            return key, fields, replaced[key]
         if key in preferred:
             fields, offset, size, zbytes = preferred[key]
             prefer_pack.seek(offset)

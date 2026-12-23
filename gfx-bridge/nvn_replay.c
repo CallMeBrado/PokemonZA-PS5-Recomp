@@ -5112,6 +5112,11 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
             snprintf(label, sizeof label, "t%u%s%s%s", draw.textures[i].binding, draw.textures[i].shadow ? "S" : "",
                      draw.textures[i].texel ? "B" : "", draw.textures[i].as_array ? "A" : "");
             trace_texture(label, draw.textures[i].texture);
+            if (!draw.textures[i].texel) {
+                const NvnFrontSamplerInfo *s = &draw.textures[i].sampler;
+                fprintf(nvn_replay_trace_log, "/s%u%u%sa%g", s->min_filter, s->mag_filter, s->compare_mode ? "c" : "",
+                        (double)s->max_anisotropy);
+            }
             if (draw.textures[i].texel)
                 fprintf(nvn_replay_trace_log, "/v%d:%zu%s", (int)draw.textures[i].texel->format,
                         draw.textures[i].texel->bytes, draw.textures[i].texel_data ? "d" : "");

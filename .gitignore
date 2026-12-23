@@ -16,6 +16,8 @@
 !CMakeLists.txt
 !Makefile
 !/ps5/build/build-native-tool.cmd
+!/ps5/shaders/*.frag
+!/ps5/shaders/*.spv
 !.gitignore
 
 # Screenshots used by the README
