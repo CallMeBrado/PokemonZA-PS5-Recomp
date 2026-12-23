@@ -404,7 +404,47 @@ typedef enum {
     HOT_CALL_COMMANDS,
     HOT_TILED_CACHE,
     HOT_NO_EFFECT, /* only takes 8 bytes of command memory */
+    HOT_DRAW_ARRAYS_INSTANCED,
+    HOT_DRAW_INDIRECT,
+    HOT_BIND_COLOR,
+    HOT_BIND_CHANNEL_MASK,
+    HOT_BIND_POLYGON,
+    HOT_BIND_DEPTH_STENCIL,
+    HOT_BIND_MULTISAMPLE,
+    HOT_BIND_BLEND,
+    HOT_STENCIL_VALUE_MASK,
+    HOT_STENCIL_MASK,
+    HOT_STENCIL_REF,
+    HOT_DEPTH_BOUNDS,
+    HOT_RASTERIZER_DISCARD,
+    HOT_REPORT_COUNTER,
 } HotReplayCommand;
+
+/* A raster state in one word: encoders on several threads bind them at once, and a draw must not take half of one and
+ * half of another. Zero: never bound. */
+typedef union {
+    uint64_t word;
+    struct { uint64_t bound : 1, blend_mask : 8, unsupported : 1; } color;
+    struct { uint64_t bound : 1, masks : 32; } channels;
+    struct { uint64_t bound : 1, cull : 2, front_face : 1, mode : 2, offset_fill : 1; } polygon;
+    struct { uint64_t bound : 1, test : 1, write : 1, stencil : 1, func : 4, front : 16, back : 16; } depth;
+    struct {
+        uint64_t bound : 1, src_rgb : 7, dst_rgb : 7, src_alpha : 7, dst_alpha : 7, rgb_equation : 3, alpha_equation : 3;
+    } blend;
+} RasterWord;
+_Static_assert(sizeof(RasterWord) == 8, "read and written whole");
+enum { RASTER_COLOR, RASTER_CHANNELS, RASTER_POLYGON, RASTER_DEPTH, RASTER_BLEND, RASTER_WORDS };
+
+static uint64_t pack_stencil(NvnFrontStencilInfo face)
+{
+    return (face.func & 15) | (face.fail & 15) << 4 | (face.depth_fail & 15) << 8 | (face.depth_pass & 15) << 12;
+}
+
+static NvnFrontStencilInfo unpack_stencil(uint32_t word)
+{
+    return (NvnFrontStencilInfo){ .func = word & 15, .fail = word >> 4 & 15, .depth_fail = word >> 8 & 15,
+                                  .depth_pass = word >> 12 & 15 };
+}
 
 /* Keep the original handle range, then continue outside the 39-bit guest
  * address space. These are opaque 64-bit tokens, never guest pointers. */
@@ -504,14 +544,8 @@ struct NvnReplay {
         uint32_t target_layers[COLOR_TARGETS], target_levels[COLOR_TARGETS], target_count;
         float viewport[4], depth_range[2];
         int32_t scissor[4];
-        uint32_t raster_bound;   /* the four raster states, as Recording.raster_bound */
-        NvnFrontBlendInfo blend;
+        uint64_t raster[RASTER_WORDS]; /* RasterWord; the first four in the order of Recording.raster_bound's bits */
         uint64_t blend_device;
-        bool blend_bound;
-        bool blend_enable, unsupported_color, polygon_offset_fill, unsupported_polygon;
-        bool depth_test, depth_write, stencil_test;
-        uint32_t blend_mask, color_write_mask, color_write_masks, cull, front_face, polygon_mode, depth_func;
-        NvnFrontStencilInfo stencil_faces[2];
         uint64_t fragment_images[8];
         uint8_t fragment_image_mask;
         BufferRange graphics_storage[2][COMPUTE_STORAGE_SLOTS];
@@ -972,11 +1006,13 @@ static bool charge_memory(NvnReplay *replay, uint64_t encoder, size_t command_by
     if (!nvn_front_get_command_buffer(front, encoder, &command))
         return false;
     if (command_bytes > command.command_size - command.command_used) {
+        Recording *recording = *find_recording(replay, encoder);
+        if (recording && recording->shared)
+            return false; /* the call is made again with the recorder to itself, which asks the game for memory */
         const NvnReplayMemoryRequest request = make_memory_request(&replay->config, encoder, &command,
                                                                     NVN_REPLAY_MEMORY_COMMAND, command_bytes);
         if (!request.function)
             return false;
-        Recording *recording = *find_recording(replay, encoder);
         if (recording && recording->command_segment) {
             /* A replacement command span closes the old segment. Account for
              * its control record before the callback can recycle that span. */
@@ -1319,7 +1355,9 @@ static NvnFrontReplyKind record_timestamp(NvnReplay *replay, const uint64_t x[32
             return NVN_FRONT_INVALID_GUEST;
         const CounterReport report = { .counter = 1, .timestamp = replay->config.timestamp_ns() };
         memcpy(destination, &report, sizeof report);
-        note_skip("counter report written immediately (not measured)");
+        static bool noted; /* once: about 100 a frame, from all recording threads */
+        if (!__atomic_exchange_n(&noted, true, __ATOMIC_RELAXED))
+            note_skip("counter report written immediately (not measured)");
         return NVN_FRONT_HANDLED;
     }
     if ((uint32_t)x[1] != 0 || !replay->config.timestamp_ns)
@@ -2212,12 +2250,11 @@ static NvnFrontReplyKind bind_vertex_state(NvnReplay *replay, const uint64_t x[3
  * ~15% of the render thread's own time on the game's critical path (12-07). Needs name_len in scope. */
 #define NAME_IS(lit) (name_len == sizeof(lit) - 1 && !memcmp(name, lit, sizeof(lit) - 1))
 
-static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, const uint64_t x[32])
+static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, HotReplayCommand command, const uint64_t x[32])
 {
-    const size_t name_len = strlen(name);
     NvnFront *front = replay->config.front;
     Recording *r = *find_recording(replay, x[0]);
-    if (NAME_IS("nvnCommandBufferBindColorState")) {
+    if (command == HOT_BIND_COLOR) {
         NvnFrontColorInfo state;
         if (!r || !nvn_front_read_color(front, x[1], &state))
             return NVN_FRONT_INVALID_GUEST;
@@ -2231,11 +2268,9 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         r->blend_mask = state.blend_mask;
         r->unsupported_color = state.logic_op != 3 || state.alpha_func != 8;
         r->raster_bound |= 1;
-        replay->inherit.blend_enable = r->blend_enable;
-        replay->inherit.blend_mask = r->blend_mask;
-        replay->inherit.unsupported_color = r->unsupported_color;
-        replay->inherit.raster_bound |= 1;
-    } else if (NAME_IS("nvnCommandBufferBindChannelMaskState")) {
+        inherit_word(&replay->inherit.raster[RASTER_COLOR],
+                     (RasterWord){.color = {1, r->blend_mask, r->unsupported_color}}.word);
+    } else if (command == HOT_BIND_CHANNEL_MASK) {
         uint32_t masks;
         if (!r || !nvn_front_read_channel_masks(front, x[1], &masks))
             return NVN_FRONT_INVALID_GUEST;
@@ -2245,10 +2280,8 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         r->color_write_mask = masks & 15;
         r->color_write_masks = masks;
         r->raster_bound |= 2;
-        replay->inherit.color_write_mask = r->color_write_mask;
-        replay->inherit.color_write_masks = r->color_write_masks;
-        replay->inherit.raster_bound |= 2;
-    } else if (NAME_IS("nvnCommandBufferBindPolygonState")) {
+        inherit_word(&replay->inherit.raster[RASTER_CHANNELS], (RasterWord){.channels = {1, masks}}.word);
+    } else if (command == HOT_BIND_POLYGON) {
         NvnFrontPolygonInfo state;
         if (!r || !nvn_front_read_polygon(front, x[1], &state))
             return NVN_FRONT_INVALID_GUEST;
@@ -2263,13 +2296,9 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         r->polygon_offset_fill = (state.offset_enables & 4u) != 0;
         r->unsupported_polygon = false;
         r->raster_bound |= 4;
-        replay->inherit.cull = r->cull;
-        replay->inherit.front_face = r->front_face;
-        replay->inherit.polygon_mode = r->polygon_mode;
-        replay->inherit.polygon_offset_fill = r->polygon_offset_fill;
-        replay->inherit.unsupported_polygon = r->unsupported_polygon;
-        replay->inherit.raster_bound |= 4;
-    } else if (NAME_IS("nvnCommandBufferBindDepthStencilState")) {
+        inherit_word(&replay->inherit.raster[RASTER_POLYGON],
+                     (RasterWord){.polygon = {1, r->cull, r->front_face, r->polygon_mode, r->polygon_offset_fill}}.word);
+    } else if (command == HOT_BIND_DEPTH_STENCIL) {
         NvnFrontDepthStencilInfo state;
         if (!r || !nvn_front_read_depth_stencil(front, x[1], &state))
             return NVN_FRONT_INVALID_GUEST;
@@ -2286,14 +2315,10 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
         r->stencil_faces[0] = state.front;
         r->stencil_faces[1] = state.back;
         r->raster_bound |= 8;
-        replay->inherit.depth_test = r->depth_test;
-        replay->inherit.depth_write = r->depth_write;
-        replay->inherit.depth_func = r->depth_func;
-        replay->inherit.stencil_test = r->stencil_test;
-        replay->inherit.stencil_faces[0] = r->stencil_faces[0];
-        replay->inherit.stencil_faces[1] = r->stencil_faces[1];
-        replay->inherit.raster_bound |= 8;
-    } else if (NAME_IS("nvnCommandBufferBindMultisampleState")) {
+        inherit_word(&replay->inherit.raster[RASTER_DEPTH],
+                     (RasterWord){.depth = {1, r->depth_test, r->depth_write, r->stencil_test, r->depth_func,
+                                            pack_stencil(state.front), pack_stencil(state.back)}}.word);
+    } else if (command == HOT_BIND_MULTISAMPLE) {
         NvnFrontMultisampleInfo state;
         if (!r || !nvn_front_read_multisample(front, x[1], &state))
             return NVN_FRONT_INVALID_GUEST;
@@ -2311,7 +2336,7 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
                      (unsigned)state.samples, (unsigned)state.raster_samples);
             note_skip(note);
         }
-    } else if (NAME_IS("nvnCommandBufferBindBlendState")) {
+    } else if (command == HOT_BIND_BLEND) {
         NvnFrontBlendInfo state;
         if (!r || !nvn_front_read_blend(front, x[1], &state))
             return NVN_FRONT_INVALID_GUEST;
@@ -2324,9 +2349,12 @@ static NvnFrontReplyKind bind_raster_state(NvnReplay *replay, const char *name, 
             append_metered(replay, r, &op, 40, 0) != NVN_FRONT_HANDLED)
             return NVN_FRONT_BOUNDARY;
         if (!state.target) {
-            r->blend = replay->inherit.blend = state;
-            r->blend_bound = replay->inherit.blend_bound = true;
-            replay->inherit.blend_device = r->device;
+            r->blend = state;
+            r->blend_bound = true;
+            inherit_word(&replay->inherit.blend_device, r->device);
+            inherit_word(&replay->inherit.raster[RASTER_BLEND],
+                         (RasterWord){.blend = {1, state.src_rgb, state.dst_rgb, state.src_alpha, state.dst_alpha,
+                                                state.rgb_equation, state.alpha_equation}}.word);
         }
     } else {
         return NVN_FRONT_NOT_OURS;
@@ -2340,8 +2368,12 @@ static NvnFrontBlendInfo snapshot_blend(const NvnReplay *replay, const Recording
 {
     if (r->blend_bound)
         return r->blend;
-    if (replay->inherit.blend_bound && replay->inherit.blend_device == r->device)
-        return replay->inherit.blend;
+    const RasterWord last = {__atomic_load_n(&replay->inherit.raster[RASTER_BLEND], __ATOMIC_RELAXED)};
+    if (last.blend.bound && __atomic_load_n(&replay->inherit.blend_device, __ATOMIC_RELAXED) == r->device)
+        return (NvnFrontBlendInfo){ .src_rgb = last.blend.src_rgb, .dst_rgb = last.blend.dst_rgb,
+                                    .src_alpha = last.blend.src_alpha, .dst_alpha = last.blend.dst_alpha,
+                                    .rgb_equation = last.blend.rgb_equation,
+                                    .alpha_equation = last.blend.alpha_equation };
     /* BLEND_DEFAULTS in nvn_front.c (0x01020102110c0000): ONE, ZERO, ADD. */
     return (NvnFrontBlendInfo){ .src_rgb = 2, .dst_rgb = 1, .src_alpha = 2, .dst_alpha = 1,
                                .rgb_equation = 1, .alpha_equation = 1 };
@@ -3216,7 +3248,9 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         r->depth_target = replay->inherit.depth_target;
         r->depth_level = replay->inherit.depth_level;
         r->depth_layer = replay->inherit.depth_layer;
-        note_skip("general record: render targets inherited from the last bound (secondary command buffer)");
+        static bool noted; /* once: the note's lock would stop the other recording threads at every short list */
+        if (!__atomic_exchange_n(&noted, true, __ATOMIC_RELAXED))
+            note_skip("general record: render targets inherited from the last bound (secondary command buffer)");
     }
     if (!r->viewport_set && replay->inherit.viewport_valid) {
         memcpy(r->viewport, replay->inherit.viewport, sizeof r->viewport);
@@ -3227,32 +3261,34 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
         memcpy(r->scissor, replay->inherit.scissor, sizeof r->scissor);
         r->scissor_set = true;
     }
-    const uint32_t take = replay->inherit.raster_bound & ~r->raster_bound;
-    if (take & 1) {
-        r->blend_enable = replay->inherit.blend_enable;
-        r->blend_mask = replay->inherit.blend_mask;
-        r->unsupported_color = replay->inherit.unsupported_color;
+    for (unsigned i = RASTER_COLOR; i <= RASTER_DEPTH; ++i) {
+        const RasterWord last = {r->raster_bound & 1u << i ? 0 :
+                                 __atomic_load_n(&replay->inherit.raster[i], __ATOMIC_RELAXED)};
+        if (!last.word)
+            continue;
+        r->raster_bound |= 1u << i;
+        if (i == RASTER_COLOR) {
+            r->blend_mask = last.color.blend_mask;
+            r->blend_enable = (last.color.blend_mask & 1) != 0;
+            r->unsupported_color = last.color.unsupported;
+        } else if (i == RASTER_CHANNELS) {
+            r->color_write_masks = last.channels.masks;
+            r->color_write_mask = last.channels.masks & 15;
+        } else if (i == RASTER_POLYGON) {
+            r->cull = last.polygon.cull;
+            r->front_face = last.polygon.front_face;
+            r->polygon_mode = last.polygon.mode;
+            r->polygon_offset_fill = last.polygon.offset_fill;
+            r->unsupported_polygon = false;
+        } else {
+            r->depth_test = last.depth.test;
+            r->depth_write = last.depth.write;
+            r->depth_func = last.depth.func;
+            r->stencil_test = last.depth.stencil;
+            r->stencil_faces[0] = unpack_stencil(last.depth.front);
+            r->stencil_faces[1] = unpack_stencil(last.depth.back);
+        }
     }
-    if (take & 2) {
-        r->color_write_mask = replay->inherit.color_write_mask;
-        r->color_write_masks = replay->inherit.color_write_masks;
-    }
-    if (take & 4) {
-        r->cull = replay->inherit.cull;
-        r->front_face = replay->inherit.front_face;
-        r->polygon_mode = replay->inherit.polygon_mode;
-        r->polygon_offset_fill = replay->inherit.polygon_offset_fill;
-        r->unsupported_polygon = replay->inherit.unsupported_polygon;
-    }
-    if (take & 8) {
-        r->depth_test = replay->inherit.depth_test;
-        r->depth_write = replay->inherit.depth_write;
-        r->depth_func = replay->inherit.depth_func;
-        r->stencil_test = replay->inherit.stencil_test;
-        r->stencil_faces[0] = replay->inherit.stencil_faces[0];
-        r->stencil_faces[1] = replay->inherit.stencil_faces[1];
-    }
-    r->raster_bound |= take;
     for (unsigned stage = 0; stage < NVN_SHADER_COMPUTE; ++stage)   /* Z-A: uniform buffers bound by the caller */
         for (unsigned slot = 0; slot < UNIFORM_BUFFERS; ++slot)
             if (!r->uniform[stage][slot].address) {
@@ -3384,7 +3420,7 @@ static NvnFrontReplyKind record_draw(NvnReplay *replay, const uint64_t x[32], bo
     /* R78: the general path first. The strict path submits and waits for
      * every draw; it remains for draws the general path does not take. */
     NvnFrontReplyKind result = record_draw_general(replay, x, indexed, base_vertex, instanced, false);
-    if (result != NVN_FRONT_BOUNDARY)
+    if (result != NVN_FRONT_BOUNDARY || replay->memory_request.function) /* the latter: made again with more memory */
         return result;
     result = record_draw_strict(replay, x, indexed, base_vertex, instanced);
     if (result != NVN_FRONT_BOUNDARY)
@@ -6521,7 +6557,7 @@ NvnFrontReplyKind nvn_replay_run_job(NvnReplay *replay, NvnReplayJob *job)
     return result;
 }
 
-static HotReplayCommand lookup_hot_command(const char *key)
+static HotReplayCommand named_command(const char *key)
 {
     static const struct {
         const char *name;
@@ -6539,22 +6575,61 @@ static HotReplayCommand lookup_hot_command(const char *key)
         {"nvnCommandBufferSetTiledCacheAction", HOT_TILED_CACHE},
         {"nvnCommandBufferResetCounter", HOT_NO_EFFECT},
         {"nvnCommandBufferSetBlendColor", HOT_NO_EFFECT},
+        {"nvnCommandBufferSetDepthClamp", HOT_NO_EFFECT}, /* Z-A: depth clamp is not replayed */
+        {"nvnCommandBufferDrawArraysInstanced", HOT_DRAW_ARRAYS_INSTANCED},
+        {"nvnCommandBufferDrawElementsIndirect", HOT_DRAW_INDIRECT},
+        {"nvnCommandBufferBindColorState", HOT_BIND_COLOR},
+        {"nvnCommandBufferBindChannelMaskState", HOT_BIND_CHANNEL_MASK},
+        {"nvnCommandBufferBindPolygonState", HOT_BIND_POLYGON},
+        {"nvnCommandBufferBindDepthStencilState", HOT_BIND_DEPTH_STENCIL},
+        {"nvnCommandBufferBindMultisampleState", HOT_BIND_MULTISAMPLE},
+        {"nvnCommandBufferBindBlendState", HOT_BIND_BLEND},
+        {"nvnCommandBufferSetStencilValueMask", HOT_STENCIL_VALUE_MASK},
+        {"nvnCommandBufferSetStencilMask", HOT_STENCIL_MASK},
+        {"nvnCommandBufferSetStencilRef", HOT_STENCIL_REF},
+        {"nvnCommandBufferSetDepthBounds", HOT_DEPTH_BOUNDS},
+        {"nvnCommandBufferSetRasterizerDiscard", HOT_RASTERIZER_DISCARD},
+        {"nvnCommandBufferReportCounter", HOT_REPORT_COUNTER},
     };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i)
+        if (!strcmp(key, names[i].name))
+            return names[i].command;
+    return HOT_OTHER;
+}
+
+static HotReplayCommand lookup_hot_command(const char *key)
+{
     const uint64_t hash = ((uintptr_t)key >> 3) * UINT64_C(0x9e3779b97f4a7c15);
     static uint64_t cache[256]; /* key << 8 | command, in one word: any thread may look here */
     uint64_t *const entry = &cache[hash >> 56];
     const uint64_t cached = __atomic_load_n(entry, __ATOMIC_RELAXED);
     if (cached >> 8 == (uintptr_t)key)
         return (HotReplayCommand)(cached & 0xff);
-    HotReplayCommand command = HOT_OTHER;
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
-        if (!strcmp(key, names[i].name)) {
-            command = names[i].command;
-            break;
-        }
-    }
+    const HotReplayCommand command = named_command(key);
     __atomic_store_n(entry, (uint64_t)(uintptr_t)key << 8 | command, __ATOMIC_RELAXED);
     return command;
+}
+
+static NvnFrontReplyKind record_draw_indirect(NvnReplay *replay, const uint64_t x[32])
+{
+    const NvnFrontReplyKind result = record_draw_general(replay, x, true, false, false, true);
+    if (result != NVN_FRONT_BOUNDARY || replay->memory_request.function)
+        return result;
+    Recording *r = *find_recording(replay, x[0]);
+    note_skip("DrawElementsIndirect: unsupported draw state");
+    if (!r || !charge_recording(replay, r, 32, 0))
+        return NVN_FRONT_BOUNDARY;
+    ++skip_counts[SKIP_RECORD];
+    return NVN_FRONT_HANDLED;
+}
+
+/* DrawArraysInstanced(mode, first, count, baseInstance, instanceCount): the last two go where DrawElementsInstanced
+ * keeps them. */
+static void arrays_instanced_args(uint64_t args[32], const uint64_t x[32])
+{
+    memcpy(args, x, 32 * sizeof *args);
+    args[6] = x[4];
+    args[7] = x[5];
 }
 
 static inline NvnFrontReplyKind dispatch_hot_command(NvnReplay *replay, uint64_t x[32], HotReplayCommand command)
@@ -6575,11 +6650,31 @@ static inline NvnFrontReplyKind dispatch_hot_command(NvnReplay *replay, uint64_t
         return !r ? NVN_FRONT_INVALID_GUEST :
                charge_recording(replay, r, 8, 0) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
     }
+    case HOT_DRAW_ARRAYS_INSTANCED: {
+        uint64_t args[32];
+        arrays_instanced_args(args, x);
+        return record_draw(replay, args, false, false, true);
+    }
+    case HOT_DRAW_INDIRECT: return record_draw_indirect(replay, x);
+    case HOT_BIND_COLOR: case HOT_BIND_CHANNEL_MASK: case HOT_BIND_POLYGON: case HOT_BIND_DEPTH_STENCIL:
+    case HOT_BIND_MULTISAMPLE: case HOT_BIND_BLEND: return bind_raster_state(replay, command, x);
+    case HOT_STENCIL_VALUE_MASK: return set_stencil_value(replay, x, STENCIL_VALUE_MASK);
+    case HOT_STENCIL_MASK: return set_stencil_value(replay, x, STENCIL_WRITE_MASK);
+    case HOT_STENCIL_REF: return set_stencil_value(replay, x, STENCIL_REFERENCE);
+    case HOT_DEPTH_BOUNDS: return disable_raster_option(replay, x, 4);
+    case HOT_RASTERIZER_DISCARD: {
+        Recording *r = *find_recording(replay, x[0]);
+        if (!r)
+            return NVN_FRONT_INVALID_GUEST;
+        if (!charge_recording(replay, r, 8, 0))
+            return NVN_FRONT_BOUNDARY;
+        r->xfb_discard = (uint8_t)x[1] != 0;
+        return NVN_FRONT_HANDLED;
+    }
+    case HOT_REPORT_COUNTER: return record_timestamp(replay, x);
     default: return NVN_FRONT_NOT_OURS;
     }
 }
-
-enum { SHARED_COMMAND_BYTES = 512 }; /* more than any one of these commands takes */
 
 bool nvn_replay_records_shared(const char *static_key)
 {
@@ -6595,17 +6690,26 @@ bool nvn_replay_record_shared(NvnReplay *replay, const char *static_key, uint64_
         (command == HOT_BIND_PROGRAM && ((uint32_t)x[2] & (1u << NVN_SHADER_COMPUTE))))
         return false;
     Recording *r = *find_recording(replay, x[0]);
-    NvnFrontCommandBufferInfo info;
-    if (!r || r->xfb_active || r->xfb_discard ||
-        !nvn_front_get_command_buffer(replay->config.front, x[0], &info) ||
-        info.command_size - info.command_used < SHARED_COMMAND_BYTES)
+    if (!r || r->xfb_active || r->xfb_discard)
         return false;
-    if (command == HOT_CALL_COMMANDS)
-        return call_commands_shared(replay, r, &info, x);
+    if (command == HOT_CALL_COMMANDS) {
+        NvnFrontCommandBufferInfo info;
+        return nvn_front_get_command_buffer(replay->config.front, x[0], &info) &&
+               call_commands_shared(replay, r, &info, x);
+    }
     r->shared = true;
-    const NvnFrontReplyKind reply = command == HOT_DRAW_BASE_VERTEX || command == HOT_DRAW_INSTANCED ?
-        record_draw_general(replay, x, true, true, command == HOT_DRAW_INSTANCED, false) :
-        dispatch_hot_command(replay, x, command);
+    NvnFrontReplyKind reply;
+    if (command == HOT_DRAW_BASE_VERTEX || command == HOT_DRAW_INSTANCED) {
+        reply = record_draw_general(replay, x, true, true, command == HOT_DRAW_INSTANCED, false);
+    } else if (command == HOT_DRAW_ARRAYS_INSTANCED) {
+        uint64_t args[32];
+        arrays_instanced_args(args, x);
+        reply = record_draw_general(replay, args, false, false, true, false);
+    } else if (command == HOT_DRAW_INDIRECT) {
+        reply = record_draw_general(replay, x, true, false, false, true);
+    } else {
+        reply = dispatch_hot_command(replay, x, command);
+    }
     r->shared = false;
     return reply == NVN_FRONT_HANDLED;
 }
@@ -6708,11 +6812,9 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         return float_args ? set_depth_range(replay, x, float_args) : NVN_FRONT_INVALID_GUEST;
     if (NAME_IS("nvnCommandBufferSetDepthRanges"))
         return set_depth_range(replay, x, NULL);
-    if (!strncmp(name, "nvnCommandBufferBind", sizeof "nvnCommandBufferBind" - 1)) {
-        NvnFrontReplyKind raster = bind_raster_state(replay, name, x);
-        if (raster != NVN_FRONT_NOT_OURS)
-            return raster;
-    }
+    const HotReplayCommand command = named_command(name);
+    if (command != HOT_OTHER)
+        return dispatch_hot_command(replay, x, command);
     if (NAME_IS("nvnCommandBufferClearTexture") || NAME_IS("nvnCommandBufferClearTexturei") ||
         NAME_IS("nvnCommandBufferClearTextureui"))
         return record_clear_texture(replay, x);
@@ -6734,9 +6836,6 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         NAME_IS("nvnCommandBufferInsertDebugMarkerStatic") || NAME_IS("nvnCommandBufferInsertDebugMarkerDynamic") ||
         NAME_IS("nvnCommandBufferPopDebugGroupGraphics") || NAME_IS("nvnCommandBufferPopDebugGroupCompute") ||
         NAME_IS("nvnCommandBufferSetTiledCacheTileSize") ||
-        NAME_IS("nvnCommandBufferSetDepthClamp") ||   /* Z-A: depth clamp is not replayed */
-        NAME_IS("nvnCommandBufferResetCounter") ||    /* Z-A: counters are not measured */
-        NAME_IS("nvnCommandBufferSetRasterizerDiscard") ||
         /* Z-A: conditional rendering; everything renders (no occlusion-query predication yet) */
         NAME_IS("nvnCommandBufferSetRenderEnable") || NAME_IS("nvnCommandBufferSetRenderEnableConditional") ||
         NAME_IS("nvnCommandBufferSetComputeEnable") || NAME_IS("nvnCommandBufferSetComputeEnableConditional") ||
@@ -6776,7 +6875,6 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         NAME_IS("nvnCommandBufferSetInnerTessellationLevels") ||
         NAME_IS("nvnCommandBufferSetOuterTessellationLevels") ||
         NAME_IS("nvnCommandBufferSetGeometryProcessingMode") ||
-        NAME_IS("nvnCommandBufferSetBlendColor") ||
         NAME_IS("nvnCommandBufferBeginTransformFeedback") || NAME_IS("nvnCommandBufferEndTransformFeedback") ||
         NAME_IS("nvnCommandBufferBindTransformFeedbackBuffer") ||
         NAME_IS("nvnCommandBufferDrawTransformFeedback")) {
@@ -6790,8 +6888,6 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         const size_t bytes = strstr(name, "Draw") ? 16 : strstr(name, "Bind") ? 16 : 8;
         if (!charge_recording(replay, r, bytes, 0))
             return NVN_FRONT_BOUNDARY;
-        if (NAME_IS("nvnCommandBufferSetRasterizerDiscard"))
-            r->xfb_discard = (uint8_t)x[1] != 0;
         if (strstr(name, "TransformFeedback")) {
             if (NAME_IS("nvnCommandBufferBindTransformFeedbackBuffer") && (uint32_t)x[1] < 4)
                 r->xfb_outputs[(uint32_t)x[1]] = (BufferRange){x[2], (size_t)x[3]};
@@ -6814,17 +6910,7 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
             ++skip_counts[SKIP_RECORD];
         return NVN_FRONT_HANDLED;
     }
-    if (NAME_IS("nvnCommandBufferSetTiledCacheAction"))
-        return disable_tiled_cache(replay, x);
-    if (NAME_IS("nvnCommandBufferSetStencilValueMask"))
-        return set_stencil_value(replay, x, STENCIL_VALUE_MASK);
-    if (NAME_IS("nvnCommandBufferSetStencilMask"))
-        return set_stencil_value(replay, x, STENCIL_WRITE_MASK);
-    if (NAME_IS("nvnCommandBufferSetStencilRef"))
-        return set_stencil_value(replay, x, STENCIL_REFERENCE);
-    if (NAME_IS("nvnCommandBufferSetDepthBounds") ||
-        NAME_IS("nvnCommandBufferSetPrimitiveRestart") ||
-        NAME_IS("nvnCommandBufferSetRasterizerDiscard"))
+    if (NAME_IS("nvnCommandBufferSetPrimitiveRestart"))
         return disable_raster_option(replay, x, 4);
     if (NAME_IS("nvnCommandBufferSetPolygonOffsetClamp"))
         return set_polygon_offset(replay, x[0], float_args);
@@ -6834,32 +6920,10 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
         return record_draw(replay, x, false, false, false);
     if (NAME_IS("nvnCommandBufferDrawElements"))
         return record_draw(replay, x, true, false, false);
-    if (NAME_IS("nvnCommandBufferDrawElementsBaseVertex"))
-        return dispatch_hot_command(replay, x, HOT_DRAW_BASE_VERTEX);
-    if (NAME_IS("nvnCommandBufferDrawElementsInstanced"))
-        return dispatch_hot_command(replay, x, HOT_DRAW_INSTANCED);
-    if (NAME_IS("nvnCommandBufferDrawArraysInstanced")) {
-        /* 1.2.4: (cmd, mode, first, count, baseInstance, instanceCount). First seen loading a save
-         * in the evening (TRIANGLE_STRIP, 4 vertices, 8 instances); unhandled, it stopped the game.
-         * The instance arguments go where DrawElementsInstanced keeps them (x[6], x[7]). */
-        uint64_t args[32];
-        memcpy(args, x, sizeof args);
-        args[6] = x[4];
-        args[7] = x[5];
-        return record_draw(replay, args, false, false, true);
-    }
-    if (NAME_IS("nvnCommandBufferDrawArraysIndirect") ||
-        NAME_IS("nvnCommandBufferDrawElementsIndirect")) {
-        const bool elements = strstr(name, "DrawElements") != NULL;
-        if (elements) {
-            const NvnFrontReplyKind result = record_draw_general(replay, x, true, false, false, true);
-            if (result != NVN_FRONT_BOUNDARY || replay->memory_request.function)
-                return result;
-        }
+    if (NAME_IS("nvnCommandBufferDrawArraysIndirect")) {
         Recording *r = *find_recording(replay, x[0]);
-        note_skip(elements ? "DrawElementsIndirect: unsupported draw state"
-                           : "DrawArraysIndirect skipped (not replayed yet)");
-        if (!r || !charge_recording(replay, r, elements ? 32 : 24, 0))
+        note_skip("DrawArraysIndirect skipped (not replayed yet)");
+        if (!r || !charge_recording(replay, r, 24, 0))
             return NVN_FRONT_BOUNDARY;
         ++skip_counts[SKIP_RECORD];
         return NVN_FRONT_HANDLED;
