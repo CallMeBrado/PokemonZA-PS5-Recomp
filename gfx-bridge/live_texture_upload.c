@@ -427,9 +427,9 @@ typedef struct {
 } DeferredTextureUpload;
 
 /* The game's button prompts are small BC5 textures, one per button, copied into every UI layout (icon_key_a_00, ...).
- * The first channel is the symbol, the second the button's shape. With PlayStation or Xbox prompts the symbols are
- * replaced as the texture is uploaded; a texture is recognised by a hash of its blocks (za_button_icons.h,
- * ps5/scripts/gen-za-icons.py). */
+ * The first channel is the symbol, the second the button's shape. The camera's icons carry a button of their own; its
+ * shutter is in colour (BC3). With PlayStation or Xbox prompts the symbols are replaced as the texture is uploaded; a
+ * texture is recognised by a hash of its blocks (za_button_icons.h, ps5/scripts/gen-za-icons.py). */
 /* R96: the title screen's "PRESS (A)", and a flag any draw sampling it sets; present reads and clears it to show the
  * "PlayStation Edition" banner while the title screen is up. */
 void *volatile pokopia_title_texture;
@@ -439,7 +439,8 @@ static uint8_t *button_icon_patch(PokopiaVkTexture *texture, VkExtent2D extent, 
                                   const uint8_t *linear, size_t bytes)
 {
     enum { BLOCK = 16, ICONS = sizeof za_button_icons / sizeof za_button_icons[0] };
-    if (texture->format != VK_FORMAT_BC5_UNORM_BLOCK || mip || layers != 1 || extent.height > 64 || bytes % 8)
+    const bool color = texture->format == VK_FORMAT_BC3_UNORM_BLOCK || texture->format == VK_FORMAT_BC3_SRGB_BLOCK;
+    if ((!color && texture->format != VK_FORMAT_BC5_UNORM_BLOCK) || mip || layers != 1 || extent.height > 140 || bytes % 8)
         return NULL;
     const size_t columns = (extent.width + 3) / 4;
     const ZaButtonIcon *icon = za_button_icons;
@@ -455,7 +456,7 @@ static uint8_t *button_icon_patch(PokopiaVkTexture *texture, VkExtent2D extent, 
     }
     while (icon < za_button_icons + ICONS && icon->hash != hash)
         ++icon;
-    if (icon == za_button_icons + ICONS)
+    if (icon == za_button_icons + ICONS || icon->color != color)
         return NULL;
     if (extent.width == 640)
         pokopia_title_texture = texture;
@@ -471,7 +472,7 @@ static uint8_t *button_icon_patch(PokopiaVkTexture *texture, VkExtent2D extent, 
                                          (pokopia_settings.confirm == POKOPIA_CONFIRM_CROSS)];
     for (size_t y = icon->y / 4; y < (size_t)(icon->y + icon->height) / 4; ++y)
         for (size_t x = icon->x / 4; x < (size_t)(icon->x + icon->width) / 4; ++x, symbol += BLOCK / 2)
-            memcpy(patched + (y * columns + x) * BLOCK, symbol, BLOCK / 2);
+            memcpy(patched + (y * columns + x) * BLOCK + (color ? BLOCK / 2 : 0), symbol, BLOCK / 2);
     return patched;
 }
 

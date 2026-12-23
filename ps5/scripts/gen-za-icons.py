@@ -5,7 +5,9 @@
 The game draws its button prompts from small BC5 textures, one per button (icon_key_a_00, ...), copied into every
 layout that needs them. Their second channel is the button's shape, their first the symbol on it, dark on white. This
 script draws new symbols and writes them as BC4 blocks to gfx-bridge/za_button_icons.h; the bridge puts them into the
-first channel when it uploads such a texture (live_texture_upload.c), recognising it by a hash of its blocks.
+first channel when it uploads such a texture (live_texture_upload.c), recognising it by a hash of its blocks. The
+camera's own icons (photomode_icon_..) hold a picture with a small button on it; one of them is in colour (BC3), and
+gets colour blocks. Only the middle of the button is replaced there.
 
 Everything in the header is drawn here. The game's textures are read for that hash and for the symbols' places only.
 
@@ -48,7 +50,9 @@ ICONS = {
     "icon_key_plus_00": [OPTIONS], "icon_key_plus_01": [OPTIONS], "icon_key_minus_00": [PAD],
     "icon_key_stick_l_push_00": [("L3", "LS")], "icon_key_stick_r_push_00": [("R3", "RS")],
     "grptext_title_key_guide_00": [A],
+    "photomode_icon_00": [X], "photomode_icon_02": [OPTIONS], "photomode_icon_03": [Y], "photomode_icon_05": [A],
 }
+CONFIRM = ("icon_key_a_", "icon_key_b_", "grptext", "photomode_icon_05")
 SWAP = {"circle": "cross", "cross": "circle", "A": "B", "B": "A"}  # with Cross (Xbox: A) confirming
 
 
@@ -87,20 +91,20 @@ def files(pack, oodle):
 
 
 def textures(data):
-    """(name, width, height, block height log2, blocks) of the BC5 textures of every BNTX in data."""
+    """(name, width, height, block height log2, colour, blocks) of the BC5 and BC3 textures of every BNTX in data."""
     at = data.find(b"BNTX\0\0\0\0")
     while at >= 0:
         def u(fmt, offset):
             return struct.unpack_from("<" + fmt, data, at + offset)[0]
         for i in range(u("I", 0x24)):
             t = u("Q", u("Q", 0x28) + 8 * i)
-            if data[at + t:at + t + 4] != b"BRTI" or u("I", t + 0x1c) >> 8 != 0x1e:
+            if data[at + t:at + t + 4] != b"BRTI" or u("I", t + 0x1c) >> 8 not in (0x1c, 0x1e):
                 continue
             name = u("Q", t + 0x60)
             text = data[at + name + 2:at + name + 2 + u("H", name)].decode("latin1")
             pixels = at + u("Q", u("Q", t + 0x70))
             yield (text.split("^")[0], u("I", t + 0x24), u("I", t + 0x28), u("I", t + 0x34),
-                   data[pixels:pixels + u("I", t + 0x50)])
+                   u("I", t + 0x1c) >> 8 == 0x1c, data[pixels:pixels + u("I", t + 0x50)])
         at = data.find(b"BNTX\0\0\0\0", at + 8)
 
 
@@ -143,6 +147,35 @@ def bc4_encode(image):
             palette = np.array([a, z] + [((7 - k) * a + k * z) // 7 for k in range(1, 7)])
             index = np.abs(p[:, None] - palette[None]).argmin(1)
             out += bytes((a, z)) + sum(int(v) << 3 * k for k, v in enumerate(index)).to_bytes(6, "little")
+    return bytes(out)
+
+
+def rgb565(c):
+    return np.array([(c >> 11) * 255 // 31, (c >> 5 & 63) * 255 // 63, (c & 31) * 255 // 31])
+
+
+def bc1_decode(blocks, columns, rows):
+    """The colours of BC3 blocks."""
+    image = np.zeros((rows * 4, columns * 4, 3), np.uint8)
+    for i in range(columns * rows):
+        first, second, bits = struct.unpack_from("<HHI", blocks, i * 16 + 8)
+        a, z = rgb565(first), rgb565(second)
+        palette = [a, z, (2 * a + z) // 3, (a + 2 * z) // 3]
+        y, x = i // columns * 4, i % columns * 4
+        image[y:y + 4, x:x + 4] = np.array([palette[bits >> 2 * k & 3] for k in range(16)]).reshape(4, 4, 3)
+    return image
+
+
+def bc1_encode(image, ink, paper):
+    """Colour blocks of a grey image: 0 is ink, 255 paper."""
+    pack = lambda c: int(c[0]) >> 3 << 11 | int(c[1]) >> 2 << 5 | int(c[2]) >> 3
+    first, second = pack(paper), pack(ink)
+    assert first > second
+    out = bytearray()
+    for y in range(0, image.shape[0], 4):
+        for x in range(0, image.shape[1], 4):
+            step = np.rint((255 - image[y:y + 4, x:x + 4].astype(int).ravel()) / 85).astype(int)
+            out += struct.pack("<HHI", first, second, sum((0, 2, 3, 1)[v] << 2 * k for k, v in enumerate(step)))
     return bytes(out)
 
 
@@ -216,6 +249,21 @@ def places(name, letter, shape, count):
         rows = np.nonzero((shape[:, disc] > 128).any(1))[0]
         cx, cy, size = disc.mean() + .5, rows.mean() + .5, len(disc)
         return [(cx, cy, size * .42, size * .7)]
+    if name.startswith("photomode"):  # the button is the blob in the lower right corner
+        solid = shape > 128
+        ys, xs = np.nonzero(solid)
+        todo, disc = [max(zip(ys, xs), key=sum)], np.zeros_like(solid)
+        while todo:
+            y, x = todo.pop()
+            if solid[y, x] and not disc[y, x]:
+                disc[y, x] = True
+                todo += [(v, w) for v, w in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1))
+                         if 0 <= v < solid.shape[0] and 0 <= w < solid.shape[1]]
+        ys, xs = np.nonzero(disc)
+        cx, cy, radius = (xs.min() + xs.max() + 1) / 2, (ys.min() + ys.max() + 1) / 2, (xs.max() - xs.min() + 1) / 2
+        yy, xx = np.mgrid[:shape.shape[0], :shape.shape[1]] + .5
+        ys, xs = np.nonzero((np.hypot(xx - cx, yy - cy) < radius - 2.5) & (letter < 110))
+        return [(cx, cy, max(ys.max() - ys.min(), xs.max() - xs.min()) + 1, radius * 1.5)]
     out, width = [], shape.shape[1] / count
     for i in range(count):
         a, b = round(i * width), round((i + 1) * width)
@@ -228,12 +276,12 @@ def places(name, letter, shape, count):
     return out
 
 
-def rounded(places_, size, title):
-    """Block-aligned area to replace (x, y, width, height): everything, but only the disc's middle in the title text."""
-    if not title:
+def rounded(places_, size, share):
+    """Block-aligned area to replace (x, y, width, height): everything, or share of the letter's height each way."""
+    if not share:
         return 0, 0, size[0], size[1]
     cx, cy, height, _ = places_[0]
-    half = height * .8
+    half = height * share
     x0, y0 = int((cx - half) // 4 * 4), int((cy - half) // 4 * 4)
     return x0, y0, int(-(-(cx + half) // 4) * 4) - x0, int(-(-(cy + half) // 4) * 4) - y0
 
@@ -255,44 +303,52 @@ def main():
             at, size = offsets[name_hash(pack)]
             f.seek(at)
             for data in files(f.read(size), oodle):
-                for name, width, height, log2, blocks in textures(data):
+                for name, width, height, log2, colour, blocks in textures(data):
                     if name in ICONS:
                         blocks = untile(blocks, width, height, log2)
-                        found[fnv64(blocks)] = (name, width, height, blocks)
+                        found[fnv64(blocks)] = (name, width, height, colour, blocks)
     missing = set(ICONS) - {name for name, *_ in found.values()}
     if missing:
         raise SystemExit("not found: " + ", ".join(sorted(missing)))
 
     arrays, rows, cells = {}, [], []
-    for key, (name, width, height, blocks) in sorted(found.items(), key=lambda item: (item[1][0], item[0])):
+    for key, (name, width, height, colour, blocks) in sorted(found.items(), key=lambda item: (item[1][0], item[0])):
         columns, lines = (width + 3) // 4, (height + 3) // 4
         letter, shape = (bc4_decode(blocks, columns, lines, 16, first) for first in (0, 8))
+        if colour:
+            shape, rgb = letter, bc1_decode(blocks, columns, lines)
+            letter = rgb.mean(2).astype(np.uint8)
         spots = places(name, letter, shape, len(ICONS[name]))
-        x, y, w, h = rounded(spots, (columns * 4, lines * 4), name.startswith("grptext"))
+        x, y, w, h = rounded(spots, (columns * 4, lines * 4),
+                             {"grpt": .8, "phot": .62}.get(name[:4]))
+        if colour:
+            button = rgb[y:y + h, x:x + w].reshape(-1, 3)
+            order = button.astype(int).sum(1).argsort()
+            ink, paper = button[order[0]], button[order[-1]]
         pointers = []
         for style in (0, 1):
             for cross in (False, True):
                 symbols = [pair[style] for pair in ICONS[name]]
-                if cross and name.startswith(("icon_key_a_", "icon_key_b_", "grptext")):
+                if cross and name.startswith(CONFIRM):
                     symbols = [SWAP[s] for s in symbols]
                 image = Image.new("L", (columns * 4 * SS, lines * 4 * SS), 255)
                 d = ImageDraw.Draw(image)
                 for symbol, (cx, cy, size, room) in zip(symbols, spots):
                     draw(d, symbol, cx * SS, cy * SS, size * SS, room * SS)
                 pixels = np.array(image.resize((columns * 4, lines * 4), Image.BOX))[y:y + h, x:x + w]
-                data = bc4_encode(pixels)
+                data = bc1_encode(pixels, ink, paper) if colour else bc4_encode(pixels)
                 pointers.append(arrays.setdefault(data, f"za_icon_{len(arrays)}"))
                 if args.preview and (cross is False or pointers[-1] != pointers[-2]):
                     full = letter.copy()
-                    full[y:y + h, x:x + w] = bc4_decode(data, w // 4, h // 4, 8, 0)
+                    full[y:y + h, x:x + w] = pixels if colour else bc4_decode(data, w // 4, h // 4, 8, 0)
                     a = shape.astype(float) / 255
                     if name.startswith("grptext"):
                         full, a = full[:, max(0, x - 60):x + w + 60], a[:, max(0, x - 60):x + w + 60]
                     cells.append(Image.fromarray((full * a + 90 * (1 - a)).astype(np.uint8)))
-        rows.append(f"    {{UINT64_C({key:#018x}), {width}, {height}, {x}, {y}, {w}, {h}, {{{', '.join(pointers)}}}}}, /* {name} */")
+        rows.append(f"    {{UINT64_C({key:#018x}), {width}, {height}, {x}, {y}, {w}, {h}, {int(colour)}, {{{', '.join(pointers)}}}}}, /* {name} */")
 
     text = ["/* GENERATED by ps5/scripts/gen-za-icons.py - do not edit.",
-            " * Button symbols drawn by that script (BC4 blocks) for the first channel of the game's icon_key BC5 textures. */",
+            " * Button symbols drawn by that script (BC4 blocks, or BC1 for the colour icon) for the game's icon textures. */",
             "#ifndef POKOPIA_ZA_BUTTON_ICONS_H", "#define POKOPIA_ZA_BUTTON_ICONS_H", "", "#include <stdint.h>", ""]
     for data, name in arrays.items():
         text.append(f"static const uint8_t {name}[{len(data)}] = {{")
@@ -300,6 +356,7 @@ def main():
         text.append("};")
     text += ["", "typedef struct {", "    uint64_t hash; /* FNV-1a over the texture's BC5 blocks as 64-bit words */",
              "    uint16_t texture_width, texture_height, x, y, width, height;",
+             "    uint16_t color; /* BC3: colour blocks, instead of BC5's first channel */",
              "    const uint8_t *blocks[4]; /* PlayStation, the same with Cross confirming, Xbox, the same with A confirming */",
              "} ZaButtonIcon;", "", "static const ZaButtonIcon za_button_icons[] = {"] + rows + ["};", "", "#endif", ""]
     OUT.write_text("\n".join(text), encoding="utf-8", newline="\n")
