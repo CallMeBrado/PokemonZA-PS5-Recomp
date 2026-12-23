@@ -1,13 +1,24 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Compares every packed vector helper (neon_packed.h) with the scalar one it replaces, on unusual and random registers.
+ * Compares every packed vector helper (neon_packed.h) with the scalar one it replaces, and the local flags of game_unit.h
+ * with the ones in the Ctx, on unusual and random registers.
  *   python prepare-packed-floats.py <nxrecomp headers> <dir>    prints the folder with the prepared copy
  *   clang++ -std=c++20 -O2 -march=znver2 -ffp-contract=off -I <folder>/include test_neon_packed.cpp -o test && ./test */
 #include <nxrecomp/cxx.h>
+/* the recompiler's own flag helpers, before game_unit.h replaces them */
+static int plain_cond(const Ctx *c, int cc) { return cond(c, cc); }
+static uint64_t plain_adds64(Ctx *c, uint64_t a, uint64_t b, uint32_t carry) { return adds64(c, a, b, carry); }
+static uint32_t plain_adds32(Ctx *c, uint32_t a, uint32_t b, uint32_t carry) { return adds32(c, a, b, carry); }
+static void plain_logic(Ctx *c, uint64_t r, bool wide) { if (wide) logic64(c, r); else logic32(c, (uint32_t)r); }
+static void plain_set(Ctx *c, int nzcv) { set_nzcv(c, nzcv); }
+static uint64_t plain_get(const Ctx *c) { return get_nzcv(c); }
+static void plain_fcmp(Ctx *c, double a, double b) { fcmp(c, a, b); }
+#include "game_unit.h"
+#undef C
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
 
-extern "C" { void stx_diag(Ctx *, uint64_t, uint64_t, uint64_t, uint64_t, int) {} }
+extern "C" { void stx_diag(__attribute__((noescape)) Ctx *, uint64_t, uint64_t, uint64_t, uint64_t, int) {} }
 
 static uint64_t seed = 88172645463325252ull;
 static uint64_t next() { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; }
@@ -85,8 +96,42 @@ static void same(const V128 &want, const V128 &got, const char *what, const V128
         v_tbl_scalar(&a, 4, 30, len, 9, q, tbx); v_tbl(&b, 4, 30, len, 9, q, tbx); \
         same(a.v[4], b.v[4], "tbl", d0, a.v[30], a.v[9]); }
 
+template <int CC>
+static void same_conditions(const Ctx *c, const nxu::Flags &nxu_flags) {
+    ++checks;
+    if ((plain_cond(c, CC) != 0) != (cond(c, CC)) || plain_get(c) != get_nzcv(c)) { printf("condition %d differs\n", CC); exit(1); }
+    if constexpr (CC < 15) same_conditions<CC + 1>(c, nxu_flags);
+}
+static uint64_t whole() {
+    static const uint64_t special[] = {0, 1, ~0ull, 1ull << 63, ~(1ull << 63), 1ull << 31, 0x7fffffff, 0xffffffff, 0xffffffff80000000ull};
+    const uint64_t r = next();
+    return r & 1 ? special[(r >> 32) % (sizeof special / sizeof *special)] : r & 2 ? (uint64_t)((int64_t)r >> 58) : next();
+}
+static void flags(int rounds) {
+    static Ctx plain;
+    Ctx *const c = &plain;
+    nxu::Flags nxu_flags{};
+    for (int i = 0; i < rounds; ++i) {
+        const uint64_t a = whole(), b = next() % 4 ? whole() : a;
+        const V128 x = reg(), y = reg();
+        for (uint32_t carry = 0; carry < 2; ++carry) {
+            if (plain_adds64(c, a, ~b, carry) != adds64(c, a, ~b, carry)) exit(printf("adds64 differs\n"));
+            same_conditions<0>(c, nxu_flags);
+            if (plain_adds32(c, (uint32_t)a, ~(uint32_t)b, carry) != adds32(c, (uint32_t)a, ~(uint32_t)b, carry)) exit(printf("adds32 differs\n"));
+            same_conditions<0>(c, nxu_flags);
+        }
+        plain_logic(c, a, true); logic64(c, a); same_conditions<0>(c, nxu_flags);
+        plain_logic(c, a, false); logic32(c, (uint32_t)a); same_conditions<0>(c, nxu_flags);
+        plain_set(c, (int)(a & 15)); set_nzcv(c, (int)(a & 15)); same_conditions<0>(c, nxu_flags);
+        plain_fcmp(c, x.df[0], y.df[0]); fcmp(c, x.df[0], y.df[0]); same_conditions<0>(c, nxu_flags);
+        plain_fcmp(c, x.f[0], y.f[0]); fcmp(c, (double)x.f[0], (double)y.f[0]); same_conditions<0>(c, nxu_flags);
+        plain_fcmp(c, x.f[1], x.f[1]); fcmp(c, (double)x.f[1], (double)x.f[1]); same_conditions<0>(c, nxu_flags);
+    }
+}
+
 int main(int argc, char **argv) {
     const int rounds = argc > 1 ? atoi(argv[1]) : 200000;
+    flags(rounds);
     F3ALL(F_ADD); F3ALL(F_SUB); F3ALL(F_MUL); F3ALL(F_DIV); F3ALL(F_MLA); F3ALL(F_MLS); F3ALL(F_MAX); F3ALL(F_MIN); F3ALL(F_MAXNM);
     F3ALL(F_MINNM); F3ALL(F_ABD); F3ALL(F_CMEQ); F3ALL(F_CMGE); F3ALL(F_CMGT); F3ALL(F_RECPS); F3ALL(F_RSQRTS);
     F3(F_ADDP, 0, 2); F3(F_ADDP, 0, 4); F3(F_ADDP, 1, 2);

@@ -23,13 +23,15 @@ CTX_EDITS = [
     # The PS5 SDK's sys/cdefs.h defines __restrict as nothing in C++. The game's functions take `Ctx *__restrict c`; without it
     # every write to game memory may change any guest register, and the compiler reloads them all.
     (b"#include <math.h>\n", b"#include <math.h>\n#include <immintrin.h>\n#undef __restrict\n"),
-    # The runtime's functions keep no pointer to the Ctx they are given (see wrap_unit in winbuild.py).
+    # The runtime's functions keep no pointer to the Ctx they are given (see game_units.py).
     (b"void call_indirect(Ctx *c, uint64_t addr);\n",
      b"#pragma clang attribute push(__attribute__((noescape)), apply_to = variable(is_parameter))\n"
      b"void call_indirect(Ctx *c, uint64_t addr);\n"),
     (b"void stx_diag(Ctx *c, uint64_t a, uint64_t expected, uint64_t seen, uint64_t v, int bits);\n",
      b"void stx_diag(Ctx *c, uint64_t a, uint64_t expected, uint64_t seen, uint64_t v, int bits);\n"
      b"#pragma clang attribute pop\n"),
+    # c->C of an ADC, by way of game_unit.h
+    (b"} Ctx;\n", b"    static uint64_t flag_value(bool flag) { return flag; }\n} Ctx;\n"),
     (b"static inline V128 rdv(uint64_t a, int n) { V128 v; v.d[0] = 0; v.d[1] = 0; memcpy(&v, (void *)(uintptr_t)a, (size_t)n); return v; }",
      b"static inline V128 rdv(uint64_t a, int n) {\n"
      b"    const void *p = (const void *)(uintptr_t)a; V128 v; __m128i x = _mm_setzero_si128();\n"
@@ -143,6 +145,8 @@ def prepare(source, destination, flags):
     headers["neon.h"] = patch_neon(headers["neon.h"].replace(b"\r\n", b"\n"))
     headers["fpexact.h"] = patch_fpexact(headers["fpexact.h"])
     headers["ctx.h"] = edit(headers["ctx.h"].replace(b"\r\n", b"\n"), CTX_EDITS, "ctx.h")
+
+    headers["game_unit.h"] = Path(__file__).with_name("game_unit.h").read_bytes().replace(b"\r\n", b"\n")
 
     digest = hashlib.sha256(Path(__file__).with_name("compile-game.sh").read_bytes())
     for flag in flags:

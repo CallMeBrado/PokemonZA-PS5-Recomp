@@ -60,6 +60,10 @@ DEFAULT_CONFIG = {
 }
 
 
+# Where the recompiled modules are loaded.
+GAME_MODULES = {"main": "7100000000", "sdk": "7500000000"}
+
+
 class Fail(Exception):
     pass
 
@@ -218,20 +222,6 @@ def prepare_za_patch(name, source, folder):
     if not dest.is_file() or dest.read_bytes() != data:
         folder.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    return dest
-
-
-def wrap_unit(source, folder):
-    """A unit that includes `source` with every function parameter marked noescape: a call may use the Ctx it is given but
-    keeps no pointer to it, so the caller's registers stay private to it (see build_game's flags)."""
-    text = ("#include <nxrecomp/cxx.h>\n"
-            "#pragma clang attribute push(__attribute__((noescape)), apply_to = variable(is_parameter))\n"
-            f'#include "{source.as_posix()}"\n'
-            "#pragma clang attribute pop\n").encode()
-    dest = folder / source.name
-    if not dest.is_file() or dest.read_bytes() != text:
-        folder.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(text)
     return dest
 
 
@@ -446,7 +436,7 @@ class Build:
     def build_game(self):
         # The guest's registers live in the Ctx every function gets a pointer to. The compiler keeps them in host registers
         # across the game's memory writes only when it can prove that nobody else holds that pointer. It stops looking after
-        # 100 uses unless told otherwise, and most functions of the game have more. See also wrap_unit.
+        # 100 uses unless told otherwise, and most functions of the game have more. See also game_units.py.
         # 128-bit vectors: the game has no wider ones, and 256-bit code costs a vzeroupper before every call.
         flags = ["-std=c++20", "-march=znver2", "-mcx16", "-O2", "-fPIC", "-fno-exceptions", "-fno-rtti",
                  "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", "-mprefer-vector-width=128",
@@ -463,6 +453,7 @@ class Build:
                 raise Fail(f"missing lifted module {name}: {lift}")
             obj = packed / f"obj-{name}"
             units = []
+            sources = []
             for source in sorted(lift.glob("*.cpp")):
                 extra = ["-I", str(packed / "include")]
                 obj_dir = obj
@@ -474,10 +465,23 @@ class Build:
                     source = prepare_za_patch(name, source, packed / f"za-{name}")
                     extra += ["-I", str(lift)]
                     obj_dir = packed / f"obj-za-{name}"
-                units.append((wrap_unit(source, packed / f"units-{name}"), obj_dir / (source.stem + ".o"), extra + flags))
+                if source.stem.startswith("c_"):     # code; the rest are the module's tables
+                    sources.append(source)
+                    source = packed / f"units-{name}" / source.name
+                units.append((source, obj_dir / (source.stem + ".o"), extra + flags))
+            self.wrap_units(name, sources, packed / f"units-{name}")
             self.compile_all(units, f"game {name}")
             self.archive([u[1] for u in units], self.work / f"libpokopia-{name}-ps5.a")
         self.build_glue()
+
+    def wrap_units(self, name, sources, folder):
+        """The small files that are compiled in place of the game's units, see game_units.py."""
+        result = subprocess.run([sys.executable, "-B", str(HERE / "game_units.py"), name, str(self.cfg["modules_dir"] / f"{name}.bin"),
+                                 GAME_MODULES[name], str(folder)], input="\n".join(map(str, sources)), capture_output=True, text=True)
+        if result.returncode:
+            raise Fail(f"preparing the units of {name}: {(result.stdout + result.stderr)[-2000:]}")
+        for line in result.stdout.splitlines():
+            log(line)
 
     def build_glue(self):
         """compile-game.sh's glue: the game side of ps5/game-api and the recompiled rtld."""
