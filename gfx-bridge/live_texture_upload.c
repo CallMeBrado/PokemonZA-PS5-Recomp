@@ -428,8 +428,9 @@ typedef struct {
 
 /* The game's button prompts are small BC5 textures, one per button, copied into every UI layout (icon_key_a_00, ...).
  * The first channel is the symbol, the second the button's shape. The camera's icons carry a button of their own; its
- * shutter is in colour (BC3). With PlayStation or Xbox prompts the symbols are replaced as the texture is uploaded; a
- * texture is recognised by a hash of its blocks (za_button_icons.h, ps5/scripts/gen-za-icons.py). */
+ * shutter is in colour (BC3). The controller in the options is BC4. With PlayStation or Xbox prompts the symbols are
+ * replaced as the texture is uploaded; a texture is recognised by a hash of its blocks, and has one or more areas to
+ * replace (za_button_icons.h, ps5/scripts/gen-za-icons.py). */
 /* R96: the title screen's "PRESS (A)", and a flag any draw sampling it sets; present reads and clears it to show the
  * "PlayStation Edition" banner while the title screen is up. */
 void *volatile pokopia_title_texture;
@@ -438,15 +439,23 @@ volatile int pokopia_title_drawn;
 static uint8_t *button_icon_patch(PokopiaVkTexture *texture, VkExtent2D extent, uint32_t mip, uint32_t layers,
                                   const uint8_t *linear, size_t bytes)
 {
-    enum { BLOCK = 16, ICONS = sizeof za_button_icons / sizeof za_button_icons[0] };
-    const bool color = texture->format == VK_FORMAT_BC3_UNORM_BLOCK || texture->format == VK_FORMAT_BC3_SRGB_BLOCK;
-    if ((!color && texture->format != VK_FORMAT_BC5_UNORM_BLOCK) || mip || layers != 1 || extent.height > 140 || bytes % 8)
+    enum { BC5, BC3, BC4, NEW = 8 }; /* ZaButtonIcon.format; the bytes replaced in a block */
+    const ZaButtonIcon *const end = za_button_icons + sizeof za_button_icons / sizeof za_button_icons[0];
+    unsigned format;
+    switch (texture->format) {
+    case VK_FORMAT_BC5_UNORM_BLOCK: format = BC5; break;
+    case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: format = BC3; break;
+    case VK_FORMAT_BC4_UNORM_BLOCK: format = BC4; break;
+    default: return NULL;
+    }
+    if (mip || layers != 1 || bytes % 8)
         return NULL;
-    const size_t columns = (extent.width + 3) / 4;
+    const size_t columns = (extent.width + 3) / 4, block = format == BC4 ? 8 : 16;
     const ZaButtonIcon *icon = za_button_icons;
-    while (icon < za_button_icons + ICONS && (icon->texture_width != extent.width || icon->texture_height != extent.height))
+    while (icon < end && (icon->format != format || icon->texture_width != extent.width ||
+                          icon->texture_height != extent.height))
         ++icon;
-    if (icon == za_button_icons + ICONS || bytes != columns * ((extent.height + 3) / 4) * BLOCK)
+    if (icon == end || bytes != columns * ((extent.height + 3) / 4) * block)
         return NULL;
     uint64_t hash = UINT64_C(0xcbf29ce484222325);
     for (size_t i = 0; i < bytes; i += 8) {
@@ -454,9 +463,9 @@ static uint8_t *button_icon_patch(PokopiaVkTexture *texture, VkExtent2D extent, 
         memcpy(&word, linear + i, sizeof word);
         hash = (hash ^ word) * UINT64_C(0x100000001b3);
     }
-    while (icon < za_button_icons + ICONS && icon->hash != hash)
+    while (icon < end && icon->hash != hash)
         ++icon;
-    if (icon == za_button_icons + ICONS || icon->color != color)
+    if (icon == end || icon->format != format)
         return NULL;
     if (extent.width == 640)
         pokopia_title_texture = texture;
@@ -468,11 +477,13 @@ static uint8_t *button_icon_patch(PokopiaVkTexture *texture, VkExtent2D extent, 
     if (!patched)
         return NULL;
     memcpy(patched, linear, bytes);
-    const uint8_t *symbol = icon->blocks[2 * (pokopia_settings.prompts == POKOPIA_PROMPTS_XBOX) +
-                                         (pokopia_settings.confirm == POKOPIA_CONFIRM_CROSS)];
-    for (size_t y = icon->y / 4; y < (size_t)(icon->y + icon->height) / 4; ++y)
-        for (size_t x = icon->x / 4; x < (size_t)(icon->x + icon->width) / 4; ++x, symbol += BLOCK / 2)
-            memcpy(patched + (y * columns + x) * BLOCK + (color ? BLOCK / 2 : 0), symbol, BLOCK / 2);
+    for (; icon < end && icon->hash == hash; ++icon) {
+        const uint8_t *symbol = icon->blocks[2 * (pokopia_settings.prompts == POKOPIA_PROMPTS_XBOX) +
+                                             (pokopia_settings.confirm == POKOPIA_CONFIRM_CROSS)];
+        for (size_t y = icon->y / 4; y < (size_t)(icon->y + icon->height) / 4; ++y)
+            for (size_t x = icon->x / 4; x < (size_t)(icon->x + icon->width) / 4; ++x, symbol += NEW)
+                memcpy(patched + (y * columns + x) * block + (format == BC3 ? 8 : 0), symbol, NEW);
+    }
     return patched;
 }
 
