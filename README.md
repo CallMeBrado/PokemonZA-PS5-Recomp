@@ -19,7 +19,8 @@ shaders now use 32-lane subgroups on PS5, count each group once and reserve
 space for every visible instance. This fixed the gaps and flickering wall
 sections seen when turning the camera toward the posters.
 
-The tested local pack contains 15,741 translated shaders. A separate test
+The local pack contains all 20,444 shaders of the game. `ps5/tools/za-shader-dump.py`
+collects them from the dump, so areas nobody has visited yet are covered too. A separate test
 profile ran the opening through Prism Tower and into the daytime train scene.
 The station test used the regular save profile. The repository excludes the
 game, translated shaders, pipeline cache and saves.
