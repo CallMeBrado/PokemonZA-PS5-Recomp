@@ -2921,6 +2921,20 @@ bool nvn_front_is_shared_call(const NvnFront *front, uint64_t pc)
     }
 }
 
+bool nvn_front_runs_shared(const NvnFront *front, uint64_t pc)
+{
+    const Proc *proc = front ? proc_at(front, pc) : NULL;
+    if (!proc)
+        return false;
+    switch (proc->sdk_offset) {
+    case DEVICE_GET_TEXTURE_HANDLE: case BUFFER_GET_SIZE: case BUFFER_GET_ADDRESS:
+    case COMMAND_BUFFER_ADD_COMMAND: case COMMAND_BUFFER_ADD_CONTROL:
+        return true;
+    default:
+        return false;
+    }
+}
+
 const char *nvn_front_call_name(const NvnFront *front, uint64_t pc)
 {
     const Proc *proc = front ? proc_at(front, pc) : NULL;

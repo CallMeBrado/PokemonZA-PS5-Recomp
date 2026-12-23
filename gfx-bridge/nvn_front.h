@@ -245,6 +245,9 @@ const char *nvn_front_call_name(const NvnFront *front, uint64_t pc);
 /* R79: calls that only read front objects (or write a descriptor slot the
  * game owns), safe beside the replay worker under the recording lock. */
 bool nvn_front_is_shared_call(const NvnFront *front, uint64_t pc);
+/* Of these, the frequent ones that change nothing but the command buffer they are called on: like
+ * nvn_replay_record_shared, several threads may run them at once. */
+bool nvn_front_runs_shared(const NvnFront *front, uint64_t pc);
 /* R80: set by the loader while a call runs without the graphics lock. */
 extern _Thread_local bool nvn_front_shared;
 /* Replay reads the current modes of a live guest device under the dispatch lock. */

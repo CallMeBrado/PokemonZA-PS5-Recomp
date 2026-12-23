@@ -5616,16 +5616,53 @@ _Alignas(64) static atomic_uint rec_word;
 static bool rec_try(void)
 {
     return !atomic_load_explicit(&rec_word, memory_order_relaxed) &&
-           !atomic_exchange_explicit(&rec_word, 1, memory_order_acquire);
+           !atomic_exchange_explicit(&rec_word, 1, memory_order_seq_cst);
+}
+/* The game records on three threads, each into its own command buffer. Its draws and binds (nvn_replay_record_shared)
+ * may run next to each other; every other call waits for them and then has the recorder to itself. Each thread says
+ * here that it is recording, on its own cache line, and then looks whether someone has the lock; the owner of the lock
+ * takes it first and then looks here. */
+enum { REC_READERS = 8 };
+static struct {
+    _Alignas(64) atomic_uint active;
+} rec_readers[REC_READERS];
+static atomic_uint rec_reader_count;
+static void rec_pause(unsigned *spins)
+{
+    if (++*spins < 65536)
+        __builtin_ia32_pause();
+    else
+        nanosleep(&(struct timespec){.tv_nsec = 20000}, NULL);
 }
 /* Keep the worker's timing data with its recursion depth. The worker slot
  * has process lifetime. Resolve it outside the lock, and publish wait
  * totals only after the next worker is free to record. */
 static _Thread_local struct {
     unsigned depth;
+    unsigned reader; /* 0: none yet, else its rec_readers slot + 1 */
     StatThread *entry;
     uint64_t held_since, waited;
 } rec_thread;
+/* For one draw or bind; false if the ordinary lock has to be taken. */
+static atomic_uint *rec_share(void)
+{
+    if (rec_thread.depth)
+        return NULL;
+    if (!rec_thread.reader)
+        rec_thread.reader = atomic_fetch_add(&rec_reader_count, 1) + 1;
+    if (rec_thread.reader > REC_READERS)
+        return NULL;
+    atomic_uint *const active = &rec_readers[rec_thread.reader - 1].active;
+    unsigned spins = 0;
+    for (;;) {
+        atomic_exchange_explicit(active, 1, memory_order_seq_cst);
+        if (!atomic_load_explicit(&rec_word, memory_order_seq_cst))
+            return active;
+        atomic_store_explicit(active, 0, memory_order_release);
+        while (atomic_load_explicit(&rec_word, memory_order_relaxed))
+            rec_pause(&spins);
+    }
+}
 static void rec_acquire(void)
 {
     if (!rec_thread.entry)
@@ -5639,14 +5676,14 @@ static void rec_acquire(void)
          * frame. Avoid a sleep/wakeup round trip on a brief collision, but give
          * the core away to a preempted owner or during a long queue operation. */
         unsigned spins = 0;
-        while (!rec_try()) {
-            if (++spins < 2048)
-                __builtin_ia32_pause();
-            else
-                nanosleep(&(struct timespec){.tv_nsec = 20000}, NULL);
-        }
+        while (!rec_try())
+            rec_pause(&spins);
         rec_thread.waited = stat_now_ns() - start;
     }
+    unsigned spins = 0;
+    for (unsigned i = 0; i < REC_READERS; ++i)
+        while (atomic_load_explicit(&rec_readers[i].active, memory_order_acquire))
+            rec_pause(&spins);
     atomic_store_explicit(&rec_owner_id, tag, memory_order_relaxed);
     /* The normal preset collects contention totals, but per-call hold
      * diagnostics would read the clock twice inside every critical section. */
@@ -6340,6 +6377,29 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
      * on two game threads). */
     if (!call_name && !vi_adapter_is_call(&vi, address))
         return false;
+#ifndef _WIN32
+    const bool front_runs_shared = call_name && nvn_front_runs_shared(nvn, address);
+    if (call_name && replay && !guest_kernel_released &&
+        (front_runs_shared || nvn_replay_records_shared(call_name))) {
+        atomic_uint *const shared = rec_share();
+        if (shared) {
+            guest_kernel_released = true; /* as below: the memory map's lock is taken where it is needed */
+            bool done;
+            if (front_runs_shared) {
+                NvnFrontReply reply;
+                nvn_front_shared = true;
+                nvn_front_dispatch_named(nvn, address, context->x, NULL, &reply);
+                done = reply.kind == NVN_FRONT_HANDLED;
+            } else {
+                done = nvn_replay_record_shared(replay, call_name, context->x);
+            }
+            guest_kernel_released = false;
+            atomic_store_explicit(shared, 0, memory_order_release);
+            if (done)
+                return true;
+        }
+    }
+#endif
     /* Initialize and finalize now update CPU-side encoder state only. */
     bool record_only = call_name && !strncmp(call_name, "nvnCommandBuffer", 16);
     /* Queue calls that only validate and hand work to the replay worker (or do

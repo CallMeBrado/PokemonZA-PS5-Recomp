@@ -142,7 +142,8 @@ static void test_recording_storage(void)
     assert(small->capacity == small->used && small->bytes == sizeof *small + small->used);
     x[0] = 123;
     assert(begin_recording(r, x[0]) == NVN_FRONT_HANDLED);
-    assert(r->recordings == first && !first->scissor_set && !first->count && !first->stream);
+    /* its stream is kept for the next recording, empty */
+    assert(r->recordings == first && !first->scissor_set && !first->count && !first->used && first->stream);
     for (unsigned i = 0; i < 1024; ++i)
         assert(append_payload(r, first, OP_TIMESTAMP, &value, sizeof value));
     uint8_t *large = first->stream;

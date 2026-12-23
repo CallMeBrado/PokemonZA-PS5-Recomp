@@ -276,6 +276,8 @@ typedef struct Recording {
     size_t count, used, capacity, last_size;
     bool aligned_draws;
     bool command_segment;
+    bool shared; /* inside nvn_replay_record_shared */
+    const void *thread; /* a spare: who recorded with it last */
 } Recording;
 
 typedef struct RecordedList {
@@ -399,12 +401,10 @@ typedef enum {
     HOT_BIND_ATTRIB_STATE,
     HOT_BIND_STREAM_STATE,
     HOT_DRAW_INSTANCED,
+    HOT_CALL_COMMANDS,
+    HOT_TILED_CACHE,
+    HOT_NO_EFFECT, /* only takes 8 bytes of command memory */
 } HotReplayCommand;
-
-typedef struct {
-    const char *key;
-    HotReplayCommand command;
-} ReplayDispatchEntry;
 
 /* Keep the original handle range, then continue outside the 39-bit guest
  * address space. These are opaque 64-bit tokens, never guest pointers. */
@@ -472,7 +472,6 @@ struct NvnReplay {
     XfbMatch xfb_samples[XFB_SAMPLES];
     char xfb_writers[XFB_SAMPLES][17];
     unsigned xfb_next, xfb_used, xfb_sample_count, xfb_writer_count, xfb_events;
-    ReplayDispatchEntry dispatch_cache[256];
     NvnReplayConfig config;
     Recording *recordings;
     /* The three encoders open hundreds of short lists per frame. */
@@ -548,6 +547,44 @@ static void remove_recording(Recording **link)
 {
     Recording *recording = *link;
     *link = recording->next;
+    stream_release(recording->stream, recording->capacity);
+    free(recording);
+}
+
+/* A recording is several KB plus its operation stream. Give it back to the thread that used it last: its core still
+ * has both in its cache, where another core would have to fetch every line. */
+static const void *this_thread(void)
+{
+    static _Thread_local char tag;
+    return &tag;
+}
+
+static Recording *take_spare(NvnReplay *replay)
+{
+    if (!replay->spare_count)
+        return NULL;
+    const void *const thread = this_thread();
+    unsigned at = replay->spare_count - 1;
+    for (unsigned i = 0; i < replay->spare_count; ++i)
+        if (replay->spare_recordings[i]->thread == thread)
+            at = i;
+    Recording *recording = replay->spare_recordings[at];
+    replay->spare_recordings[at] = replay->spare_recordings[--replay->spare_count];
+    uint8_t *const stream = recording->stream;
+    const size_t capacity = recording->capacity;
+    memset(recording, 0, sizeof *recording);
+    recording->stream = stream;
+    recording->capacity = capacity;
+    return recording;
+}
+
+static void keep_spare(NvnReplay *replay, Recording *recording)
+{
+    if (replay->spare_count < sizeof replay->spare_recordings / sizeof *replay->spare_recordings) {
+        recording->thread = this_thread();
+        replay->spare_recordings[replay->spare_count++] = recording;
+        return;
+    }
     stream_release(recording->stream, recording->capacity);
     free(recording);
 }
@@ -636,6 +673,11 @@ static void clear_home(NvnReplay *replay, RecordedList *list)
 
 static void reuse_control_memory(NvnReplay *replay, uint64_t address, size_t bytes)
 {
+    /* Several threads can call lists at once (call_commands_shared); every other use of the index has the recorder
+     * to itself. */
+    static bool busy;
+    while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE))
+        ;
     for (const uint64_t end = address + bytes; address < end; address += 8) {
         RecordedList **slot = home_bucket(replay, address);
         while (*slot) {
@@ -650,6 +692,7 @@ static void reuse_control_memory(NvnReplay *replay, uint64_t address, size_t byt
             list->overwritten = true;
         }
     }
+    __atomic_clear(&busy, __ATOMIC_RELEASE);
 }
 
 static void remove_list(NvnReplay *replay, RecordedList **link)
@@ -865,8 +908,11 @@ void nvn_replay_destroy(NvnReplay *replay)
         remove_recording(&replay->recordings);
     while (replay->lists)
         remove_list(replay, &replay->lists);
-    while (replay->spare_count)
-        free(replay->spare_recordings[--replay->spare_count]);
+    while (replay->spare_count) {
+        Recording *spare = replay->spare_recordings[--replay->spare_count];
+        stream_release(spare->stream, spare->capacity);
+        free(spare);
+    }
     free(replay);
 }
 
@@ -958,17 +1004,13 @@ static NvnFrontReplyKind begin_recording(NvnReplay *replay, uint64_t encoder)
         return NVN_FRONT_INVALID_GUEST;
     if (!command.command_size || !command.control_size)
         return NVN_FRONT_BOUNDARY;
-    Recording *recording;
-    if (replay->spare_count) {
-        recording = replay->spare_recordings[--replay->spare_count];
-        memset(recording, 0, sizeof *recording);
-    } else {
+    Recording *recording = take_spare(replay);
+    if (!recording)
         recording = calloc(1, sizeof *recording);
-    }
     if (!recording)
         return NVN_FRONT_BOUNDARY;
     if (!charge_memory(replay, encoder, 0, 16)) {
-        free(recording);
+        keep_spare(replay, recording);
         return NVN_FRONT_BOUNDARY;
     }
     recording->device = command.device;
@@ -1122,6 +1164,8 @@ static bool reserve_payload(NvnReplay *replay, Recording *recording, size_t need
     if (recording->used > recording->capacity || need > SIZE_MAX - recording->used ||
         (!recording->stream && (recording->used || recording->capacity)))
         return false;
+    if (recording->shared && (!recording->stream || recording->capacity - recording->used < need))
+        return false; /* the streams' pool belongs to all encoders */
     if (!recording->stream) {
         size_t pooled = 0;
         uint8_t *data = stream_take(need, &pooled);
@@ -1829,6 +1873,26 @@ static NvnFrontReplyKind bind_program(NvnReplay *replay, const uint64_t x[32])
     return NVN_FRONT_HANDLED;
 }
 
+/* Encoders on several threads record at once (nvn_replay_record_shared) and leave their bindings here for the
+ * others. Most repeat what is there; those must not take the cache line from the other threads. */
+static void inherit_word(uint64_t *slot, uint64_t value)
+{
+    if (__atomic_load_n(slot, __ATOMIC_RELAXED) != value)
+        __atomic_store_n(slot, value, __ATOMIC_RELAXED);
+}
+
+static void inherit_range(BufferRange *slot, BufferRange value)
+{
+    inherit_word(&slot->address, value.address);
+    inherit_word((uint64_t *)&slot->size, value.size);
+}
+
+static BufferRange inherited_range(const BufferRange *slot)
+{
+    return (BufferRange){__atomic_load_n(&slot->address, __ATOMIC_RELAXED),
+                         __atomic_load_n(&slot->size, __ATOMIC_RELAXED)};
+}
+
 static NvnFrontReplyKind bind_texture(NvnReplay *replay, const uint64_t x[32])
 {
     Recording *r = *find_recording(replay, x[0]);
@@ -1856,7 +1920,7 @@ static NvnFrontReplyKind bind_texture(NvnReplay *replay, const uint64_t x[32])
     r->textures_bound[stage] |= 1u << slot;
     r->textures[stage][slot] = x[3];
     if (stage < NVN_SHADER_COMPUTE)
-        replay->inherit.textures[stage][slot] = x[3];
+        inherit_word(&replay->inherit.textures[stage][slot], x[3]);
     return NVN_FRONT_HANDLED;
 }
 
@@ -2034,7 +2098,7 @@ static NvnFrontReplyKind bind_buffers(NvnReplay *replay, const uint64_t x[32], b
             return NVN_FRONT_BOUNDARY;
         bindings[first] = range;
         if (uniform)
-            replay->inherit.uniform[stage][first] = bindings[first];
+            inherit_range(&replay->inherit.uniform[stage][first], range);
         return NVN_FRONT_HANDLED;
     }
     const uint8_t *ranges = replay->config.read_guest(replay->config.opaque, args[2], count * 16u);
@@ -3191,8 +3255,11 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     r->raster_bound |= take;
     for (unsigned stage = 0; stage < NVN_SHADER_COMPUTE; ++stage)   /* Z-A: uniform buffers bound by the caller */
         for (unsigned slot = 0; slot < UNIFORM_BUFFERS; ++slot)
-            if (!r->uniform[stage][slot].address && replay->inherit.uniform[stage][slot].address)
-                r->uniform[stage][slot] = replay->inherit.uniform[stage][slot];
+            if (!r->uniform[stage][slot].address) {
+                const BufferRange range = inherited_range(&replay->inherit.uniform[stage][slot]);
+                if (range.address)
+                    r->uniform[stage][slot] = range;
+            }
     if (!r->texture_pool)
         r->texture_pool = replay->inherit.texture_pool;
     if (!r->sampler_pool)
@@ -3200,7 +3267,7 @@ static NvnFrontReplyKind record_draw_general(NvnReplay *replay, const uint64_t x
     for (unsigned stage = 0; stage < NVN_SHADER_COMPUTE; ++stage)
         for (unsigned slot = 0; slot < TEXTURE_SLOTS; ++slot)
             if (!(r->textures_bound[stage] & (1u << slot)) && !r->textures[stage][slot])
-                r->textures[stage][slot] = replay->inherit.textures[stage][slot];
+                r->textures[stage][slot] = __atomic_load_n(&replay->inherit.textures[stage][slot], __ATOMIC_RELAXED);
     if (indirect && (!indexed || !x[3] || !x[4] || (x[4] & 3) || r->xfb_active || r->xfb_discard))
         return NVN_FRONT_BOUNDARY;
     if (!indirect && trace_xfb_ranges())
@@ -5762,14 +5829,12 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
 
     uint8_t *operations = recording->stream;
     size_t capacity = recording->capacity; /* R78: kept whole for reuse */
-    recording->stream = NULL;
-    recording->capacity = 0;
     if (compact) {
-        uint8_t *inline_data = (uint8_t *)(list + 1);
-        memcpy(inline_data, operations, recording->used);
-        stream_release(operations, capacity);
-        operations = inline_data;
-        capacity = recording->used;
+        operations = memcpy(list + 1, operations, recording->used);
+        capacity = recording->used; /* the stream stays with the recording */
+    } else {
+        recording->stream = NULL;
+        recording->capacity = 0;
     }
     const size_t bytes = sizeof *list + capacity;
     *list = (RecordedList){ .next = replay->lists, .device = recording->device,
@@ -5784,10 +5849,7 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     nvn_replay_cached_lists = replay->list_count;
     const uint64_t home = recording->home;
     *link = recording->next;
-    if (replay->spare_count < sizeof replay->spare_recordings / sizeof *replay->spare_recordings)
-        replay->spare_recordings[replay->spare_count++] = recording;
-    else
-        free(recording);
+    keep_spare(replay, recording);
     list->pprev = &replay->lists;
     if (replay->lists)
         replay->lists->pprev = &list->next;
@@ -5974,6 +6036,47 @@ static NvnFrontReplyKind call_commands(NvnReplay *replay, const uint64_t x[32], 
         }
     }
     return NVN_FRONT_HANDLED;
+}
+
+/* The usual call: known lists that fit into what the recording has allocated. No list can go away meanwhile. */
+static bool call_commands_shared(NvnReplay *replay, Recording *r, const NvnFrontCommandBufferInfo *info,
+                                 const uint64_t x[32])
+{
+    RecordedList *lists[64];
+    const uint32_t count = (uint32_t)x[1];
+    if (!count || count > sizeof lists / sizeof *lists || !r->stream ||
+        info->control_size - info->control_used < 32 + CONTROL_JUMP_RESERVE)
+        return false;
+    const uint8_t *handles = replay->config.read_guest(replay->config.opaque, x[2], count * 8u);
+    if (!handles)
+        return false;
+    size_t bytes = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t handle;
+        memcpy(&handle, handles + i * 8u, sizeof handle);
+        const RecordedList *list = lists[i] = handle ? find_list(replay, handle) : NULL;
+        if (!list || (list->count && list->aligned_draws))
+            return false;
+        bytes += list->used;
+    }
+    if (bytes > r->capacity - r->used)
+        return false;
+    if (r->command_segment) {
+        if (!charge_memory(replay, r->encoder, 0, 32))
+            return false;
+        r->command_segment = false;
+    }
+    const uint64_t now = __atomic_add_fetch(&replay->use_clock, count, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < count; ++i) {
+        RecordedList *list = lists[i];
+        __atomic_store_n(&list->last_use, now, __ATOMIC_RELAXED);
+        const uint16_t uses = __atomic_load_n(&list->uses, __ATOMIC_RELAXED);
+        if (uses < REUSE_THRESHOLD)
+            __atomic_store_n(&list->uses, (uint16_t)(uses + 1), __ATOMIC_RELAXED);
+        if (list->count && !append_packed_list(replay, r, list))
+            abort(); /* checked above */
+    }
+    return true;
 }
 
 /* Operation payloads other than draws need not be naturally aligned. */
@@ -6415,30 +6518,39 @@ NvnFrontReplyKind nvn_replay_run_job(NvnReplay *replay, NvnReplayJob *job)
     return result;
 }
 
-static HotReplayCommand lookup_hot_command(NvnReplay *replay, const char *key)
+static HotReplayCommand lookup_hot_command(const char *key)
 {
-    static const char *const names[] = {
-        [HOT_DRAW_BASE_VERTEX] = "nvnCommandBufferDrawElementsBaseVertex",
-        [HOT_BIND_VERTEX] = "nvnCommandBufferBindVertexBuffer",
-        [HOT_BIND_UNIFORM] = "nvnCommandBufferBindUniformBuffer",
-        [HOT_BIND_TEXTURE] = "nvnCommandBufferBindTexture",
-        [HOT_BIND_PROGRAM] = "nvnCommandBufferBindProgram",
-        [HOT_BIND_ATTRIB_STATE] = "nvnCommandBufferBindVertexAttribState",
-        [HOT_BIND_STREAM_STATE] = "nvnCommandBufferBindVertexStreamState",
-        [HOT_DRAW_INSTANCED] = "nvnCommandBufferDrawElementsInstanced",
+    static const struct {
+        const char *name;
+        HotReplayCommand command;
+    } names[] = {
+        {"nvnCommandBufferDrawElementsBaseVertex", HOT_DRAW_BASE_VERTEX},
+        {"nvnCommandBufferBindVertexBuffer", HOT_BIND_VERTEX},
+        {"nvnCommandBufferBindUniformBuffer", HOT_BIND_UNIFORM},
+        {"nvnCommandBufferBindTexture", HOT_BIND_TEXTURE},
+        {"nvnCommandBufferBindProgram", HOT_BIND_PROGRAM},
+        {"nvnCommandBufferBindVertexAttribState", HOT_BIND_ATTRIB_STATE},
+        {"nvnCommandBufferBindVertexStreamState", HOT_BIND_STREAM_STATE},
+        {"nvnCommandBufferDrawElementsInstanced", HOT_DRAW_INSTANCED},
+        {"nvnCommandBufferCallCommands", HOT_CALL_COMMANDS},
+        {"nvnCommandBufferSetTiledCacheAction", HOT_TILED_CACHE},
+        {"nvnCommandBufferResetCounter", HOT_NO_EFFECT},
+        {"nvnCommandBufferSetBlendColor", HOT_NO_EFFECT},
     };
     const uint64_t hash = ((uintptr_t)key >> 3) * UINT64_C(0x9e3779b97f4a7c15);
-    ReplayDispatchEntry *entry = &replay->dispatch_cache[hash >> 56];
-    if (entry->key == key)
-        return entry->command;
+    static uint64_t cache[256]; /* key << 8 | command, in one word: any thread may look here */
+    uint64_t *const entry = &cache[hash >> 56];
+    const uint64_t cached = __atomic_load_n(entry, __ATOMIC_RELAXED);
+    if (cached >> 8 == (uintptr_t)key)
+        return (HotReplayCommand)(cached & 0xff);
     HotReplayCommand command = HOT_OTHER;
-    for (size_t i = 1; i < sizeof names / sizeof names[0]; ++i) {
-        if (!strcmp(key, names[i])) {
-            command = (HotReplayCommand)i;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        if (!strcmp(key, names[i].name)) {
+            command = names[i].command;
             break;
         }
     }
-    *entry = (ReplayDispatchEntry){key, command};
+    __atomic_store_n(entry, (uint64_t)(uintptr_t)key << 8 | command, __ATOMIC_RELAXED);
     return command;
 }
 
@@ -6453,8 +6565,46 @@ static inline NvnFrontReplyKind dispatch_hot_command(NvnReplay *replay, uint64_t
     case HOT_BIND_ATTRIB_STATE: return bind_vertex_state(replay, x, false);
     case HOT_BIND_STREAM_STATE: return bind_vertex_state(replay, x, true);
     case HOT_DRAW_INSTANCED: return record_draw(replay, x, true, true, true);
+    case HOT_CALL_COMMANDS: return call_commands(replay, x, false);
+    case HOT_TILED_CACHE: return disable_tiled_cache(replay, x);
+    case HOT_NO_EFFECT: {
+        Recording *r = *find_recording(replay, x[0]);
+        return !r ? NVN_FRONT_INVALID_GUEST :
+               charge_recording(replay, r, 8, 0) ? NVN_FRONT_HANDLED : NVN_FRONT_BOUNDARY;
+    }
     default: return NVN_FRONT_NOT_OURS;
     }
+}
+
+enum { SHARED_COMMAND_BYTES = 512 }; /* more than any one of these commands takes */
+
+bool nvn_replay_records_shared(const char *static_key)
+{
+    return lookup_hot_command(static_key) != HOT_OTHER;
+}
+
+bool nvn_replay_record_shared(NvnReplay *replay, const char *static_key, uint64_t x[32])
+{
+    const HotReplayCommand command = lookup_hot_command(static_key);
+    /* Compute bindings, the lists' own memory and the guest's are managed for all encoders together. */
+    const uint32_t stage = command == HOT_BIND_UNIFORM || command == HOT_BIND_TEXTURE ? (uint32_t)x[1] : 0;
+    if (command == HOT_OTHER || stage >= NVN_SHADER_COMPUTE || trace_xfb_ranges() ||
+        (command == HOT_BIND_PROGRAM && ((uint32_t)x[2] & (1u << NVN_SHADER_COMPUTE))))
+        return false;
+    Recording *r = *find_recording(replay, x[0]);
+    NvnFrontCommandBufferInfo info;
+    if (!r || r->xfb_active || r->xfb_discard ||
+        !nvn_front_get_command_buffer(replay->config.front, x[0], &info) ||
+        info.command_size - info.command_used < SHARED_COMMAND_BYTES)
+        return false;
+    if (command == HOT_CALL_COMMANDS)
+        return call_commands_shared(replay, r, &info, x);
+    r->shared = true;
+    const NvnFrontReplyKind reply = command == HOT_DRAW_BASE_VERTEX || command == HOT_DRAW_INSTANCED ?
+        record_draw_general(replay, x, true, true, command == HOT_DRAW_INSTANCED, false) :
+        dispatch_hot_command(replay, x, command);
+    r->shared = false;
+    return reply == NVN_FRONT_HANDLED;
 }
 
 NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name, const char *static_key,
@@ -6466,7 +6616,7 @@ NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name,
     nvn_replay_boundary_reason = NULL;
     replay->memory_request = (NvnReplayMemoryRequest){0};
     if (static_key) {
-        const HotReplayCommand command = lookup_hot_command(replay, static_key);
+        const HotReplayCommand command = lookup_hot_command(static_key);
         if (command != HOT_OTHER)
             return dispatch_hot_command(replay, x, command);
     }

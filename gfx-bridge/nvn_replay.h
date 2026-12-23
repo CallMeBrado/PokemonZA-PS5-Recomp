@@ -98,10 +98,14 @@ NvnFrontReplyKind nvn_replay_run_job(NvnReplay *replay, NvnReplayJob *job);
 NvnReplay *nvn_replay_create(const NvnReplayConfig *config);
 NvnFrontReplyKind nvn_replay_dispatch(NvnReplay *replay, const char *name, uint64_t x[32],
                                      const uint32_t float_args[3]);
-/* static_key is NULL or the matching name from the front's static proc table.
- * The caller serializes the per-replay cache along with recording dispatch. */
+/* static_key is NULL or the matching name from the front's static proc table. */
 NvnFrontReplyKind nvn_replay_dispatch_keyed(NvnReplay *replay, const char *name, const char *static_key,
                                            uint64_t x[32], const uint32_t float_args[3]);
+/* The frequent draw and bind calls, which touch little beyond their own command buffer. Several threads may be in
+ * here at once, each with its own command buffer, but never together with any other call that needs the dispatch
+ * lock. False: nothing recorded (memory to manage, or an unusual case); dispatch the call the ordinary way. */
+bool nvn_replay_records_shared(const char *static_key);
+bool nvn_replay_record_shared(NvnReplay *replay, const char *static_key, uint64_t x[32]);
 /* Take a memory request under the dispatch lock. Invoke the registered callback
  * unlocked and retry after the same encoder receives the requested memory. */
 bool nvn_replay_take_memory_request(NvnReplay *replay, NvnReplayMemoryRequest *request);
