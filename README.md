@@ -288,7 +288,28 @@ recordings old. The standalone replay test models this with 11 parts,
 three passes and 242 frames. The exact pass breakdown is inferred.
 In a host comparison the previous cache discarded all 33 mesh lists,
 and the separate mesh allowance retained all 33. This checks command
-replay only. The long-session visibility fix still needs a PS5 retest.
+replay only. A PS5 retest on December 22 showed that the allowances were
+not enough: the same approach after 1,400 seconds still lost 1,507
+references.
+
+The cache now follows the lifetime the console gives a command handle.
+A list stays callable until a later recording writes over the guest
+control memory it was recorded to. The cache tracks that address for
+every list, gives no allowance to overwritten lists and keeps the
+callable ones. The earlier allowances only decide which callable lists
+stay if there are ever too many.
+
+The same PS5 approach, 1,400 seconds after launch and 32 million
+recordings later, then lost no references. About 5,000 lists were
+callable in the alley, using 9.2 MiB of the 176 MiB cache target. The
+rest of the cache held overwritten lists. No callable list was evicted
+and the game never called an overwritten one. Following Urbain to the
+next opponent raised the callable set to 7,484 lists and 12.8 MiB. Both
+characters were visible and animated in close-ups 29 minutes after
+launch, with no failed draws. The 264 five-second windows before the
+approach averaged 59.94 fps, with a longest frame of 33.5 ms. This run
+used the same source with extra logging. Screenshot stalls during the
+walk are excluded.
 
 ## Other checks and limitations
 

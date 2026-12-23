@@ -7,6 +7,9 @@
 #include "nvn_replay.c"
 
 static bool reject_charge;
+/* Guest control memory for the lifetime test. The other tests leave it unset. */
+static uint64_t control_address;
+static size_t control_used;
 uint64_t (*pokopia_now_ns)(void);
 volatile unsigned pokopia_debug_flags;
 
@@ -46,7 +49,8 @@ bool nvn_front_get_command_buffer(NvnFront *front, uint64_t address, NvnFrontCom
 {
     (void)front;
     (void)address;
-    *out = (NvnFrontCommandBufferInfo){.command_size = 262144, .control_size = 1024};
+    *out = (NvnFrontCommandBufferInfo){.command_size = 262144, .control_size = 1024,
+                                        .control_address = control_address, .control_used = control_used};
     return true;
 }
 
@@ -55,7 +59,8 @@ bool nvn_front_charge_command_memory(NvnFront *front, uint64_t address, size_t c
     (void)front;
     (void)address;
     (void)commands;
-    (void)controls;
+    if (!reject_charge && control_address)
+        control_used += controls;
     return !reject_charge;
 }
 
@@ -757,6 +762,88 @@ static void test_character_replay_after_trim(void)
     nvn_replay_destroy(r);
 }
 
+/* Record one list of `ops` uniform binds at a guest control address. */
+static uint64_t record_at(NvnReplay *r, uint64_t address, unsigned ops)
+{
+    control_address = address;
+    control_used = 0;
+    uint64_t x[32] = {1};
+    assert(begin_recording(r, 1) == NVN_FRONT_HANDLED);
+    const UniformBinding binding = {0};
+    for (unsigned i = 0; i < ops; ++i)
+        assert(append_payload(r, r->recordings, OP_UNIFORM, &binding, sizeof binding));
+    assert(end_recording(r, x) == NVN_FRONT_HANDLED);
+    return x[0];
+}
+
+static void age_and_trim(NvnReplay *r, unsigned filler)
+{
+    r->next_handle += 8 * UINT64_C(31538900);
+    r->use_clock += 65000000;
+    const unsigned first = (unsigned)handle_sequence(r->next_handle);
+    for (unsigned i = 0; i < filler; ++i)
+        add_trim_list(r, first + i, 1u << 20);
+    r->next_handle += 8 * (uint64_t)filler;
+    r->use_clock += 1000;
+    do {
+        trim_lists(r);
+    } while (r->trim.remaining);
+    assert(r->list_bytes <= LIST_TRIM_TARGET);
+}
+
+/* A command handle lives as long as its guest control memory. Walking up to
+ * a character after a long idle calls lists recorded at load, 31.5 million
+ * recordings earlier, that no usage heuristic would have kept. */
+static void test_list_lifetime(void)
+{
+    enum { LOADED = 200, RING = 8, BLOCK = 0x400 };
+    const uint64_t loaded = 0x100000, ring = 0x4000000;
+    NvnReplay *r = calloc(1, sizeof *r);
+    assert(r);
+    r->config.read_guest = test_read_guest;
+    r->next_handle = FIRST_LIST_HANDLE;
+    uint64_t handles[LOADED], frame[RING * 4];
+    for (unsigned i = 0; i < LOADED; ++i)
+        handles[i] = record_at(r, loaded + i * BLOCK, 3 + i % 5);
+    for (unsigned i = 0; i < RING * 4; ++i)
+        frame[i] = record_at(r, ring + i % RING * BLOCK, 3);
+    /* Only the last turn of the frame ring is still callable. */
+    for (unsigned i = 0; i < RING * 4; ++i)
+        assert(find_list(r, frame[i])->overwritten == (i < RING * 3));
+    age_and_trim(r, 190);
+    for (unsigned i = 0; i < LOADED; ++i)
+        assert(find_list(r, handles[i]) && !find_list(r, handles[i])->overwritten);
+    for (unsigned i = 0; i < RING * 4; ++i)
+        assert(!!find_list(r, frame[i]) == (i >= RING * 3));
+    control_address = ring;
+    control_used = 0;
+    uint64_t x[32] = {1, LOADED, (uintptr_t)handles};
+    assert(begin_recording(r, 1) == NVN_FRONT_HANDLED);
+    assert(call_commands(r, x, false) == NVN_FRONT_HANDLED);
+    assert(end_recording(r, x) == NVN_FRONT_HANDLED);
+    assert(!missing_list_refs);
+
+    /* New assets written over a loaded block end that list only. A longer
+     * recording that merely runs across a block's first record counts. */
+    record_at(r, loaded + 5 * BLOCK, 1);
+    assert(find_list(r, handles[5])->overwritten && !find_list(r, handles[5])->home);
+    reuse_control_memory(r, loaded + 7 * BLOCK - 16, 32);
+    assert(find_list(r, handles[7])->overwritten);
+    reuse_control_memory(r, loaded + 9 * BLOCK + 8, BLOCK - 8);
+    age_and_trim(r, 190);
+    for (unsigned i = 0; i < LOADED; ++i)
+        assert(!!find_list(r, handles[i]) == (i != 5 && i != 7));
+
+    /* The reserve is still bounded, and a heap emergency ignores it. */
+    const ListTrim trim = begin_list_trim(r, LIST_TRIM_TARGET);
+    assert(trim.live + trim.scene + trim.feedback + trim.meshes + trim.reuse <= LIST_TRIM_TARGET / 8 * 7);
+    r->use_clock += 65000000;
+    evict_lists_for_heap(r);
+    assert(r->list_count < LOADED);
+    nvn_replay_destroy(r);
+    control_address = control_used = 0;
+}
+
 static void test_missing_list_report(void)
 {
     NvnReplay *r = calloc(1, sizeof *r);
@@ -926,6 +1013,7 @@ int main(void)
     test_late_skinning_lists();
     test_late_skinned_meshes();
     test_character_replay_after_trim();
+    test_list_lifetime();
     test_missing_list_report();
     test_scene_lists();
     test_delayed_second_call();

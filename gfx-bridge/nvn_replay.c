@@ -229,6 +229,7 @@ typedef struct Recording {
     bool recorded_feedback; /* persists across BeginTransformFeedback calls */
     bool recorded_skinned_mesh;
     uint64_t encoder, device;
+    uint64_t home; /* first guest control-memory address of this recording */
     uint64_t targets[COLOR_TARGETS];
     uint32_t depth_level, depth_layer;
     bool invalid_depth_view;
@@ -278,9 +279,10 @@ typedef struct Recording {
 } Recording;
 
 typedef struct RecordedList {
-    struct RecordedList *next, *hash_next;
+    struct RecordedList *next, *hash_next, *home_next;
     struct RecordedList **pprev; /* Z-A: the link pointing here, for O(1) removal */
     uint64_t device, handle;
+    uint64_t home; /* guest control memory it was recorded to, 0 once that is reused */
     size_t count;
     /* R63: bytes held and the last submit, for the bounded list cache. */
     size_t bytes;
@@ -291,6 +293,7 @@ typedef struct RecordedList {
     bool scene_list : 1; /* recorded during a large burst between queue submits */
     bool feedback_list : 1; /* directly records skinning, not a flattened caller */
     bool skinned_mesh : 1; /* indexed draw consuming the three output streams */
+    bool overwritten : 1; /* a later recording reused its guest control memory */
     bool aligned_draws; /* stream contains a native, unpacked Draw */
     unsigned pinned; /* R76: executing; never evicted or freed meanwhile */
     size_t capacity, used; /* allocated and initialized operation bytes */
@@ -448,7 +451,7 @@ static void save_compute_bindings(ComputeBindings *saved, const PassState *pass,
 }
 
 typedef struct {
-    size_t remaining, reuse, scene, feedback, meshes;
+    size_t remaining, reuse, scene, feedback, meshes, live;
     uint64_t age;
 } ListTrim;
 
@@ -509,6 +512,8 @@ struct NvnReplay {
     /* Only live handles occupy chains. The 2 MiB index stays fixed across
      * evictions even when a session issues tens of millions of handles. */
     RecordedList *by_handle[LIST_BUCKETS];
+    /* The same lists by guest control-memory address, until it is reused. */
+    RecordedList *by_home[LIST_BUCKETS];
 };
 
 enum { LIST_CACHE_BYTES = 192u * 1024 * 1024, LIST_CACHE_KEEP = 64 };
@@ -587,6 +592,56 @@ static void unindex_list(NvnReplay *replay, RecordedList *list)
     list->hash_next = NULL;
 }
 
+/* On the console a command handle points at the control memory its list was
+ * recorded to, so it stays callable for exactly as long as the game leaves
+ * that memory alone. Follow the same rule: a later recording that writes over
+ * a list's first control record ends the list, and nothing else does. */
+static RecordedList **home_bucket(NvnReplay *replay, uint64_t home)
+{
+    return &replay->by_home[(home >> 3) & (LIST_BUCKETS - 1)];
+}
+
+static void set_home(NvnReplay *replay, RecordedList *list, uint64_t home)
+{
+    list->home = home;
+    if (!home)
+        return;
+    RecordedList **bucket = home_bucket(replay, home);
+    list->home_next = *bucket;
+    *bucket = list;
+}
+
+static void clear_home(NvnReplay *replay, RecordedList *list)
+{
+    if (!list->home)
+        return;
+    RecordedList **slot = home_bucket(replay, list->home);
+    while (*slot && *slot != list)
+        slot = &(*slot)->home_next;
+    if (*slot)
+        *slot = list->home_next;
+    list->home_next = NULL;
+    list->home = 0;
+}
+
+static void reuse_control_memory(NvnReplay *replay, uint64_t address, size_t bytes)
+{
+    for (const uint64_t end = address + bytes; address < end; address += 8) {
+        RecordedList **slot = home_bucket(replay, address);
+        while (*slot) {
+            RecordedList *list = *slot;
+            if (list->home != address) {
+                slot = &list->home_next;
+                continue;
+            }
+            *slot = list->home_next;
+            list->home_next = NULL;
+            list->home = 0;
+            list->overwritten = true;
+        }
+    }
+}
+
 static void remove_list(NvnReplay *replay, RecordedList **link)
 {
     RecordedList *list = *link;
@@ -597,6 +652,7 @@ static void remove_list(NvnReplay *replay, RecordedList **link)
     if (list->next)
         list->next->pprev = link;
     unindex_list(replay, list);
+    clear_home(replay, list);
     replay->list_bytes -= list->bytes;
     --replay->list_count;
     if (list->operations != (uint8_t *)(list + 1))
@@ -684,6 +740,7 @@ static ListTrim begin_list_trim(const NvnReplay *replay, size_t target)
         .feedback = target / 32,
         .meshes = target / 32,
         .scene = target / 4,
+        .live = target / 4,
     };
 }
 
@@ -702,20 +759,27 @@ static void evict_lists(NvnReplay *replay, ListTrim *trim, size_t keep_count, si
         /* Each pose feeds several passes. Keep their readers in a
          * separate allowance so they cannot displace the pose writers. */
         size_t *allowance = list->feedback_list ? &trim->feedback : &trim->meshes;
-        const bool character = (list->feedback_list || list->skinned_mesh) && list->handle &&
+        const bool callable = list->handle && !list->overwritten;
+        const bool character = (list->feedback_list || list->skinned_mesh) && callable &&
                                list->bytes <= *allowance;
         if (character)
             *allowance -= list->bytes;
-        const bool scene = !character && list->handle && list->scene_list && list->bytes <= trim->scene;
+        const bool scene = !character && callable && list->scene_list && list->bytes <= trim->scene;
         if (scene)
             trim->scene -= list->bytes;
-        const bool reuse = !character && !scene && list->handle && list->bytes <= trim->reuse &&
+        const bool reuse = !character && !scene && callable && list->bytes <= trim->reuse &&
             (list->handle < replay->bootstrap_end || retain_small_list(list, replay->next_handle) ||
              (list->uses >= 2 && idle < (UINT64_C(1) << 23)) ||
              retain_frequent_list(list, replay->next_handle));
         if (reuse)
             trim->reuse -= list->bytes;
-        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < trim->age || character || scene || reuse) {
+        /* The game can still call this list, however long ago it was
+         * recorded or last used. The allowances above only decide which
+         * lists stay when there are too many of these. */
+        const bool live = !character && !scene && !reuse && callable && list->home && list->bytes <= trim->live;
+        if (live)
+            trim->live -= list->bytes;
+        if (__atomic_load_n(&list->pinned, __ATOMIC_ACQUIRE) || idle < trim->age || character || scene || reuse || live) {
             if (list == replay->lists)
                 break;
             /* unlink from the tail, relink at the head */
@@ -862,13 +926,17 @@ static bool charge_memory(NvnReplay *replay, uint64_t encoder, size_t command_by
             if (!control_fits(replay, encoder, &command, 32) ||
                 !nvn_front_charge_command_memory(front, encoder, 0, 32))
                 return false;
+            reuse_control_memory(replay, command.control_address + command.control_used, 32);
             recording->command_segment = false;
         }
         replay->memory_request = request;
         return false;
     }
-    return control_fits(replay, encoder, &command, control_bytes) &&
-           nvn_front_charge_command_memory(front, encoder, command_bytes, control_bytes);
+    if (!control_fits(replay, encoder, &command, control_bytes) ||
+        !nvn_front_charge_command_memory(front, encoder, command_bytes, control_bytes))
+        return false;
+    reuse_control_memory(replay, command.control_address + command.control_used, control_bytes);
+    return true;
 }
 
 static NvnFrontReplyKind begin_recording(NvnReplay *replay, uint64_t encoder)
@@ -894,6 +962,7 @@ static NvnFrontReplyKind begin_recording(NvnReplay *replay, uint64_t encoder)
     }
     recording->device = command.device;
     recording->encoder = encoder;
+    recording->home = command.control_address + command.control_used;
     recording->depth_range[1] = 1.0f;
     memset(recording->stencil[STENCIL_VALUE_MASK], 0xff, sizeof recording->stencil[STENCIL_VALUE_MASK]);
     memset(recording->stencil[STENCIL_WRITE_MASK], 0xff, sizeof recording->stencil[STENCIL_WRITE_MASK]);
@@ -5693,6 +5762,7 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     ++replay->list_count;
     nvn_replay_cached_list_bytes = replay->list_bytes;
     nvn_replay_cached_lists = replay->list_count;
+    const uint64_t home = recording->home;
     *link = recording->next;
     if (replay->spare_count < sizeof replay->spare_recordings / sizeof *replay->spare_recordings)
         replay->spare_recordings[replay->spare_count++] = recording;
@@ -5707,6 +5777,7 @@ static NvnFrontReplyKind end_recording(NvnReplay *replay, uint64_t x[32])
     RecordedList **bucket = handle_bucket(replay, list->handle);
     list->hash_next = *bucket;
     *bucket = list;
+    set_home(replay, list, home);
     replay->next_handle += 8;
     if (replay->next_handle == LEGACY_LIST_END)
         replay->next_handle = EXTENDED_LIST_BASE;
