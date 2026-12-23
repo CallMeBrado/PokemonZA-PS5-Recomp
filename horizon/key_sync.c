@@ -316,6 +316,20 @@ void hzn_key_sync_destroy(HznKeySync *sync)
 }
 
 /* Guest fast paths access these words with atomics outside the host lock. */
+/* Going to sleep and being woken again takes a thread about 13 us, longer than the game holds most of its locks.
+ * Released to a sleeping thread, a lock stays taken for all of that time and the others queue up behind it, so
+ * look again for this long before sleeping. */
+unsigned hzn_key_sync_spin_ns[2] = {10000, 5000}; /* for a mutex, for anything else */
+#ifndef _WIN32
+#define SPIN_FOR(ns, done)                                             \
+    for (const uint64_t spin_end = wake_clock_ns() + (ns); !(done);) { \
+        for (unsigned i = 0; i < 8; ++i)                               \
+            __builtin_ia32_pause();                                    \
+        if (wake_clock_ns() >= spin_end)                               \
+            break;                                                     \
+    }
+#endif
+
 static uint32_t load_word(const uint32_t *word)
 {
     return __atomic_load_n(word, __ATOMIC_SEQ_CST);
@@ -474,6 +488,9 @@ static uint32_t block(HznKeySync *sync, KeyWait *wait, int64_t ns)
         }
     }
     if (event) {
+        const unsigned spin = hzn_key_sync_spin_ns[1];
+        if (spin && (ns < 0 || ns > spin))
+            SPIN_FOR(spin, wait_state(wait) == WAIT_DONE)
         pthread_mutex_lock(&event->lock);
         while (wait_state(wait) != WAIT_DONE && !is_closing(sync) && ns != 0) {
             const int error = ns < 0 ? pthread_cond_wait(&event->cond, &event->lock)
@@ -564,6 +581,13 @@ static uint32_t arbitrate_lock(HznKeySync *sync, KeyWait *wait, uint32_t owner)
 {
     Shard *const shard = mutex_shard(sync, wait->mutex_address);
     Wakes wakes = {0};
+#ifndef _WIN32
+    if (hzn_key_sync_spin_ns[0]) {
+        SPIN_FOR(hzn_key_sync_spin_ns[0], load_word(wait->mutex) != (owner | HZN_KEY_SYNC_WAIT_MASK))
+        if (compare_word(wait->mutex, 0, wait->tag))
+            return 0; /* released, and now this thread's, as if handed over */
+    }
+#endif
     lock(&shard->lock);
     if (load_word(wait->mutex) != (owner | HZN_KEY_SYNC_WAIT_MASK)) {
         unlock(&shard->lock);
