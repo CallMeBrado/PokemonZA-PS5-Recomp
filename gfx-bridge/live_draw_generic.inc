@@ -410,6 +410,10 @@ static bool generic_functions_load(PokopiaVkAdapter *adapter)
  * before any other GPU submission or resource release (vk_flush.h), at the end
  * of every guest queue submit, and before present. */
 enum { GENERIC_BATCH = 512, GENERIC_ARENA_BYTES = 96u << 20, GENERIC_SLOTS = 3 };
+/* From this many draws on, a batch goes out as soon as the GPU has finished the one before, looked at every 32 draws.
+ * The game waits for a whole frame before it submits the next, so a GPU left idle until the batch was full came out as
+ * frame time (Centrico Plaza 60 -> 66 fps). While the GPU is busy the batch fills up as before. */
+enum { GENERIC_BATCH_EARLY = 128 };
 /* R89: 6 slots measured slower per draw. With 2, each of the four batches of a frame waited for an earlier one. The
  * arena is split between the slots: keep it a multiple of their number times 256. */
 _Static_assert(GENERIC_ARENA_BYTES % (GENERIC_SLOTS * 65536u) == 0, "slot starts stay aligned");
@@ -888,6 +892,17 @@ uint32_t pokopia_live_generic_batch_count(void)
 bool pokopia_live_generic_batch_open(void)
 {
     return generic_batch.command != VK_NULL_HANDLE && !generic_batch.flushing;
+}
+
+static bool generic_batch_due(void)
+{
+    if (generic_batch.count >= GENERIC_BATCH)
+        return true;
+    if (generic_batch.count < GENERIC_BATCH_EARLY || generic_batch.count % 32 || !generic_batch.adapter)
+        return false;
+    const GenericSlot *before = &generic_slots[(generic_slot + GENERIC_SLOTS - 1) % GENERIC_SLOTS];
+    return !before->pending ||
+           generic_wait_fences(generic_batch.adapter->device, 1, &before->fence, VK_TRUE, 0) == VK_SUCCESS;
 }
 
 static bool generic_flush_hook(bool wait)
@@ -2519,7 +2534,7 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const DrawFunctions fn = generic_functions;
 
-    if (generic_batch.count >= GENERIC_BATCH)
+    if (generic_batch_due())
         generic_batch_flush();
 
     /* R66: a draw that samples its own colour or depth target samples a copy
