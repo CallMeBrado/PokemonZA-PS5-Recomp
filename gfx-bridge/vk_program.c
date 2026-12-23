@@ -445,6 +445,24 @@ static unsigned visibility_ballots(uint32_t *words, size_t count)
     return changed;
 }
 
+/* visibility_ballots on a copy; NULL when the module has none to correct. */
+static uint32_t *spirv_warp_ballots(const uint32_t *src, size_t count, unsigned *changed)
+{
+    *changed = 0;
+    if (!src || count < 5 || src[0] != 0x07230203u || count > SIZE_MAX / sizeof *src)
+        return NULL;
+    uint32_t *out = malloc(count * sizeof *out);
+    if (!out)
+        return NULL;
+    memcpy(out, src, count * sizeof *out);
+    *changed = visibility_ballots(out, count);
+    if (!*changed) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
 /* Maxwell instance IDs arrive as InstanceIndex - BaseInstance + c0[0x644].
  * The last addend is firstInstance, which is GPU-written for indirect draws.
  * Use Vulkan's BaseInstance for it. Only change the exact SSA chain and
@@ -796,18 +814,28 @@ bool pokopia_vk_program_acquire_module(const PokopiaVkProgram *program, NvnShade
         fflush(program->log);
     }
     if (stage == NVN_SHADER_COMPUTE) {
+        unsigned masks = 0;
+        /* Shaders translated before 12-22 also hold each atomic reservation twice. */
         const unsigned pairs = pokopia_visibility_reservations(linked->hash);
         const size_t count = guarded ? guarded_count : cached.word_count;
         uint32_t *fixed = spirv_visibility(guarded ? guarded : cached.words, count, pairs);
+        if (fixed && program->log)
+            fprintf(program->log, "Z-A visibility %s reused %u atomic reservations\n", linked->hash, pairs);
         if (fixed) {
-            unsigned masks = visibility_ballots(fixed, count);
+            free(guarded);
+            guarded = fixed;
+            guarded_count = count;
+        }
+        /* Not tied to the above: the translator's newer output has no duplicates but the same ballots. Tied to them,
+         * this stopped without a word when the shaders were translated again, and with it the culling's reset of each
+         * object's instance count: lists grew every frame into their neighbours' (plants and chairs came and went). */
+        fixed = spirv_warp_ballots(guarded ? guarded : cached.words, count, &masks);
+        if (fixed) {
             free(guarded);
             guarded = fixed;
             guarded_count = count;
             if (program->log)
-                fprintf(program->log, "Z-A visibility corrected %u warp ballot inputs\n", masks);
-            if (program->log)
-                fprintf(program->log, "Z-A visibility %s reused %u atomic reservations\n", linked->hash, pairs);
+                fprintf(program->log, "Compute %s: corrected %u warp ballot inputs\n", linked->hash, masks);
         }
     }
     if (stage == NVN_SHADER_VERTEX) {

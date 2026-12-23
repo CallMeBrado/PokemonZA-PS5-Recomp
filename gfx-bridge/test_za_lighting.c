@@ -69,6 +69,13 @@ static void test_visibility_masks(void)
         0x4007c, 8, 33, 32, 0x400cd, 8, 34, 33,
     };
     const size_t n = sizeof w / sizeof *w;
+    /* On a copy, and without any duplicated reservation in the module. */
+    unsigned changed = 9;
+    uint32_t *copy = spirv_warp_ballots(w, n, &changed);
+    assert(copy && changed == 1 && copy[43] == 10 && w[43] == 15);
+    assert(!spirv_warp_ballots(copy, n, &changed) && !changed);
+    free(copy);
+    assert(!spirv_warp_ballots(w, 4, &changed) && !changed);
     assert(visibility_ballots(w, n) == 1 && w[43] == 10 && w[n - 10] == 31);
     assert(!visibility_ballots(w, n));
     w[43] = 15;

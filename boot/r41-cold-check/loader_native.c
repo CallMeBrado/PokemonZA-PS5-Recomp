@@ -4482,7 +4482,7 @@ static bool nvn_device_integer(void *opaque, void *device, uint32_t query, int32
     switch (query) {
     case 0x06: *value = (int32_t)limits->maxVertexInputBindings; return true;
     case 0x0e: *value = (int32_t)limits->maxVertexInputAttributes; return true;
-    case 0x28: *value = 0; return true; /* Z-A: min/max filtering (the sampler reduction mode is not translated) */
+    case 0x28: *value = 0; return true; /* min/max filtering; Z-A sets the reduction mode either way, and it is translated */
     case 0x29: *value = 0; return true; /* stencil-only 8-bit format: AMD has none */
     case 0x2a: *value = adapter->features.textureCompressionASTC_LDR != 0; return true;
     case 0x38: *value = NVN_GUEST_LINEAR_STRIDE_ALIGNMENT; return true;
