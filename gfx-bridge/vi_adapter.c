@@ -51,7 +51,14 @@ bool vi_adapter_init(ViAdapter *adapter, const ViAdapterConfig *config)
         config->guest_object_base > UINT64_MAX - VI_WINDOW_IDENTITY ||
         !config->graphics_ready || !config->query_output || !config->write_guest)
         return false;
-    *adapter = (ViAdapter){.config = *config};
+    *adapter = (ViAdapter){.config = *config, .lowest_call = UINT64_MAX};
+    for (int i = 0; i < VI_ADAPTER_CALL_COUNT; ++i) {
+        const uint64_t call = config->calls[i];
+        if (call && call < adapter->lowest_call)
+            adapter->lowest_call = call;
+        if (call > adapter->highest_call)
+            adapter->highest_call = call;
+    }
     return true;
 }
 
@@ -187,7 +194,7 @@ static ViAdapterReplyKind handle_call(ViAdapter *adapter, uint32_t offset, uint6
 /* The index of the handled call at pc, or -1. */
 static int call_at(const ViAdapter *adapter, uint64_t pc)
 {
-    if (!adapter || !adapter->config.sdk_base || !pc)
+    if (!adapter || pc < adapter->lowest_call || pc > adapter->highest_call || !adapter->config.sdk_base || !pc)
         return -1;
     for (int i = 0; i < VI_ADAPTER_CALL_COUNT; ++i)
         if (adapter->config.calls[i] == pc)

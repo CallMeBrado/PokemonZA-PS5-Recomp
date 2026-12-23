@@ -5610,7 +5610,14 @@ static void gfx_restore(unsigned depth)
  * jobs, and the game's render thread waited behind it for every recorded call.
  * Front object changes take both locks (graphics first), so recording never
  * sees them half done; the worker never takes this one. */
-static pthread_mutex_t rec_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Held for well under a microsecond, about ten thousand times a frame: the system's mutex took longer than most of
+ * the calls it guarded. */
+_Alignas(64) static atomic_uint rec_word;
+static bool rec_try(void)
+{
+    return !atomic_load_explicit(&rec_word, memory_order_relaxed) &&
+           !atomic_exchange_explicit(&rec_word, 1, memory_order_acquire);
+}
 /* Keep the worker's timing data with its recursion depth. The worker slot
  * has process lifetime. Resolve it outside the lock, and publish wait
  * totals only after the next worker is free to record. */
@@ -5626,23 +5633,17 @@ static void rec_acquire(void)
     StatThread *entry = rec_thread.entry;
     const uint64_t tag = entry ? atomic_load_explicit(&entry->id, memory_order_relaxed) : 1;
     rec_thread.waited = 0;
-    if (pthread_mutex_trylock(&rec_mutex) != 0) {
+    if (!rec_try()) {
         const uint64_t start = stat_now_ns();
         /* Three Z-A workers interleave thousands of short encoder calls per
-         * frame. Avoid a sleep/wakeup round trip on a brief collision. The
-         * owner tag is only a hint, the mutex still serializes every access.
-         * Bound the spin for preempted owners and long queue operations.
-         * Set debug/flags bit 11 to compare with immediate blocking. */
-        unsigned spins = (pokopia_debug_flags & (1u << 11)) ? 0 : 1024;
-        for (;;) {
-            if (!spins--) {
-                pthread_mutex_lock(&rec_mutex);
-                break;
-            }
-            __builtin_ia32_pause();
-            if (!atomic_load_explicit(&rec_owner_id, memory_order_relaxed) &&
-                !pthread_mutex_trylock(&rec_mutex))
-                break;
+         * frame. Avoid a sleep/wakeup round trip on a brief collision, but give
+         * the core away to a preempted owner or during a long queue operation. */
+        unsigned spins = 0;
+        while (!rec_try()) {
+            if (++spins < 2048)
+                __builtin_ia32_pause();
+            else
+                nanosleep(&(struct timespec){.tv_nsec = 20000}, NULL);
         }
         rec_thread.waited = stat_now_ns() - start;
     }
@@ -5655,7 +5656,7 @@ static void rec_acquire(void)
 static void rec_release(void)
 {
     atomic_store_explicit(&rec_owner_id, 0, memory_order_relaxed);
-    pthread_mutex_unlock(&rec_mutex);
+    atomic_store_explicit(&rec_word, 0, memory_order_release);
     const uint64_t waited = rec_thread.waited;
     if (waited) {
         StatThread *entry = rec_thread.entry;
@@ -6377,7 +6378,9 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
         guest_kernel_released = true;
 #define DISPATCH_KERNEL_RELEASE() do { if (kernel_needed) kernel_unlock(); else guest_kernel_released = false; } while (0)
     nvn_front_shared = record_only;
-    ViAdapterReply video = vi_adapter_dispatch(&vi, address, context->x);
+    ViAdapterReply video = {VI_ADAPTER_NOT_OURS, NULL};
+    if (!call_name)
+        video = vi_adapter_dispatch(&vi, address, context->x);
     if (video.kind != VI_ADAPTER_NOT_OURS) {
         if (video.kind != VI_ADAPTER_HANDLED) {
             fprintf(probe_log, "VI %s %s\n",

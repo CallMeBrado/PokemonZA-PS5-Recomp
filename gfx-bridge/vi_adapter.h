@@ -33,6 +33,7 @@ typedef struct {
 
 typedef struct {
     ViAdapterConfig config;
+    uint64_t lowest_call, highest_call; /* every indirect call of the game is compared with these */
     uint64_t initialize_count, display_count;
     bool layer_open, vrr_requested;
     ViAdapterLuminance extended_luminance, standard_luminance;
