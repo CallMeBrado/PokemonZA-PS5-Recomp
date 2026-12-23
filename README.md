@@ -5,25 +5,34 @@ the game. See [LEGAL.md](LEGAL.md).
 
 ## Current status
 
-The Nintendo Switch 2 Edition (update 393216) reaches playable streets in
-the Vert District on PS5. Both the station and city autosaves have loaded
-from the title screen.
-The original lighting shader now runs with the corrected fullscreen vertex
-position. The renderer also handles depth and stencil resampling, HDR image
-writes, layered lighting, the first bloom levels and indexed particle meshes.
+Playable on PS5 with the Nintendo Switch 2 Edition (update 393216). A new game has been played from the
+opening through the station, the first night's battles, Hotel Z and day 1 to the catching tutorial in Wild
+Zone 1, saving and loading along the way. Later parts of the story and the original Switch edition are untested.
 
-The platform canopy, columns, arched wall, lamps, benches and fencing are
-visible in the tested station views. The renderer reads indexed indirect
-commands and instance offsets directly from GPU memory. Three visibility
-shaders now use 32-lane subgroups on PS5, count each group once and reserve
-space for every visible instance. This fixed the gaps and flickering wall
-sections seen when turning the camera toward the posters.
+- **Speed:** steady 60 fps at 1080p in every place tested so far. Uncapped, with frame generation off, the
+  street by the Pokémon Center runs at about 65 fps and the wide main street at about 81. New areas can still
+  stutter once while their shaders compile; the result is cached.
+- **Shaders:** the local pack contains all 20,444 shaders of the game. `ps5/tools/za-shader-dump.py` collects them
+  from the dump, so areas nobody has visited yet are covered too.
+- **Known gaps:** controller speaker sounds, the light bar colors and mods of the Pokopia port are not available here.
+  Names typed on the keyboard in builds before December 23 are garbled in saves made with them.
 
-The local pack contains all 20,444 shaders of the game. `ps5/tools/za-shader-dump.py`
-collects them from the dump, so areas nobody has visited yet are covered too. A separate test
-profile ran the opening through Prism Tower and into the daytime train scene.
-The station test used the regular save profile. The repository excludes the
-game, translated shaders, pipeline cache and saves.
+The repository excludes the game, translated shaders, pipeline cache and saves.
+
+## Port settings
+
+Hold the DualSense touchpad for one second. L1 and R1 switch between the four tabs.
+
+| Setting | Choices |
+|---|---|
+| Frame rate cap | 30, 60 or uncapped |
+| Frame generation | Off, MihawkGen, or Lossless Scaling with your own `Lossless.dll`; needs the FSR 1 upscaler |
+| Render resolution | 720p to 1440p ([details](#render-resolution)) |
+| Upscaler, FSR sharpness | FSR 1 or bilinear, and how strongly FSR sharpens |
+| Button prompts, Confirm button | [PlayStation, Xbox or Nintendo](#button-prompts) |
+| Vibration | Strength |
+| Save backups | Restore one of the copies made automatically |
+| Data folder | Where the port keeps its files |
 
 ## Native 60 fps on PS5
 
