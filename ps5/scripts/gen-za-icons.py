@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Generate the PlayStation and Xbox button icons for the game's UI.
+
+The game draws its button prompts from small BC5 textures, one per button (icon_key_a_00, ...), copied into every
+layout that needs them. Their second channel is the button's shape, their first the symbol on it, dark on white. This
+script draws new symbols and writes them as BC4 blocks to gfx-bridge/za_button_icons.h; the bridge puts them into the
+first channel when it uploads such a texture (live_texture_upload.c), recognising it by a hash of its blocks.
+
+Everything in the header is drawn here. The game's textures are read for that hash and for the symbols' places only.
+
+    python ps5/scripts/gen-za-icons.py --romfs <romfs dir> --oodle <oo2core_9_win64.dll> [--preview out.png]
+
+Buttons by position (horizon/hid_ps4.c): A right, B bottom, X top, Y left, L/R=L1/R1, ZL/ZR=L2/R2, + OPTIONS,
+- touch pad.
+"""
+import argparse
+import ctypes
+import re
+import runpy
+import struct
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE.parent.parent / "gfx-bridge" / "za_button_icons.h"
+dump = runpy.run_path(str(HERE.parent / "tools" / "za-shader-dump.py"))
+SS = 8  # supersampling
+INK = 0
+
+# These packs hold every icon.
+PACKS = ["arc/uidataphotomodeview_photomode_top_00.truiv.trpak", "arc/uidataoptionview_option_controlsetting_00.truiv.trpak",
+         "arc/uidatawaza_rememberwaza_remember_00_tch.arc.trpak", "arc/uidatatitle_menuview_title_menu_00.truiv.trpak",
+         "arc/uidatadonut_shopview_donut_shop_result_00.truiv.trpak"] + \
+        [f"arc/uidatatitle_menutitle_menu_00_{language}.arc.trpak" for language in ("spa", "ltm", "ita", "ger", "fre", "eng")]
+
+# texture: symbols, left to right, as (PlayStation, Xbox)
+A, B, X, Y = ("circle", "B"), ("cross", "A"), ("triangle", "Y"), ("square", "X")
+L, R, ZL, ZR = ("L1", "LB"), ("R1", "RB"), ("L2", "LT"), ("R2", "RT")
+OPTIONS, PAD = ("options", "options"), ("touchpad", "view")
+ICONS = {
+    "icon_key_a_00": [A], "icon_key_b_00": [B], "icon_key_x_00": [X], "icon_key_y_00": [Y], "icon_key_y_hold_00": [Y],
+    "icon_key_l_00": [L], "icon_key_r_00": [R], "icon_key_zl_00": [ZL], "icon_key_zr_00": [ZR],
+    "icon_key_l_ol_00": [L], "icon_key_r_ol_00": [R], "icon_key_zl_keep_00": [ZL], "icon_key_zr_keep_00": [ZR],
+    "icon_key_lr_00": [L, R], "icon_key_zlzr_00": [ZL, ZR],
+    "icon_key_plus_00": [OPTIONS], "icon_key_plus_01": [OPTIONS], "icon_key_minus_00": [PAD],
+    "icon_key_stick_l_push_00": [("L3", "LS")], "icon_key_stick_r_push_00": [("R3", "RS")],
+    "grptext_title_key_guide_00": [A],
+}
+SWAP = {"circle": "cross", "cross": "circle", "A": "B", "B": "A"}  # with Cross (Xbox: A) confirming
+
+
+# ------------------------------------------------------------------ reading the game's textures
+def name_hash(name):
+    value = 0xcbf29ce484222645
+    for c in name.encode():
+        value = ((value ^ c) * 0x100000001b3) & (2 ** 64 - 1)
+    return value
+
+
+def pack_offsets(archive):
+    """{name hash: (offset, size)} of data.trpfs."""
+    with open(archive, "rb") as f:
+        f.seek(8)
+        end = struct.unpack("<Q", f.read(8))[0]
+        f.seek(end)
+        index = f.read()
+    fields = dump["table"](index, struct.unpack_from("<I", index)[0])
+    names, starts = (dump["vector"](index, fields[i]) for i in (0, 1))
+    names, starts = (struct.unpack_from(f"<{count}Q", index, at) for count, at in (names, starts))
+    order = sorted(starts) + [end]
+    following = dict(zip(order, order[1:]))
+    return {name: (start, following[start] - start) for name, start in zip(names, starts)}
+
+
+def files(pack, oodle):
+    for compression, size, stored in dump["pack_files"](pack):
+        if compression == 255:
+            yield bytes(stored)
+            continue
+        out = ctypes.create_string_buffer(size)
+        if oodle(bytes(stored), len(stored), out, size, 1, 0, 0, None, 0, None, None, None, 0, 3) != size:
+            raise SystemExit("Oodle could not decompress a file")
+        yield out.raw[:size]
+
+
+def textures(data):
+    """(name, width, height, block height log2, blocks) of the BC5 textures of every BNTX in data."""
+    at = data.find(b"BNTX\0\0\0\0")
+    while at >= 0:
+        def u(fmt, offset):
+            return struct.unpack_from("<" + fmt, data, at + offset)[0]
+        for i in range(u("I", 0x24)):
+            t = u("Q", u("Q", 0x28) + 8 * i)
+            if data[at + t:at + t + 4] != b"BRTI" or u("I", t + 0x1c) >> 8 != 0x1e:
+                continue
+            name = u("Q", t + 0x60)
+            text = data[at + name + 2:at + name + 2 + u("H", name)].decode("latin1")
+            pixels = at + u("Q", u("Q", t + 0x70))
+            yield (text.split("^")[0], u("I", t + 0x24), u("I", t + 0x28), u("I", t + 0x34),
+                   data[pixels:pixels + u("I", t + 0x50)])
+        at = data.find(b"BNTX\0\0\0\0", at + 8)
+
+
+def untile(data, width, height, log2):
+    """Block-linear BC5 to rows of blocks."""
+    columns, rows, gobs = (width + 3) // 4, (height + 3) // 4, 8 << log2
+    pitch = (columns * 16 + 63) // 64
+    out = bytearray()
+    for y in range(rows):
+        for x in range(columns):
+            b, line = x * 16, y % 8
+            o = y // gobs * pitch * gobs * 64 + b // 64 * gobs * 64 + y % gobs // 8 * 512
+            o += (b % 64 & 32) << 3 | (line & 6) << 5 | (b % 64 & 16) << 1 | (line & 1) << 4
+            out += data[o:o + 16]
+    return bytes(out)
+
+
+def bc4_decode(blocks, columns, rows, step, first):
+    image = np.zeros((rows * 4, columns * 4), np.uint8)
+    for i in range(columns * rows):
+        b = blocks[i * step + first:i * step + first + 8]
+        a, z = b[0], b[1]
+        palette = [a, z] + ([((7 - k) * a + k * z) // 7 for k in range(1, 7)] if a > z else
+                            [((5 - k) * a + k * z) // 5 for k in range(1, 5)] + [0, 255])
+        bits = int.from_bytes(b[2:], "little")
+        y, x = i // columns * 4, i % columns * 4
+        image[y:y + 4, x:x + 4] = np.array([palette[bits >> 3 * k & 7] for k in range(16)]).reshape(4, 4)
+    return image
+
+
+def bc4_encode(image):
+    out = bytearray()
+    for y in range(0, image.shape[0], 4):
+        for x in range(0, image.shape[1], 4):
+            p = image[y:y + 4, x:x + 4].astype(int).ravel()
+            a, z = int(p.max()), int(p.min())
+            if a == z:
+                out += bytes((a, z)) + bytes(6)
+                continue
+            palette = np.array([a, z] + [((7 - k) * a + k * z) // 7 for k in range(1, 7)])
+            index = np.abs(p[:, None] - palette[None]).argmin(1)
+            out += bytes((a, z)) + sum(int(v) << 3 * k for k, v in enumerate(index)).to_bytes(6, "little")
+    return bytes(out)
+
+
+def fnv64(data):
+    """FNV-1a over 64-bit words, as live_texture_upload.c computes it."""
+    value = 0xcbf29ce484222325
+    for word in struct.unpack(f"<{len(data) // 8}Q", data):
+        value = ((value ^ word) * 0x100000001b3) & (2 ** 64 - 1)
+    return value
+
+
+# ------------------------------------------------------------------ drawing
+def font(size):
+    for path in ("C:/Windows/Fonts/arialbd.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
+        if Path(path).exists():
+            return ImageFont.truetype(path, size)
+    raise SystemExit("no bold sans font found")
+
+
+def outline(d, points, width):
+    """A closed line with round corners."""
+    for (xa, ya), (xb, yb) in zip(points, points[1:] + points[:1]):
+        d.line((xa, ya, xb, yb), fill=INK, width=round(width))
+        for x, y in ((xa, ya), (xb, yb)):
+            d.ellipse((x - width / 2, y - width / 2, x + width / 2, y + width / 2), fill=INK)
+
+
+def draw(d, symbol, cx, cy, height, wide):
+    """symbol at (cx, cy); height is that of the letter it replaces, wide the room it has. Supersampled pixels."""
+    k, w = height * 0.52, height * 0.2
+    if symbol == "options":
+        k, w = k * .9, w * .85
+    if symbol == "circle":
+        r = k * 1.12
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=INK, width=round(w))
+    elif symbol == "cross":
+        for s in (1, -1):
+            outline(d, [(cx - k * .92, cy - s * k * .92), (cx + k * .92, cy + s * k * .92)], w)
+    elif symbol == "triangle":
+        outline(d, [(cx, cy - k * 1.2), (cx + k * 1.15, cy + k * .75), (cx - k * 1.15, cy + k * .75)], w)
+    elif symbol == "square":
+        outline(d, [(cx - k * .88, cy - k * .88), (cx + k * .88, cy - k * .88), (cx + k * .88, cy + k * .88),
+                    (cx - k * .88, cy + k * .88)], w)
+    elif symbol == "options":
+        for dy in (-.72, 0, .72):
+            d.rounded_rectangle((cx - k * 1.15, cy + dy * k - w / 2, cx + k * 1.15, cy + dy * k + w / 2), w / 2, fill=INK)
+    elif symbol == "touchpad":  # wider at the top, like the DualSense's
+        outline(d, [(cx - k * 1.35, cy - k * .68), (cx + k * 1.35, cy - k * .68), (cx + k * 1.02, cy + k * .68),
+                    (cx - k * 1.02, cy + k * .68)], w * .8)
+    elif symbol == "view":  # two windows, one behind the other
+        d.rectangle((cx - k * 1.05, cy - k * .85, cx + k * .35, cy + k * .3), outline=INK, width=round(w * .8))
+        d.rectangle((cx - k * .55, cy - k * .4, cx + k * 1.15, cy + k * .95), fill=255)
+        d.rectangle((cx - k * .35, cy - k * .2, cx + k * 1.05, cy + k * .85), outline=INK, width=round(w * .8))
+    else:
+        f = font(round(height * 1.38))
+        box = d.textbbox((0, 0), symbol, font=f)
+        if box[2] - box[0] > wide:
+            f = font(int(f.size * wide / (box[2] - box[0])))
+            box = d.textbbox((0, 0), symbol, font=f)
+        d.text((cx - (box[2] + box[0]) / 2, cy - (box[3] + box[1]) / 2), symbol, font=f, fill=INK)
+
+
+def places(name, letter, shape, count):
+    """(cx, cy, height, room) of each symbol: where the game's dark letter is on the button."""
+    if name.startswith("grptext"):  # text, then the button: its disc is the last thing in the shape channel
+        columns = np.nonzero((shape > 128).any(0))[0]
+        gaps = np.nonzero(np.diff(columns) > 4)[0]
+        runs = np.split(columns, gaps + 1)
+        disc = max(runs, key=lambda run: (shape[:, run] > 128).mean() * (len(run) > 30))  # letters fill less
+        rows = np.nonzero((shape[:, disc] > 128).any(1))[0]
+        cx, cy, size = disc.mean() + .5, rows.mean() + .5, len(disc)
+        return [(cx, cy, size * .42, size * .7)]
+    out, width = [], shape.shape[1] / count
+    for i in range(count):
+        a, b = round(i * width), round((i + 1) * width)
+        inside = Image.fromarray(shape[:, a:b])
+        solid = np.array(inside) > 250
+        ys, xs = np.nonzero(solid & (letter[:, a:b] < 110))
+        bx = np.nonzero(solid.any(0))[0]
+        height = max(ys.max() - ys.min(), (xs.max() - xs.min()) * .9 if name.startswith("icon_key_minus") else 0) + 1
+        out.append((a + (xs.min() + xs.max() + 1) / 2, (ys.min() + ys.max() + 1) / 2, height, len(bx) - 5))
+    return out
+
+
+def rounded(places_, size, title):
+    """Block-aligned area to replace (x, y, width, height): everything, but only the disc's middle in the title text."""
+    if not title:
+        return 0, 0, size[0], size[1]
+    cx, cy, height, _ = places_[0]
+    half = height * .8
+    x0, y0 = int((cx - half) // 4 * 4), int((cy - half) // 4 * 4)
+    return x0, y0, int(-(-(cx + half) // 4) * 4) - x0, int(-(-(cy + half) // 4) * 4) - y0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--romfs", type=Path, required=True)
+    parser.add_argument("--oodle", type=Path, required=True)
+    parser.add_argument("--preview", type=Path)
+    args = parser.parse_args()
+    oodle = ctypes.WinDLL(str(args.oodle)).OodleLZ_Decompress
+    oodle.restype = ctypes.c_ssize_t
+    oodle.argtypes = [ctypes.c_char_p, ctypes.c_ssize_t] * 2 + [ctypes.c_int] * 3 + \
+        [ctypes.c_void_p, ctypes.c_ssize_t] + [ctypes.c_void_p] * 3 + [ctypes.c_ssize_t, ctypes.c_int]
+    archive = args.romfs / "arc" / "data.trpfs"
+    offsets, found = pack_offsets(archive), {}
+    with open(archive, "rb") as f:
+        for pack in PACKS:
+            at, size = offsets[name_hash(pack)]
+            f.seek(at)
+            for data in files(f.read(size), oodle):
+                for name, width, height, log2, blocks in textures(data):
+                    if name in ICONS:
+                        blocks = untile(blocks, width, height, log2)
+                        found[fnv64(blocks)] = (name, width, height, blocks)
+    missing = set(ICONS) - {name for name, *_ in found.values()}
+    if missing:
+        raise SystemExit("not found: " + ", ".join(sorted(missing)))
+
+    arrays, rows, cells = {}, [], []
+    for key, (name, width, height, blocks) in sorted(found.items(), key=lambda item: (item[1][0], item[0])):
+        columns, lines = (width + 3) // 4, (height + 3) // 4
+        letter, shape = (bc4_decode(blocks, columns, lines, 16, first) for first in (0, 8))
+        spots = places(name, letter, shape, len(ICONS[name]))
+        x, y, w, h = rounded(spots, (columns * 4, lines * 4), name.startswith("grptext"))
+        pointers = []
+        for style in (0, 1):
+            for cross in (False, True):
+                symbols = [pair[style] for pair in ICONS[name]]
+                if cross and name.startswith(("icon_key_a_", "icon_key_b_", "grptext")):
+                    symbols = [SWAP[s] for s in symbols]
+                image = Image.new("L", (columns * 4 * SS, lines * 4 * SS), 255)
+                d = ImageDraw.Draw(image)
+                for symbol, (cx, cy, size, room) in zip(symbols, spots):
+                    draw(d, symbol, cx * SS, cy * SS, size * SS, room * SS)
+                pixels = np.array(image.resize((columns * 4, lines * 4), Image.BOX))[y:y + h, x:x + w]
+                data = bc4_encode(pixels)
+                pointers.append(arrays.setdefault(data, f"za_icon_{len(arrays)}"))
+                if args.preview and (cross is False or pointers[-1] != pointers[-2]):
+                    full = letter.copy()
+                    full[y:y + h, x:x + w] = bc4_decode(data, w // 4, h // 4, 8, 0)
+                    a = shape.astype(float) / 255
+                    if name.startswith("grptext"):
+                        full, a = full[:, max(0, x - 60):x + w + 60], a[:, max(0, x - 60):x + w + 60]
+                    cells.append(Image.fromarray((full * a + 90 * (1 - a)).astype(np.uint8)))
+        rows.append(f"    {{UINT64_C({key:#018x}), {width}, {height}, {x}, {y}, {w}, {h}, {{{', '.join(pointers)}}}}}, /* {name} */")
+
+    text = ["/* GENERATED by ps5/scripts/gen-za-icons.py - do not edit.",
+            " * Button symbols drawn by that script (BC4 blocks) for the first channel of the game's icon_key BC5 textures. */",
+            "#ifndef POKOPIA_ZA_BUTTON_ICONS_H", "#define POKOPIA_ZA_BUTTON_ICONS_H", "", "#include <stdint.h>", ""]
+    for data, name in arrays.items():
+        text.append(f"static const uint8_t {name}[{len(data)}] = {{")
+        text += ["    " + " ".join(f"{b:#04x}," for b in data[i:i + 16]) for i in range(0, len(data), 16)]
+        text.append("};")
+    text += ["", "typedef struct {", "    uint64_t hash; /* FNV-1a over the texture's BC5 blocks as 64-bit words */",
+             "    uint16_t texture_width, texture_height, x, y, width, height;",
+             "    const uint8_t *blocks[4]; /* PlayStation, the same with Cross confirming, Xbox, the same with A confirming */",
+             "} ZaButtonIcon;", "", "static const ZaButtonIcon za_button_icons[] = {"] + rows + ["};", "", "#endif", ""]
+    OUT.write_text("\n".join(text), encoding="utf-8", newline="\n")
+    print(f"{len(rows)} textures, {len(arrays)} symbols, {sum(map(len, arrays))} bytes")
+    if args.preview:
+        wide = 14
+        cell = 132
+        sheet = Image.new("L", (wide * cell, -(-len(cells) // wide) * cell), 60)
+        for i, c in enumerate(cells):
+            s = min(3, (cell - 4) / max(c.size))
+            sheet.paste(c.resize((int(c.width * s), int(c.height * s)), Image.BILINEAR), (i % wide * cell, i // wide * cell))
+        sheet.save(args.preview)
+
+
+if __name__ == "__main__":
+    main()

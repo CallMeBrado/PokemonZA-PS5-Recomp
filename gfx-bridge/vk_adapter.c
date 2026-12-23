@@ -1073,7 +1073,7 @@ VkResult pokopia_vk_clear_color_region(PokopiaVkAdapter *adapter, PokopiaVkTextu
 /* Some drivers support D32S8 transfers but no nearest depth blits. Use
  * disjoint depth/stencil planes in one device-local buffer, resample the
  * raw bits in compute, then transfer both planes back. No CPU readback.
- * Input and output fit in 12.36 MiB at full HD and half resolution.
+ * Input and output fit in 22 MiB at 2560x1440, the largest render size, and half of it.
  *
  * Compile this kernel with glslangValidator -V --target-env vulkan1.0 -Os,
  * then spirv-opt --strip-debug --compact-ids.
@@ -1217,11 +1217,13 @@ static void close_depth_scale(VkDevice device, PokopiaDepthScale *s)
 
 /* Serialized by the graphics lock. Descriptors are immutable across all
  * batches. A barrier before each use orders scratch reuse on the same queue. */
+enum { DEPTH_SCALE_WIDTH = 2560, DEPTH_SCALE_HEIGHT = 1440 }; /* the source; half of it for the destination */
+
 static VkResult open_depth_scale(PokopiaVkAdapter *adapter)
 {
     if (adapter->depth_scale)
         return VK_SUCCESS;
-    const VkDeviceSize bytes = 1920 * 1080 * 5 + 960 * 540 * 5;
+    const VkDeviceSize bytes = DEPTH_SCALE_WIDTH * DEPTH_SCALE_HEIGHT * 5 * 5 / 4;
     if (adapter->properties.limits.maxStorageBufferRange < bytes)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkDevice d = adapter->device;
@@ -1341,8 +1343,8 @@ static bool can_scale_depth(const PokopiaVkTexture *source, const PokopiaVkCopyR
 {
     return source->layout != VK_IMAGE_LAYOUT_UNDEFINED && source->backing.image != destination->backing.image &&
         depth_plane_region(source, from) && depth_plane_region(destination, to) &&
-        from->extent.width <= 1920 && from->extent.height <= 1080 &&
-        to->extent.width <= 960 && to->extent.height <= 540;
+        from->extent.width <= DEPTH_SCALE_WIDTH && from->extent.height <= DEPTH_SCALE_HEIGHT &&
+        to->extent.width <= DEPTH_SCALE_WIDTH / 2 && to->extent.height <= DEPTH_SCALE_HEIGHT / 2;
 }
 
 static void depth_scratch_barrier(const PokopiaDepthScale *s, VkCommandBuffer command,

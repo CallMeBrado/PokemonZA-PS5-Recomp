@@ -3,9 +3,9 @@
 #include "live_texture_upload.h"
 #include "vk_ledger.h"
 #include "vk_flush.h"
-#include "ps_button_glyphs.h"
-#include "ps_title_glyphs.h"
 #include "port_settings.h"
+#include "za_button_font.h"
+#include "za_button_icons.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
@@ -426,113 +426,113 @@ typedef struct {
     const PokopiaVkTexture *texture;
 } DeferredTextureUpload;
 
-/* R83: the UI icon atlas (1024x1024 BC7) holds the Switch button glyphs; its
- * A/B/X/Y, L/R/ZL/ZR and +/- are replaced with PlayStation glyphs
- * (ps_button_glyphs.h, ps5/scripts/gen-ps-glyphs.py) as it is uploaded. The
- * atlas is recognised by a hash of its level-0 blocks. */
-static uint64_t glyph_atlas_hash(const uint8_t *data, size_t bytes)
+/* The game's button prompts are small BC5 textures, one per button, copied into every UI layout (icon_key_a_00, ...).
+ * The first channel is the symbol, the second the button's shape. With PlayStation or Xbox prompts the symbols are
+ * replaced as the texture is uploaded; a texture is recognised by a hash of its blocks (za_button_icons.h,
+ * ps5/scripts/gen-za-icons.py). */
+/* R96: the title screen's "PRESS (A)", and a flag any draw sampling it sets; present reads and clears it to show the
+ * "PlayStation Edition" banner while the title screen is up. */
+void *volatile pokopia_title_texture;
+volatile int pokopia_title_drawn;
+
+static uint8_t *button_icon_patch(PokopiaVkTexture *texture, VkExtent2D extent, uint32_t mip, uint32_t layers,
+                                  const uint8_t *linear, size_t bytes)
 {
+    enum { BLOCK = 16, ICONS = sizeof za_button_icons / sizeof za_button_icons[0] };
+    if (texture->format != VK_FORMAT_BC5_UNORM_BLOCK || mip || layers != 1 || extent.height > 64 || bytes % 8)
+        return NULL;
+    const size_t columns = (extent.width + 3) / 4;
+    const ZaButtonIcon *icon = za_button_icons;
+    while (icon < za_button_icons + ICONS && (icon->texture_width != extent.width || icon->texture_height != extent.height))
+        ++icon;
+    if (icon == za_button_icons + ICONS || bytes != columns * ((extent.height + 3) / 4) * BLOCK)
+        return NULL;
     uint64_t hash = UINT64_C(0xcbf29ce484222325);
-    for (size_t i = 0; i + 8 <= bytes; i += 8) {
+    for (size_t i = 0; i < bytes; i += 8) {
         uint64_t word;
-        memcpy(&word, data + i, sizeof word);
+        memcpy(&word, linear + i, sizeof word);
         hash = (hash ^ word) * UINT64_C(0x100000001b3);
     }
-    return hash;
-}
-
-/* R91: and the title logo texture (1024x1024 BC7) has "PRESS (A) BUTTON"
- * baked in; its (A) becomes the Circle glyph (ps_title_glyphs.h,
- * ps5/scripts/gen-ps-title.py). */
-typedef struct {
-    uint16_t x, y, width, height;
-    const uint8_t *blocks;
-} GlyphPatch;
-
-/* R92: the textures that carry button glyphs, kept so a change of the
- * prompts or confirm setting can upload them again from the game's bytes
- * (pokopia_live_texture_prepare_sample). */
-static struct {
-    const PokopiaVkTexture *texture;
-    bool stale;
-} glyph_textures[4];
-static unsigned glyph_seen_generation;
-static void texture_forget(void *texture);
-extern void *volatile pokopia_title_texture; /* R96, defined below */
-
-static void glyph_texture_seen(const PokopiaVkTexture *texture)
-{
-    for (unsigned i = 0; i < 4; ++i)
-        if (glyph_textures[i].texture == texture)
-            return;
-    for (unsigned i = 0; i < 4; ++i)
-        if (!glyph_textures[i].texture) {
-            glyph_textures[i].texture = texture;
-            glyph_textures[i].stale = false;
-            pokopia_vk_texture_forget_hook = texture_forget;
-            return;
-        }
-}
-
-static uint8_t *ps_glyph_patch(const PokopiaVkTexture *texture, VkFormat format, VkExtent2D extent, uint32_t mip,
-                               uint32_t layers, const uint8_t *linear, size_t bytes)
-{
-    enum { BLOCK = 16, ROW_BLOCKS = PS_GLYPH_ATLAS_SIZE / 4 };
-    _Static_assert(PS_GLYPH_ATLAS_SIZE == PS_TITLE_TEXTURE_SIZE, "both patched textures are 1024x1024");
-    if (mip || layers != 1 || extent.width != PS_GLYPH_ATLAS_SIZE || extent.height != PS_GLYPH_ATLAS_SIZE ||
-        (format != VK_FORMAT_BC7_UNORM_BLOCK && format != VK_FORMAT_BC7_SRGB_BLOCK) ||
-        bytes != (size_t)ROW_BLOCKS * ROW_BLOCKS * BLOCK)
+    while (icon < za_button_icons + ICONS && icon->hash != hash)
+        ++icon;
+    if (icon == za_button_icons + ICONS)
         return NULL;
-    const uint64_t hash = glyph_atlas_hash(linear, bytes);
-    if (hash != PS_GLYPH_ATLAS_HASH && hash != PS_TITLE_TEXTURE_HASH)
-        return NULL;
-    glyph_texture_seen(texture);
-    if (hash == PS_TITLE_TEXTURE_HASH)
-        pokopia_title_texture = (void *)texture; /* R96: the title banner shows while it is drawn */
-    /* R92: Nintendo prompts keep the game's own glyphs. */
+    if (extent.width == 640)
+        pokopia_title_texture = texture;
+    /* A change of the prompts or confirm setting uploads it again from the game's bytes (prepare_sample). */
+    texture->icon_generation = atomic_load_explicit(&pokopia_glyph_generation, memory_order_relaxed) + 1;
     if (pokopia_settings.prompts == POKOPIA_PROMPTS_NINTENDO)
         return NULL;
-    const bool cross = pokopia_settings.confirm == POKOPIA_CONFIRM_CROSS;
-    _Static_assert(sizeof ps_glyph_patches[0] == sizeof(GlyphPatch) && sizeof ps_title_patches[0] == sizeof(GlyphPatch) &&
-                       sizeof ps_title_patches_cross[0] == sizeof(GlyphPatch),
-                   "patch tables share one layout");
-    GlyphPatch atlas[sizeof ps_glyph_patches / sizeof ps_glyph_patches[0]];
-    const GlyphPatch *patches;
-    size_t count;
-    if (hash == PS_GLYPH_ATLAS_HASH) {
-        memcpy(atlas, ps_glyph_patches, sizeof atlas);
-        count = sizeof atlas / sizeof atlas[0];
-        /* The first two are A (right) and B (bottom), both 68x68: with Cross
-         * confirming, A shows Cross and B shows Circle. */
-        if (cross) {
-            const uint8_t *a = atlas[0].blocks;
-            atlas[0].blocks = atlas[1].blocks;
-            atlas[1].blocks = a;
-        }
-        patches = atlas;
-    } else {
-        patches = (const GlyphPatch *)(cross ? (const void *)ps_title_patches_cross : (const void *)ps_title_patches);
-        count = 1;
-    }
     uint8_t *patched = malloc(bytes);
     if (!patched)
         return NULL;
     memcpy(patched, linear, bytes);
-    for (size_t i = 0; i < count; ++i) {
-        const size_t x = patches[i].x / 4, y = patches[i].y / 4;
-        const size_t width = patches[i].width / 4, height = patches[i].height / 4;
-        for (size_t row = 0; row < height; ++row)
-            memcpy(patched + ((y + row) * ROW_BLOCKS + x) * BLOCK, patches[i].blocks + row * width * BLOCK,
-                   width * BLOCK);
-    }
+    const uint8_t *symbol = icon->blocks[2 * (pokopia_settings.prompts == POKOPIA_PROMPTS_XBOX) +
+                                         (pokopia_settings.confirm == POKOPIA_CONFIRM_CROSS)];
+    for (size_t y = icon->y / 4; y < (size_t)(icon->y + icon->height) / 4; ++y)
+        for (size_t x = icon->x / 4; x < (size_t)(icon->x + icon->width) / 4; ++x, symbol += BLOCK / 2)
+            memcpy(patched + (y * columns + x) * BLOCK, symbol, BLOCK / 2);
     return patched;
+}
+
+static uint32_t be16(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 8 | p[1];
+}
+
+/* The buttons inside texts are characters of two small CFF fonts. Called with every font the game loads (from its
+ * patched lift, ps5/build/winbuild.py), before the font engine reads it: gives those characters the outlines of the
+ * chosen prompts (za_button_font.h, ps5/scripts/gen-za-font.py), in the room of the old ones. The game keeps the
+ * characters it has drawn, so a changed setting shows here after a restart. */
+void pokopia_button_font(void *font, uint32_t size);
+void pokopia_button_font(void *font, uint32_t size)
+{
+    enum { FONTS = sizeof za_button_fonts / sizeof za_button_fonts[0], ROOM = 1024 };
+    if (pokopia_settings.prompts == POKOPIA_PROMPTS_NINTENDO)
+        return;
+    unsigned known = 0;
+    while (known < FONTS && za_button_fonts[known].size != size)
+        ++known;
+    if (known == FONTS || memcmp(font, "OTTO", 4))
+        return;
+    /* A CFF INDEX: count, offset size, offsets from the byte before the data, data. */
+    uint8_t *const table = (uint8_t *)font + za_button_fonts[known].index;
+    const uint32_t glyphs = be16(table), glyph = za_button_fonts[known].glyph;
+    uint8_t *const offsets = table + 3 + 2 * glyph, *const strings = table + 3 + 2 * (glyphs + 1) - 1;
+    const uint32_t start = be16(offsets), room = be16(offsets + 2 * ZA_BUTTON_GLYPHS) - start;
+    if (table[2] != 2 || glyph + ZA_BUTTON_GLYPHS > glyphs || room > ROOM ||
+        (size_t)(strings - (uint8_t *)font) + start + room > size)
+        return;
+    const ZaButtonGlyph *const drawn = za_button_glyphs[pokopia_settings.prompts == POKOPIA_PROMPTS_XBOX];
+    const bool cross = pokopia_settings.confirm == POKOPIA_CONFIRM_CROSS;
+    uint8_t new_strings[ROOM];
+    uint32_t new_offsets[ZA_BUTTON_GLYPHS], used = 0;
+    for (uint32_t i = 0; i < ZA_BUTTON_GLYPHS; ++i) {
+        ZaButtonGlyph from = drawn[cross && i < 2 ? 1 - i : i];
+        if (!from.data) {
+            const uint32_t at = be16(offsets + 2 * i), end = be16(offsets + 2 * i + 2);
+            if (at < start || end < at || end > start + room)
+                return;
+            from = (ZaButtonGlyph){strings + at, (uint16_t)(end - at)};
+        }
+        if (used + from.bytes > room)
+            return;
+        new_offsets[i] = start + used;
+        memcpy(new_strings + used, from.data, from.bytes);
+        used += from.bytes;
+    }
+    memcpy(strings + start, new_strings, used);
+    for (uint32_t i = 0; i < ZA_BUTTON_GLYPHS; ++i) {
+        offsets[2 * i] = (uint8_t)(new_offsets[i] >> 8);
+        offsets[2 * i + 1] = (uint8_t)new_offsets[i];
+    }
 }
 
 static VkResult upload_compressed_mip(void *opaque, VkExtent2D extent, uint32_t mip,
                                       uint32_t first_layer, uint32_t layers, const uint8_t *linear, size_t bytes)
 {
     const DeferredTextureUpload *deferred = opaque;
-    uint8_t *patched = ps_glyph_patch(deferred->texture, deferred->texture->format, extent, mip, layers, linear, bytes);
+    uint8_t *patched = button_icon_patch(deferred->texture, extent, mip, layers, linear, bytes);
     if (patched)
         linear = patched;
     const bool volume = deferred->texture->sample_view_type == VK_IMAGE_VIEW_TYPE_3D;
@@ -857,26 +857,10 @@ static Shadow *shadow_find(const PokopiaVkTexture *texture)
     return NULL;
 }
 
-static void shadow_forget(void *texture);
-/* R96: the game's title logo texture (recognised by its hash in ps_glyph_patch),
- * and a flag any draw sampling it sets; present reads and clears it to show the
- * "PlayStation Edition" banner while the title screen is up. */
-void *volatile pokopia_title_texture;
-volatile int pokopia_title_drawn;
-
-/* R92: both kinds of remembered texture (readback shadows, glyph textures). */
-static void texture_forget(void *texture)
-{
-    shadow_forget(texture);
-    if (texture == pokopia_title_texture)
-        pokopia_title_texture = NULL;
-    for (unsigned i = 0; i < 4; ++i)
-        if (glyph_textures[i].texture == texture)
-            glyph_textures[i].texture = NULL;
-}
-
 static void shadow_forget(void *texture)
 {
+    if (texture == pokopia_title_texture)
+        pokopia_title_texture = NULL;
     for (unsigned i = 0; i < SHADOWS; ++i)
         if (shadows[i].texture == texture) {
             shadows[i].texture = NULL;
@@ -1011,7 +995,7 @@ static void shadow_add(PokopiaVkAdapter *adapter, PokopiaVkTexture *texture, con
     slot->serial = slot->batch = 0;
     shadow_adapter = adapter;
     pokopia_vk_before_batch_end_hook = shadow_record;
-    pokopia_vk_texture_forget_hook = texture_forget;
+    pokopia_vk_texture_forget_hook = shadow_forget;
 }
 
 /* A read from a current shadow; false when the slow path must run. */
@@ -1384,21 +1368,13 @@ VkResult pokopia_live_texture_prepare_sample(PokopiaLiveTextureUpload *upload, c
     if (!info || !info->native)
         return prepare_sample_slow(upload, info);
     const PokopiaVkTexture *texture = info->native;
-    /* R92: after a prompts/confirm change, a glyph texture is uploaded again
-     * from the game's bytes with the matching patch when next sampled. */
-    const unsigned generation = atomic_load_explicit(&pokopia_glyph_generation, memory_order_relaxed);
-    if (generation != glyph_seen_generation) {
-        glyph_seen_generation = generation;
-        for (unsigned i = 0; i < 4; ++i)
-            glyph_textures[i].stale = glyph_textures[i].texture != NULL;
+    /* After a prompts or confirm change a button icon is uploaded again from the game's bytes when next sampled. */
+    if (texture->icon_generation &&
+        texture->icon_generation != atomic_load_explicit(&pokopia_glyph_generation, memory_order_relaxed) + 1) {
+        inline_allowed = true;
+        (void)prepare_deferred(upload, (PokopiaVkTexture *)texture, &info->create_info);
+        inline_allowed = false;
     }
-    for (unsigned i = 0; i < 4; ++i)
-        if (glyph_textures[i].texture == texture && glyph_textures[i].stale) {
-            glyph_textures[i].stale = false;
-            inline_allowed = true;
-            (void)prepare_deferred(upload, (PokopiaVkTexture *)texture, &info->create_info);
-            inline_allowed = false;
-        }
     const size_t at = (size_t)(((uintptr_t)texture >> 4) * UINT64_C(0x9e3779b97f4a7c15) >> 54) & (PREPARED_SLOTS - 1);
     if (prepared[at].texture == texture && prepared[at].epoch == pokopia_replay_job_epoch) {
         ++pokopia_prepare_skips;

@@ -48,6 +48,7 @@ typedef struct PokopiaVkTexture {
      * guest bytes stay canonical) unless the GPU wrote it; it is listed while it holds that backing. */
     uint64_t used_epoch;
     bool host_written, lazy_listed;
+    unsigned icon_generation; /* 0, or 1 + the settings generation this button icon was uploaded for */
     struct PokopiaVkTexture *lazy_prev, *lazy_next;
 } PokopiaVkTexture;
 

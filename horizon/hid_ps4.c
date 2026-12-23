@@ -51,7 +51,7 @@ bool hzn_hid_ps4_read(int handle, HznHidPad *pad)
     /* Face buttons map by position, as the game lays its prompts out (its
      * interaction wheel puts A on the right): A/Circle (right), B/Cross
      * (bottom), X/Triangle (top), Y/Square (left). The UI glyphs follow
-     * (gfx-bridge/ps_button_glyphs.h). Entries follow the FullKey button-bit order. */
+     * (gfx-bridge/za_button_icons.h). Entries follow the FullKey button-bit order. */
     static const uint32_t buttons[] = {
         ORBIS_PAD_BUTTON_CIRCLE, ORBIS_PAD_BUTTON_CROSS, ORBIS_PAD_BUTTON_TRIANGLE, ORBIS_PAD_BUTTON_SQUARE,
         ORBIS_PAD_BUTTON_L3, ORBIS_PAD_BUTTON_R3, ORBIS_PAD_BUTTON_L1, ORBIS_PAD_BUTTON_R1,

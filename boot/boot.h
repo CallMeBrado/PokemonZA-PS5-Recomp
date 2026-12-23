@@ -30,6 +30,7 @@
 #define POKOPIA_BOOT_WORKER_TLS_STRIDE 0x10000u
 
 bool pokopia_boot_init(FILE *log, uint64_t mapped_bytes);
+bool pokopia_boot_scale_image(FILE *log, uint8_t *image, size_t size); /* main's image, before it runs */
 bool pokopia_boot_check_heap(FILE *log);
 uint64_t pokopia_boot_heap_size(void);
 #ifdef POKOPIA_GFX

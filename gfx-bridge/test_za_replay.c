@@ -965,17 +965,13 @@ static void test_particle_depth(void)
 {
     uint32_t words[24] = {0};
     PokopiaLiveDrawSpan params = {words, sizeof words};
-    const char *emitters[] = {"c0e69084a52b85b7", "be98bba3e9aefe6f", "475261485f949ec6"};
-    for (unsigned i = 0; i < sizeof emitters / sizeof *emitters; ++i) {
-        words[23] = 5;
-        assert(inactive_particle_depth(emitters[i], params));
-        words[23] |= 2;
-        assert(!inactive_particle_depth(emitters[i], params));
-        words[23] = 0;
-        assert(!inactive_particle_depth(emitters[i], (PokopiaLiveDrawSpan){words, sizeof words - 1}));
-        assert(!inactive_particle_depth(emitters[i], (PokopiaLiveDrawSpan){0}));
-    }
-    assert(!inactive_particle_depth("other", params));
+    words[23] = 5;
+    assert(inactive_particle_depth(true, params));
+    assert(!inactive_particle_depth(false, params));
+    assert(!inactive_particle_depth(true, (PokopiaLiveDrawSpan){words, sizeof words - 1}));
+    assert(!inactive_particle_depth(true, (PokopiaLiveDrawSpan){0}));
+    words[23] |= 2;
+    assert(!inactive_particle_depth(true, params));
 }
 
 static void test_storage_outputs(void)

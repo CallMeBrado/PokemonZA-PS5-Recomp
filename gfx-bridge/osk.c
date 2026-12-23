@@ -467,7 +467,7 @@ static void menu_change(PokopiaMenu *menu, int step)
         v->debug_info = !v->debug_info;
         break;
     case POKOPIA_MENU_PROMPTS:
-        v->prompts = v->prompts == POKOPIA_PROMPTS_PLAYSTATION ? POKOPIA_PROMPTS_NINTENDO : POKOPIA_PROMPTS_PLAYSTATION;
+        v->prompts = (v->prompts + (step < 0 ? POKOPIA_PROMPTS_XBOX : 1)) % (POKOPIA_PROMPTS_XBOX + 1);
         break;
     case POKOPIA_MENU_CONFIRM:
         v->confirm = v->confirm == POKOPIA_CONFIRM_CIRCLE ? POKOPIA_CONFIRM_CROSS : POKOPIA_CONFIRM_CIRCLE;
@@ -742,7 +742,7 @@ static const char *menu_value(const PokopiaSettings *v, unsigned row, char *buff
     case POKOPIA_MENU_DEBUG:
         return v->debug_info ? "On" : "Off";
     case POKOPIA_MENU_PROMPTS:
-        return v->prompts == POKOPIA_PROMPTS_PLAYSTATION ? "PlayStation" : "Nintendo";
+        return v->prompts == POKOPIA_PROMPTS_PLAYSTATION ? "PlayStation" : v->prompts == POKOPIA_PROMPTS_XBOX ? "Xbox" : "Nintendo";
     case POKOPIA_MENU_CONFIRM:
         return v->confirm == POKOPIA_CONFIRM_CIRCLE ? "Circle" : "Cross";
     case POKOPIA_MENU_SPEAKER:

@@ -154,6 +154,76 @@ def prepare_za_timing(source, folder):
     return dest
 
 
+ZA_PATCHES = {
+    # The engine's startup configuration: width and height when the game's own file names none (it does not). The
+    # window's textures have this size.
+    ("main", "c_126"): ('extern "C" uint32_t pokopia_render_base_size(uint32_t axis);\n', [
+        ("L_7101b2fdb0: c->x[8] = (uint32_t)(0x780ULL);", "L_7101b2fdb0: c->x[8] = pokopia_render_base_size(0);"),
+        ("L_7101b2fdf4: c->x[8] = (uint32_t)(0x438ULL);", "L_7101b2fdf4: c->x[8] = pokopia_render_base_size(1);"),
+    ]),
+    # The 3D buffer's size of this frame: just read UserResolutionHeight (sp+8) and UserResolutionWidth (sp+12), the
+    # game's own override of base size x dynamic scale. 0 keeps the game's choice.
+    ("main", "c_068"): ('extern "C" uint32_t pokopia_render_3d_size(uint32_t axis);\n', [
+        ("\nL_7100ed32a4: {", """
+L_7100ed32a4:
+  if (const uint32_t height = pokopia_render_3d_size(1)) {
+    wr32(c->x[31] + 8ULL, height);
+    wr32(c->x[31] + 12ULL, pokopia_render_3d_size(0));
+  }
+  {"""),
+    ]),
+    # A viewport and scissor over a whole scene image. The images' own sizes are constants (boot_budget.c).
+    ("main", "c_069"): ('extern "C" uint32_t pokopia_render_base_size(uint32_t axis);\n'
+              "static uint32_t render_size_bits(uint32_t axis)\n"
+              "{ return std::bit_cast<uint32_t>((float)pokopia_render_base_size(axis)); }\n", [
+        ("L_7100ee5a28: c->x[8] = (uint32_t)(0x44f00000ULL);", "L_7100ee5a28: c->x[8] = render_size_bits(0);"),
+        ("  c->x[8] = (uint32_t)(0x44870000ULL);\n  c->x[0] = (uint64_t)(0ULL | c->x[22]);\n",
+         "  c->x[8] = render_size_bits(1);\n  c->x[0] = (uint64_t)(0ULL | c->x[22]);\n"),
+        ("  c->x[5] = (uint32_t)(0x438ULL);\n  c->x[1] = (uint32_t)(0U | 0U);\n  c->x[2] = (uint32_t)(0U | 0U);\n"
+         "  c->x[3] = (uint32_t)(0U | 0U);\n  c->x[4] = (uint32_t)(0x780ULL);\n  c->x[30] = 0x7100ee5a98ULL;",
+         "  c->x[5] = pokopia_render_base_size(1);\n  c->x[1] = (uint32_t)(0U | 0U);\n  c->x[2] = (uint32_t)(0U | 0U);\n"
+         "  c->x[3] = (uint32_t)(0U | 0U);\n  c->x[4] = pokopia_render_base_size(0);\n  c->x[30] = 0x7100ee5a98ULL;"),
+    ]),
+    # The part of the scene images that is drawn, for shaders' texture coordinates: the 3D size over (1920, 1080).
+    ("main", "c_071"): ('extern "C" uint32_t pokopia_render_base_size(uint32_t axis);\n', [
+        ("""
+L_7100f59bf4: {  uint64_t a = c->x[29] + 28ULL; c->v[0] = rdv(a, 4);  }
+  c->x[8] = (uint64_t)(0x7103308000ULL);
+  {  uint64_t a = c->x[8] + 336ULL; c->v[1] = rdv(a, 8);  }
+""", """
+L_7100f59bf4: {  uint64_t a = c->x[29] + 28ULL; c->v[0] = rdv(a, 4);  }
+  c->x[8] = (uint64_t)(0x7103308000ULL);
+  vzero(&c->v[1]);
+  c->v[1].w[0] = std::bit_cast<uint32_t>((float)pokopia_render_base_size(0));
+  c->v[1].w[1] = std::bit_cast<uint32_t>((float)pokopia_render_base_size(1));
+"""),
+    ]),
+    # nn::fontll::ScalableFontEngine::LoadFont(char *, const void *font, uint32_t size, uint32_t index): the buttons in
+    # the game's text are characters of two of its fonts.
+    ("sdk", "c_024"): ('extern "C" void pokopia_button_font(void *font, uint32_t size);\n', [
+        ("\n  c->fn = 0x7500367a38ULL;\n",
+         "\n  c->fn = 0x7500367a38ULL;\n  pokopia_button_font((void *)c->x[2], (uint32_t)c->x[3]);\n"),
+    ]),
+}
+
+
+def prepare_za_patch(name, source, folder):
+    """The port's edits of the lifted code (update 393216). The original lift stays untouched."""
+    declaration, edits = ZA_PATCHES[name, source.stem]
+    text = source.read_text(encoding="utf-8")
+    for old, new in edits:
+        if text.count(old) != 1:
+            raise Fail(f"{source.name}: expected one place like {old.strip().splitlines()[0]!r}, found {text.count(old)}")
+        text = text.replace(old, new)
+    include = text.index("\n", text.rindex("#include")) + 1
+    data = (text[:include] + declaration + text[include:]).encode()
+    dest = folder / source.name
+    if not dest.is_file() or dest.read_bytes() != data:
+        folder.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    return dest
+
+
 def copy_framegen(out):
     """Ship the interpolation model with every title containing the renderer."""
     dest = out / "framegen"
@@ -387,6 +457,10 @@ class Build:
                     source = prepare_za_timing(source, packed / "za-timing")
                     extra += ["-I", str(lift)]
                     obj_dir = packed / "obj-za-timing"
+                if (name, source.stem) in ZA_PATCHES:
+                    source = prepare_za_patch(name, source, packed / f"za-{name}")
+                    extra += ["-I", str(lift)]
+                    obj_dir = packed / f"obj-za-{name}"
                 units.append((source, obj_dir / (source.stem + ".o"), extra + flags))
             self.compile_all(units, f"game {name}")
             self.archive([u[1] for u in units], self.work / f"libpokopia-{name}-ps5.a")

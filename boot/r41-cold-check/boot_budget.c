@@ -153,11 +153,69 @@ static void configure_render_height(FILE *log)
     fprintf(log, "Pokopia internal render extent %ux%u\n", height * 16 / 9, height);
 }
 
-bool pokopia_boot_render_override(uint32_t *width, uint32_t *height)
+/* The sizes the game renders at (called from the patched lift, ps5/build/winbuild.py). Above 1080p the engine's base
+ * size grows: window, UI and 3D. Below, only the 3D buffer shrinks, through the game's own override, and the UI stays
+ * 1080p. */
+uint32_t pokopia_render_base_size(uint32_t axis)
 {
-    *height = render_height;
-    *width = render_height * 16 / 9;
-    return render_height != POKOPIA_RENDER_NATIVE_HEIGHT;
+    const uint32_t height = render_height > POKOPIA_RENDER_NATIVE_HEIGHT ? render_height : POKOPIA_RENDER_NATIVE_HEIGHT;
+    return axis ? height : height * 16 / 9;
+}
+
+/* 0: the game's own choice, the base size. */
+uint32_t pokopia_render_3d_size(uint32_t axis)
+{
+    if (render_height >= POKOPIA_RENDER_NATIVE_HEIGHT)
+        return 0;
+    return axis ? render_height : render_height * 16 / 9;
+}
+
+/* The game keeps the sizes of its screen-sized images as constants (update 393216): the renderer's base sizes
+ * {1280, 1920} x {720, 1080} (handheld, docked), the scene's images of full, half and quarter size, and what shaders
+ * get to turn pixels into texture coordinates. The scene is drawn into a part of those images when it is smaller, so
+ * only sizes above 1080p change them. */
+typedef enum { SIZE_U32, SIZE_U64, SIZE_FLOAT, SIZE_INVERSE } RenderSizeKind;
+
+static uint64_t render_size_bits(RenderSizeKind kind, uint32_t value)
+{
+    if (kind < SIZE_FLOAT)
+        return value;
+    const float number = kind == SIZE_FLOAT ? (float)value : 1.0f / (float)value;
+    uint32_t bits;
+    memcpy(&bits, &number, sizeof bits);
+    return bits;
+}
+
+bool pokopia_boot_scale_image(FILE *log, uint8_t *image, size_t size)
+{
+    static const struct { uint32_t offset, value; RenderSizeKind kind; } constants[] = {
+        {0x31a14e4, 1920, SIZE_U32}, {0x31a14ec, 1080, SIZE_U32},
+        {0x31a48b0, 1920, SIZE_U64}, {0x31a48b8, 1080, SIZE_U64},
+        {0x31a3a70, 960, SIZE_U64}, {0x31a3a78, 540, SIZE_U64},
+        {0x31a1f80, 480, SIZE_U64}, {0x31a1f88, 270, SIZE_U64},
+        {0x31a0ec0, 1920, SIZE_FLOAT}, {0x31a0ec4, 1080, SIZE_FLOAT},
+        {0x31a0ec8, 1920, SIZE_INVERSE}, {0x31a0ecc, 1080, SIZE_INVERSE},
+        {0x31a3470, 1920, SIZE_INVERSE}, {0x31a3474, 1080, SIZE_INVERSE},
+        {0x31a3478, 1920, SIZE_U32}, {0x31a347c, 1080, SIZE_U32},
+    };
+    if (render_height <= POKOPIA_RENDER_NATIVE_HEIGHT)
+        return true;
+    for (size_t i = 0; i < sizeof constants / sizeof constants[0]; ++i) {
+        uint64_t value = 0;
+        if (size >= constants[i].offset + 8u)
+            memcpy(&value, image + constants[i].offset, constants[i].kind == SIZE_U64 ? 8 : 4);
+        if (value != render_size_bits(constants[i].kind, constants[i].value)) {
+            fprintf(log, "FAIL render size constant %#" PRIx32 " is %#" PRIx64 ", expected %" PRIu32 "\n",
+                    constants[i].offset, value, constants[i].value);
+            return false;
+        }
+    }
+    for (size_t i = 0; i < sizeof constants / sizeof constants[0]; ++i) {
+        const uint64_t value = render_size_bits(constants[i].kind,
+                                                constants[i].value * render_height / POKOPIA_RENDER_NATIVE_HEIGHT);
+        memcpy(image + constants[i].offset, &value, constants[i].kind == SIZE_U64 ? 8 : 4);
+    }
+    return true;
 }
 #endif
 

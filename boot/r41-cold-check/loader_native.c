@@ -2835,140 +2835,6 @@ static uint64_t resolve_sync_thread(void *opaque, uint32_t handle)
 }
 
 #ifdef POKOPIA_GFX
-/* The verified 655360 lift exposes the KTGL sites from games/pkp/main.sites. */
-static void copy_render_view_sizes(uint64_t address)
-{
-    const uint64_t view_config = UINT64_C(0x7103561880);
-    enum { VIEW_STRIDE = 28, MAX_SIZE = 24, CURRENT_SIZE = 32,
-           MAX_LEVEL = 41, CURRENT_LEVEL = 42, SPLIT_VIEW = 562 };
-    const uint64_t view = rd64(view_config);
-    const uint8_t *config = read_guest(NULL, view, SPLIT_VIEW + 1);
-    const size_t count = config && config[SPLIT_VIEW] ? 2 : 1;
-    uint8_t *manager = write_guest(NULL, address, (count - 1) * VIEW_STRIDE + CURRENT_LEVEL + 1);
-    if (!manager)
-        return;
-    for (size_t i = 0; i < count; ++i) {
-        uint8_t *current = manager + i * VIEW_STRIDE;
-        memcpy(current + CURRENT_SIZE, current + MAX_SIZE, 2 * sizeof(uint32_t));
-        current[CURRENT_LEVEL] = current[MAX_LEVEL];
-    }
-}
-
-static uint32_t render_level_size(uint32_t level, uint32_t extent, uint32_t native)
-{
-    if (level >= 30)
-        return extent;
-    const uint32_t size = native / 2 + level * (native / 60);
-    return ((size * extent + native / 2) / native) & ~1u;
-}
-
-static bool render_entry_hook(Ctx *context, uint64_t address)
-{
-    uint32_t width, height;
-    if (!pokopia_boot_render_override(&width, &height))
-        return false;
-    const uint32_t level = (uint8_t)context->x[0];
-    switch (address) {
-    case UINT64_C(0x7101129980): context->x[0] = width; return true;
-    case UINT64_C(0x71011299c0): context->x[0] = height; return true;
-    case UINT64_C(0x7101129990):
-    case UINT64_C(0x71011299d0): {
-        /* Levels 31–33 name separate stock resolutions. */
-        if (level >= 31 && level <= 33)
-            return false;
-        const bool horizontal = address == UINT64_C(0x7101129990);
-        context->x[0] = horizontal ? render_level_size(level, width, POKOPIA_RENDER_NATIVE_WIDTH) :
-                                     render_level_size(level, height, POKOPIA_RENDER_NATIVE_HEIGHT);
-        return true;
-    }
-    case UINT64_C(0x710022d1e0):
-        kernel_lock();
-        copy_render_view_sizes(context->x[0]);
-        kernel_unlock();
-        return false;
-    default: return false;
-    }
-}
-
-static bool authored_full_extent(double width, double height, int32_t target_width,
-                                 int32_t target_height, uint32_t render_width, uint32_t render_height)
-{
-    if (target_width <= 0 || target_height <= 0 || (width == target_width && height == target_height))
-        return false;
-    const double dw = width - (double)target_width * POKOPIA_RENDER_NATIVE_WIDTH / render_width;
-    const double dh = height - (double)target_height * POKOPIA_RENDER_NATIVE_HEIGHT / render_height;
-    return dw >= -1.0 && dw <= 1.0 && dh >= -1.0 && dh <= 1.0;
-}
-
-static void fix_command_viewports(const Ctx *context, uint64_t rect_address, uint32_t count,
-                                 uint32_t width, uint32_t height)
-{
-    const uint64_t command_context = context->x[0];
-    if (!count || count > 16 || !read_guest(NULL, command_context, 0x28))
-        return;
-    const int32_t index = (int32_t)rd32(command_context + 0x24);
-    if (index < 0)
-        return;
-    const uint64_t table = rd64(command_context + 0x18);
-    const uint64_t slot = 616 * (uint64_t)index + 0x50;
-    if (slot > UINT64_MAX - table || !read_guest(NULL, table + slot, sizeof(uint64_t)))
-        return;
-    const uint64_t target = rd64(table + slot);
-    if (!read_guest(NULL, target, 0x60))
-        return;
-    const int32_t target_width = (int32_t)rd32(target + 0x58);
-    const int32_t target_height = (int32_t)rd32(target + 0x5c);
-    enum { VIEWPORT_BYTES = 24 };
-    uint8_t *rects = write_guest(NULL, rect_address, count * VIEWPORT_BYTES);
-    if (!rects)
-        return;
-    for (uint32_t i = 0; i < count; ++i) {
-        uint8_t *viewport = rects + i * VIEWPORT_BYTES;
-        int32_t rect[4]; /* width, height, x, y */
-        memcpy(rect, viewport, sizeof rect);
-        if (!rect[2] && !rect[3] && authored_full_extent(rect[0], rect[1], target_width, target_height, width, height)) {
-            rect[0] = target_width;
-            rect[1] = target_height;
-            memcpy(viewport, rect, 2 * sizeof(int32_t));
-        }
-    }
-}
-
-static void fix_replay_viewports(const Ctx *context, uint32_t width, uint32_t height)
-{
-    const uint32_t count = (uint32_t)context->x[23];
-    const uint64_t stack = context->x[31];
-    if (!count || count > 16 || stack > UINT64_MAX - 216)
-        return;
-    float (*viewports)[4] = write_guest(NULL, stack + 216, count * sizeof *viewports);
-    const int32_t (*scissors)[4] = read_guest(NULL, stack + 24, count * sizeof *scissors);
-    if (!viewports || !scissors)
-        return;
-    for (uint32_t i = 0; i < count; ++i) {
-        float *viewport = viewports[i];
-        const int32_t *scissor = scissors[i];
-        if (!viewport[0] && !viewport[1] && !scissor[0] && !scissor[1] &&
-            authored_full_extent(viewport[2], viewport[3], scissor[2], scissor[3], width, height)) {
-            viewport[2] = (float)scissor[2];
-            viewport[3] = (float)scissor[3];
-        }
-    }
-}
-
-static void fix_terrain_copy(const Ctx *context, uint32_t width, uint32_t height)
-{
-    const uint64_t source = context->x[3];
-    int32_t *rect = write_guest(NULL, context->x[5], 4 * sizeof *rect);
-    if (!rect || !read_guest(NULL, source, 52))
-        return;
-    const int32_t source_width = rd16(source + 48), source_height = rd16(source + 50);
-    /* The 80x45 destination keeps its size. Correct only the full source rectangle. */
-    if (!rect[0] && !rect[1] && authored_full_extent(rect[2], rect[3], source_width, source_height, width, height)) {
-        rect[2] = source_width;
-        rect[3] = source_height;
-    }
-}
-
 /* 1.2.6: Uncapped frame rate (the approach of Recompia's pkp_frame_rate.cpp, at sites the lift already has).
  * Camera turn (0x7100087d30, in the follow camera's update, inside the branch that runs only while the player may
  * turn the camera): when it has not run for 200 ms the game is in an event, a dialogue, a menu or a loading screen.
@@ -3305,21 +3171,6 @@ int nx_site_midhook(Ctx *context, uint64_t address)
         uncapped_frame(context);
         return 0;
     }
-    if (address != UINT64_C(0x71017b50ac) && address != UINT64_C(0x71017b5254) &&
-        address != UINT64_C(0x71017b6c98) && address != UINT64_C(0x710073d824))
-        return 0;
-    uint32_t width, height;
-    if (!pokopia_boot_render_override(&width, &height))
-        return 0;
-    kernel_lock();
-    switch (address) {
-    case UINT64_C(0x71017b50ac): fix_command_viewports(context, context->x[1], 1, width, height); break;
-    case UINT64_C(0x71017b5254):
-        fix_command_viewports(context, context->x[2], (uint32_t)context->x[1], width, height); break;
-    case UINT64_C(0x71017b6c98): fix_replay_viewports(context, width, height); break;
-    case UINT64_C(0x710073d824): fix_terrain_copy(context, width, height); break;
-    }
-    kernel_unlock();
     return 0;
 }
 
@@ -8691,7 +8542,7 @@ int nx_hook_entry(Ctx *context, uint64_t address)
         pad_sound_started(context);
     else if (address == UINT64_C(0x7101233ba0)) /* KTSL2 render: next block */
         pad_block_commit();
-    return render_entry_hook(context, address) || stack_entry_hook(context, address) || dispatch_graphics(context, address);
+    return stack_entry_hook(context, address) || dispatch_graphics(context, address);
 #else
     (void)context;
     (void)address;
@@ -9245,6 +9096,10 @@ int pokopia_guest_probe(FILE *log)
             fprintf(probe_log, "FAIL could not read complete %s image\n", module->name);
             goto done;
         }
+#ifdef POKOPIA_GFX
+        if (!strcmp(module->name, "main") && !pokopia_boot_scale_image(probe_log, mapping, module->memory_size))
+            goto done;
+#endif
         fprintf(probe_log, "Mapped %s [%#" PRIx64 ", %#" PRIx64 ")\n",
                 module->name, module->base, module->base + module->memory_size);
         fflush(probe_log);

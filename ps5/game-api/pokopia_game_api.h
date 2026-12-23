@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define POKOPIA_GAME_API_VERSION 2u /* 2: Z-A (no subsdk0; SDK addresses by export name) */
+#define POKOPIA_GAME_API_VERSION 3u /* 2: Z-A (no subsdk0; SDK addresses by export name); 3: render size, button font */
 #define POKOPIA_GAME_EXPORTS_SYMBOL "pokopia_game_exports"
 
 /* What the game module imports from the runtime (name, then nothing else: the
@@ -37,7 +37,8 @@ extern "C" {
 #define POKOPIA_GAME_IMPORTS(X) \
     X(guest_svc) X(guest_mrs) X(guest_trap) X(call_indirect) X(host_import) \
     X(nx_catch_call) X(nx_hook_entry) X(nx_site_inline) X(nx_site_midhook) X(stx_diag) \
-    X(pokopia_frame_limit_bits) X(memcpy) X(memset) X(__cxa_guard_acquire) X(__cxa_guard_release) \
+    X(pokopia_frame_limit_bits) X(pokopia_render_base_size) X(pokopia_render_3d_size) X(pokopia_button_font) \
+    X(memcpy) X(memset) X(__cxa_guard_acquire) X(__cxa_guard_release) \
     X(strcmp) X(inflate_fast) /* native inflate (ps5/build/native-inflate.h): zlib from the RADV archive */
 
 typedef struct {

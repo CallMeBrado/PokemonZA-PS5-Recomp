@@ -12,8 +12,8 @@ Entertainment Inc. They are used here only to describe what this software works 
 
 The repository does not
 contain extracted game code, data, art, audio, text, shaders or keys, and none will be
-accepted. The PlayStation button glyphs and the on-screen keyboard are drawn by scripts
-in this repository (`ps5/scripts/gen-ps-glyphs.py`, `ps5/scripts/gen-ps-title.py`,
+accepted. The PlayStation and Xbox button icons and the on-screen keyboard are drawn by scripts
+in this repository (`ps5/scripts/gen-za-icons.py`, `ps5/scripts/gen-za-font.py`,
 `ps5/scripts/gen-osk-font.py`).
 
 The RecompStore release (`PPSA94013-<version>.zip`) contains the port's runtime, the game's

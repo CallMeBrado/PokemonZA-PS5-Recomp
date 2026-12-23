@@ -5237,14 +5237,11 @@ static bool resolve_compute_texel(const NvnReplayConfig *config, uint64_t device
     return true;
 }
 
-/* In these three emitter shaders the entire depth collision block (camera
- * constants at c[0]+0x98 and both 2D samplers) is dominated by a test of
- * bit 1 of word 23 at c[0]+0x9c. No other shader or flag layout is implied. */
-static bool inactive_particle_depth(const char *hash, PokopiaLiveDrawSpan params)
+/* The game's 52 particle simulations share one layout: emitter parameters in uniform buffer 6, the depth to collide
+ * with in texture 4 and its companion in texture 28. All of them read texture 4 only behind bit 1 of parameter word 23. */
+static bool inactive_particle_depth(bool particles, PokopiaLiveDrawSpan params)
 {
-    if (!params.data || params.bytes < 24 * sizeof(uint32_t) ||
-        (strcmp(hash, "c0e69084a52b85b7") && strcmp(hash, "be98bba3e9aefe6f") &&
-         strcmp(hash, "475261485f949ec6")))
+    if (!particles || !params.data || params.bytes < 24 * sizeof(uint32_t))
         return false;
     uint32_t flags;
     memcpy(&flags, (const uint8_t *)params.data + 23 * sizeof flags, sizeof flags);
@@ -5349,7 +5346,13 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
     NvnFrontTextureInfo infos[POKOPIA_COMPUTE_TEXTURES];
     uint64_t texel_sources[POKOPIA_COMPUTE_TEXTURES] = {0};
     int c0_uniform = -1;
-    bool depth_inactive = false;
+    bool depth_inactive = false, depth_token = false, companion_token = false;
+    for (unsigned i = 0; i < token_count; ++i)
+        if (tokens[i].kind == 'T' && tokens[i].target == 1) {
+            depth_token |= tokens[i].cb == 4;
+            companion_token |= tokens[i].cb == 28;
+        }
+    const bool particles = depth_token && companion_token;
     for (unsigned i = 0; i < token_count; ++i) {
         const unsigned offset = tokens[i].offset;
         switch (tokens[i].kind) {
@@ -5417,7 +5420,7 @@ static NvnFrontReplyKind run_compute_generic(NvnReplay *replay, uint64_t device,
                                        "general compute: storage buffer not bound");
             }
             if (uniform && slot == 6)
-                depth_inactive = inactive_particle_depth(hash, span);
+                depth_inactive = inactive_particle_depth(particles, span);
             void *writeback = NULL;
             if (!uniform) {
                 writeback = config->write_guest(config->opaque, range.address, range.size);

@@ -353,9 +353,25 @@ carried over:
 | PS5 loader and runtime | `boot/r41-cold-check/`, `ps5/` |
 | Windows builder (your dump in, PS5 title out) | `ps5/builder/` |
 
-Pokopia-specific work (its render-resolution fixes, shader list, frame-generation tuning, voice
+Pokopia-specific work (its frame-generation tuning, voice
 routing) is still in the tree and is replaced or removed as Z-A bring-up reaches it. Many names
 in the code still say `pokopia`; they are renamed as each part is reworked.
+
+## Render resolution
+
+The port menu offers 720p, 900p, 1080p (the game's own), 1296p and 1440p; a change applies after a
+restart. Below 1080p only the 3D scene is drawn smaller, through the game's own override, and the
+UI stays 1080p. Above it the engine's window, UI and scene images grow: `ps5/build/winbuild.py`
+patches the lifted code that sets them (`ZA_PATCHES`) and `pokopia_boot_scale_image()` in
+`boot/r41-cold-check/boot_budget.c` scales the size constants in the game's data. At 1440p the
+tested streets and cutscenes stay at 60 fps.
+
+## Button prompts
+
+PlayStation, Xbox or Nintendo prompts, with Circle or Cross (B or A) to confirm. All symbols are
+drawn by scripts in this repository. The UI's icons are swapped when their textures are uploaded
+(`ps5/scripts/gen-za-icons.py`), the buttons inside texts when the game loads its two button fonts
+(`ps5/scripts/gen-za-font.py`; a change shows there after a restart).
 
 ## Title
 
