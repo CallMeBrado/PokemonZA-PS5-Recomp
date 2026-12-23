@@ -323,6 +323,16 @@ static void stream_release(uint8_t *data, size_t capacity)
     free(data);
 }
 
+/* Out of host heap: the pooled streams are idle memory; give it all back. */
+static void stream_pool_drain(void)
+{
+    while (stream_pool_count) {
+        --stream_pool_count;
+        free(stream_pool[stream_pool_count].data);
+    }
+    stream_pool_bytes = 0;
+}
+
 static uint8_t *stream_take(size_t need, size_t *capacity)
 {
     unsigned best = stream_pool_count;
@@ -801,6 +811,7 @@ static void evict_lists(NvnReplay *replay, ListTrim *trim, size_t keep_count, si
 /* A failed allocation still needs immediate reclamation. */
 static void evict_lists_for_heap(NvnReplay *replay)
 {
+    stream_pool_drain();
     ListTrim emergency = begin_list_trim(replay, 0);
     replay->trim.remaining = 0;
     evict_lists(replay, &emergency, replay->list_count / 2, SIZE_MAX, SIZE_MAX);
@@ -5201,8 +5212,14 @@ static NvnFrontReplyKind record_sync(NvnReplay *replay, const uint64_t x[32], bo
     void *sync = get_sync(&replay->config, r->device, x[1]);
     if (!sync)
         return NVN_FRONT_INVALID_GUEST;
-    if (!wait && ((uint32_t)x[2] || (uint32_t)x[3] > 1))
+    /* The replay signals a fence once all earlier work is done. That also satisfies the world-space condition (1), only
+     * later; unknown flag bits are ignored. Pokopia stopped here after long play. */
+    if (!wait && (uint32_t)x[2] > 1)
         return NVN_FRONT_BOUNDARY;
+    if (!wait && (uint32_t)x[2])
+        note_skip("FenceSync world-space condition signalled at full completion");
+    if (!wait && (uint32_t)x[3] > 1)
+        note_skip("FenceSync unknown flag bits ignored");
     Operation operation = {.kind = OP_SYNC, .data.sync = {x[1], sync, wait}};
     return append_metered(replay, r, &operation, 0, 16);
 }

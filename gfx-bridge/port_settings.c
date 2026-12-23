@@ -13,6 +13,8 @@ PokopiaSettings pokopia_settings = {
 };
 atomic_uint pokopia_glyph_generation;
 unsigned pokopia_render_height_running = 1080;
+const char *pokopia_game_files_version; /* osk.h */
+bool pokopia_game_files_from_package;
 
 bool pokopia_settings_render_height_valid(unsigned height)
 {
@@ -67,8 +69,8 @@ void pokopia_settings_load(PokopiaSettings *settings, const char *path)
         /* "link_play" (1.2.8-1.2.9, hidden, written as 0 everywhere) is ignored: Link Play is on by default now */
         else if (!strcmp(key, "internet_link_play"))
             settings->link_play = value != 0;
-        else if (!strcmp(key, "frame_generation"))
-            settings->frame_generation = value != 0;
+        else if (!strcmp(key, "frame_generation") && value < POKOPIA_FRAMEGEN_KINDS)
+            settings->frame_generation = value;
         else if (!strcmp(key, "controller_speaker") && pokopia_settings_speaker_valid(value))
             settings->speaker_volume = value;
         else if (!strcmp(key, "vibration") && value < POKOPIA_RUMBLE_LEVELS)
@@ -99,7 +101,8 @@ bool pokopia_settings_save(const PokopiaSettings *settings, const char *path)
             "# on PC) through Recompia's relay, 0 turns it off\n"
             "internet_link_play = %u\n"
             "# Native 60 fps uses frame_cap = 60 and frame_generation = 0. Use 30 for the original step.\n"
-            "# Optional interpolation uses frame_generation = 1 with FSR 1 and at least twice the cap in Hz.\n"
+            "# frame_generation: a generated frame between every two, with FSR 1 and at least twice the cap in Hz:\n"
+            "# 1 MihawkGen, 2 Lossless Scaling (needs your own Lossless.dll in the game's data folder), 0 off\n"
             "frame_generation = %u\n"
             "# controller_speaker: Pokemon sounds on the DualSense speaker at 25, 50, 75 or 100 (percent), 0 on the TV\n"
             "controller_speaker = %u\n"

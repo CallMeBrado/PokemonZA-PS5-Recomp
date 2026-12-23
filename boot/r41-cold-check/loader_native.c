@@ -33,6 +33,8 @@
 #include "../../ps5/game-api/pokopia_game_api.h"
 #if defined(__PROSPERO__)
 #include "../../gfx-bridge/telemetry.h"
+#include "../../gfx-bridge/data_root.h"
+#include "../../gfx-bridge/setup_web.h"
 #if defined(__PROSPERO__)
 #include "../../ps5/compat/log_writer.h"
 #endif
@@ -71,6 +73,7 @@
 #include "../../horizon/hid.h"
 #include "../../horizon/offline_app.h"
 #include "../../horizon/save_store.h"
+#include "../../horizon/save_backup.h"
 #ifndef _WIN32
 #include "../../horizon/save_profile.h"
 #endif
@@ -387,6 +390,10 @@ static void port_menu_pad(HznHidPad *pad)
             if (!menu_touch_since_ms) {
                 menu_touch_since_ms = now_ms ? now_ms : 1;
             } else if (now_ms - menu_touch_since_ms >= 1000) {
+#ifdef POKOPIA_GAME_MODULE
+                pokopia_game_files_version = pokopia_game ? pokopia_game->game_version : NULL;
+                pokopia_game_files_from_package = strcmp(pokopia_game_dir, POKOPIA_PORT_DIR) != 0;
+#endif
                 pokopia_menu_init(&port_menu, &pokopia_settings);
                 menu_open = true;
                 menu_previous = pad->buttons; /* the held touch pad does not count */
@@ -415,12 +422,28 @@ static void port_menu_pad(HznHidPad *pad)
             apply_port_settings(&port_menu.values);
             atomic_store_explicit(&menu_dirty, true, memory_order_release);
         }
-        if (state == POKOPIA_MENU_CLOSED) {
+        if (state != POKOPIA_MENU_OPEN) {
             menu_open = false;
             menu_release_wait = true;
             const bool saved = pokopia_settings_save(&pokopia_settings, PORT_SETTINGS_PATH);
             fprintf(probe_log, "Port menu closed; settings %s\n", saved ? "saved" : "NOT saved");
             atomic_store_explicit(&menu_dirty, true, memory_order_release);
+#if defined(__PROSPERO__)
+            if (state == POKOPIA_MENU_RESTART || state == POKOPIA_MENU_RESTART_SETUP) {
+                bool restarting = true;
+#ifdef POKOPIA_GAME_MODULE
+                if (state == POKOPIA_MENU_RESTART_SETUP) { /* the next start shows the setup screen (toolchain/main.c) */
+                    FILE *request = fopen(POKOPIA_SETUP_REQUEST, "w");
+                    restarting = request && fclose(request) == 0;
+                }
+#endif
+                restarting = restarting && pokopia_setup_relaunch();
+                fprintf(probe_log, "Port menu: restart %s\n", restarting ? "requested" : "failed");
+                snprintf(pokopia_notice_text, sizeof pokopia_notice_text, "%s",
+                         restarting ? "Restarting..." : "Close the game and start it again to apply this.");
+                __atomic_add_fetch(&pokopia_notice_seq, 1, __ATOMIC_RELEASE);
+            }
+#endif
         }
     }
     if (menu_release_wait && !menu_open && !pad->buttons)
@@ -4631,7 +4654,7 @@ static bool refresh_live_overlay(const PokopiaLiveFrame *frame, double fps)
         return true;
 
 #if defined(__PROSPERO__)
-    const char *title = "POKOPIA PS5 DEBUG";
+    const char *title = "Z-A PS5 DEBUG";
 #else
     const char *title = "POKOPIA PS4 DEBUG";
 #endif
@@ -4659,7 +4682,9 @@ static bool refresh_live_overlay(const PokopiaLiveFrame *frame, double fps)
     const VkExtent2D output = live_output.present->extent;
     if (frame) {
         const VkExtent2D crop = frame->crop.extent;
-        const VkExtent2D render = crop.width && crop.height ? crop : frame->extent;
+        VkExtent2D render = crop.width && crop.height ? crop : frame->extent;
+        if (pokopia_render_height_running < 1080) /* the menus stay 1080p; this is the 3D picture under them */
+            render = (VkExtent2D){pokopia_render_height_running * 16 / 9, pokopia_render_height_running};
         snprintf(resolution, sizeof resolution, "RENDER %uX%u / OUT %uX%u",
                  render.width, render.height, output.width, output.height);
     } else {
@@ -5110,6 +5135,13 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
         /* Notices from the reports' server (an update is out, or a message): a band at the top for 8 s. */
         static unsigned notice_seen;
         static uint64_t notice_until_ms;
+#ifndef _WIN32
+        if (hzn_save_backup_damaged()) {
+            snprintf(pokopia_notice_text, sizeof pokopia_notice_text,
+                     "Your save looks damaged. Port settings > System > Save backups can go back.");
+            __atomic_add_fetch(&pokopia_notice_seq, 1, __ATOMIC_RELEASE);
+        }
+#endif
         const unsigned seq = __atomic_load_n(&pokopia_notice_seq, __ATOMIC_ACQUIRE);
         const uint64_t now_ms = stat_now_ns() / 1000000u;
         if (seq != notice_seen && live_output.present) {
@@ -5178,6 +5210,7 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
                                 pokopia_settings.upscaler == POKOPIA_UPSCALER_FSR && refreshes >= 2 &&
                                 !pokopia_frame_loading;
         live_output.fg_repeat = refreshes / 2 ? refreshes / 2 : 1;
+        live_output.fg_kind = pokopia_settings.frame_generation; /* MihawkGen or Lossless */
     }
     /* While the launch splash is up, the game's frames are not shown (its lone early frame is black): the splash
      * thread closes the splash once the game draws steadily. */
@@ -6233,7 +6266,7 @@ static bool dispatch_graphics_inner(Ctx *context, uint64_t address)
             extern void (*pokopia_vk_program_missing_hook)(const NvnFrontShaderData *, const char *);
             pokopia_vk_program_missing_hook = save_missing_shader;
             extern void (*pokopia_vk_program_used_hook)(const char *);
-            pokopia_vk_program_used_hook = note_used_shader;
+            pokopia_vk_program_used_hook = NULL;
         }
         {
             extern uint64_t pokopia_guest_import_base, pokopia_guest_import_size;
@@ -8871,6 +8904,37 @@ static void fatal_signal(int signal, siginfo_t *info, void *context)
                                  (uint64_t)uc->uc_mcontext.mc_rsi, anchor);
                 if (n > 0)
                     (void)!write(fd, detail, (size_t)n < sizeof detail ? (size_t)n : sizeof detail - 1);
+                /* 1.5.1: a fault in translated game code. Lifted functions take
+                 * the guest context in rdi, so print the guest function, its
+                 * caller and a few frame-chain return addresses. Reads are
+                 * guarded: a bad pointer longjmps back here (SA_NODEFER). */
+                const uint64_t rdi = (uint64_t)uc->uc_mcontext.mc_rdi;
+                if (rip >= UINT64_C(0x9000000000) && rip < UINT64_C(0xa000000000) && rdi && !(rdi & 7)) {
+                    if (!setjmp(memscan_jump)) {
+                        memscan_guarded = 1;
+                        const Ctx *guest = (const Ctx *)(uintptr_t)rdi;
+                        n = snprintf(detail, sizeof detail,
+                                     "  guest fn=%#" PRIx64 " lr=%#" PRIx64 " fp=%#" PRIx64 " sp=%#" PRIx64
+                                     " x0=%#" PRIx64 " x1=%#" PRIx64 " x19=%#" PRIx64 " import_from=%#" PRIx64 "\n",
+                                     guest->fn, guest->x[30], guest->x[29], guest->x[31], guest->x[0], guest->x[1],
+                                     guest->x[19], guest->import_from);
+                        if (n > 0)
+                            (void)!write(fd, detail, (size_t)n < sizeof detail ? (size_t)n : sizeof detail - 1);
+                        uint64_t frame = guest->x[29];
+                        for (int depth = 0; depth < 10 && frame && !(frame & 7) &&
+                                            frame >= UINT64_C(0x7000000000) && frame < UINT64_C(0x8000000000); ++depth) {
+                            const uint64_t *record = (const uint64_t *)(uintptr_t)frame;
+                            const uint64_t next = record[0], lr = record[1];
+                            n = snprintf(detail, sizeof detail, "  guest frame %d lr=%#" PRIx64 "\n", depth, lr);
+                            if (n > 0)
+                                (void)!write(fd, detail, (size_t)n);
+                            if (next <= frame)
+                                break;
+                            frame = next;
+                        }
+                    }
+                    memscan_guarded = 0;
+                }
                 /* The eboot is ~300 MiB; treat anything within 512 MiB of the
                  * anchor as a code address. */
                 const uint64_t lo = anchor > (UINT64_C(512) << 20) ? anchor - (UINT64_C(512) << 20) : 0;
@@ -9103,7 +9167,16 @@ int pokopia_guest_probe(FILE *log)
         fprintf(probe_log, "Mapped %s [%#" PRIx64 ", %#" PRIx64 ")\n",
                 module->name, module->base, module->base + module->memory_size);
         fflush(probe_log);
+#ifndef _WIN32
+        enum { SAVE_SALTS = 0x330f670 }; /* update 393216 */
+        if (!strcmp(module->name, "main") && module->memory_size >= SAVE_SALTS + 2 * HZN_SAVE_SALT)
+            hzn_save_backup_salts((const uint8_t *)mapping + SAVE_SALTS);
+#endif
     }
+#ifndef _WIN32
+    /* Finish a save that was cut off, go back to a backup if asked, and make today's. */
+    hzn_save_backup_start(account_save_root, HZN_OFFLINE_UID_WORD0, HZN_OFFLINE_UID_WORD1, probe_log);
+#endif
 
 #ifdef POKOPIA_BOOT_PROBE
     if (!pokopia_host_init()) {

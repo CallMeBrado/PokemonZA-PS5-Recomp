@@ -50,24 +50,44 @@ enum {
     POKOPIA_MENU_FPS, POKOPIA_MENU_DEBUG, POKOPIA_MENU_PROMPTS, POKOPIA_MENU_CONFIRM, POKOPIA_MENU_SPEAKER,
     POKOPIA_MENU_RUMBLE, POKOPIA_MENU_CAP,
     POKOPIA_MENU_FRAMEGEN,
-    POKOPIA_MENU_UPSCALER, POKOPIA_MENU_SHARPNESS, POKOPIA_MENU_RESOLUTION, POKOPIA_MENU_LOGS, POKOPIA_MENU_LINKPLAY, POKOPIA_MENU_DLC, POKOPIA_MENU_UPDATES,
+    POKOPIA_MENU_UPSCALER, POKOPIA_MENU_SHARPNESS, POKOPIA_MENU_RESOLUTION, POKOPIA_MENU_LOGS, POKOPIA_MENU_LINKPLAY, POKOPIA_MENU_DLC, POKOPIA_MENU_GAMEFILES, POKOPIA_MENU_UPDATES,
+    POKOPIA_MENU_LOSSLESS, /* 1.5.0: import the player's Lossless.dll (gfx-bridge/lsfg_glue.cpp) */
+    POKOPIA_MENU_DATA,     /* 1.5.1: the data folder, /data/pokemon-za or the title's own (gfx-bridge/data_root.c) */
+    POKOPIA_MENU_SAVES,    /* 1.5.1: go back to a backup of the save (horizon/save_backup.c) */
     POKOPIA_MENU_CLOSE, POKOPIA_MENU_ROWS
 };
+/* 1.5.0: the rows are shown a tab at a time (L1/R1 switch): Graphics, Controls, System, Game. */
+enum { POKOPIA_MENU_TABS = 4 };
 
 typedef struct {
     PokopiaSettings values;
+    unsigned tab; /* the tab showing; row is one of its rows (or Close) */
     unsigned row;
     int held_dx, held_dy;
     uint64_t next_repeat_ms;
     bool notice;       /* a pop-up is showing (notice_title / notice_text); any button closes it */
     char notice_title[40];
-    char notice_text[200]; /* wrapped to the pop-up's width */
+    char notice_text[300]; /* wrapped to the pop-up's width */
     bool notice_shown; /* it was shown in this opening of the menu (once is enough) */
     bool updates;      /* the Updates page is showing (A on Updates); B goes back to the list */
     unsigned scroll;   /* the Updates page's first line of notes */
+    bool ask_restart;  /* the pop-up asks to restart into the setup screen (Game files): confirm restarts */
+    bool ask_relaunch; /* the pop-up asks to restart the game: confirm restarts */
+    bool ask_data;     /* with ask_relaunch: confirm also asks for the other data folder at the restart */
+    bool ask_save;     /* with ask_relaunch: confirm also asks for the backup save_pick at the restart */
+    unsigned save_pick; /* 0: the newest */
+    char save_name[24]; /* the one the pop-up asks about */
 } PokopiaMenu;
 
-typedef enum { POKOPIA_MENU_OPEN, POKOPIA_MENU_CLOSED } PokopiaMenuState;
+/* RESTART_SETUP: the player chose Game files > restart: save the settings, then restart into the setup screen. */
+/* 1.5.0: RESTART: the player chose to restart the game: save the settings, then restart it. */
+typedef enum { POKOPIA_MENU_OPEN, POKOPIA_MENU_CLOSED, POKOPIA_MENU_RESTART_SETUP, POKOPIA_MENU_RESTART } PokopiaMenuState;
+/* The version of the game files in use ("2.0.1", "3.0.0"), set by the store title after the game loads; NULL in a
+ * full title, which has no setup screen (the Game files row then does nothing). */
+extern const char *pokopia_game_files_version;
+/* The game runs from a PC Builder package (no exefs/romfs for the setup screen to check): Game files says to
+ * build again instead of restarting into setup. */
+extern bool pokopia_game_files_from_package;
 
 void pokopia_menu_init(PokopiaMenu *menu, const PokopiaSettings *settings);
 /* Same pad conventions as pokopia_osk_input. A changes the selected value, B,
@@ -83,6 +103,9 @@ void pokopia_notice_draw(const char *text, uint8_t *pixels, unsigned width, unsi
  * and "Don't send" (choice 1, the one selected first). cross: Cross is the confirm button. */
 void pokopia_save_prompt_draw(const char *message, int choice, bool cross, uint8_t *pixels, unsigned width,
                               unsigned height, bool bgra);
+/* 1.5.0: the same dialog for any yes/no question: choice 0 is `yes`, 1 is `no`. */
+void pokopia_question_draw(const char *title, const char *message, const char *yes, const char *no, int choice,
+                           bool cross, uint8_t *pixels, unsigned width, unsigned height, bool bgra);
 
 /* The first-launch setup screen (gfx-bridge/setup_screen.c), drawn full screen. */
 typedef struct {

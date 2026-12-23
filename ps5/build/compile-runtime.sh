@@ -17,13 +17,13 @@ c_sources=(
    horizon/thread.c horizon/event.c horizon/key_sync.c boot/r41-cold-check/boot_budget.c boot/host.c
    gfx-bridge/vk_adapter.c gfx-bridge/vk_copy.c gfx-bridge/vk_program.c gfx-bridge/vk_texel.c gfx-bridge/vk_ledger.c
    gfx-bridge/vi_adapter.c gfx-bridge/nvn_front.c gfx-bridge/nvn_window.c gfx-bridge/nvn_replay.c
-   gfx-bridge/shader_cache.c gfx-bridge/texture_upload.c gfx-bridge/live_texture_upload.c gfx-bridge/osk.c gfx-bridge/port_settings.c gfx-bridge/telemetry.c gfx-bridge/jpeg_encode.c
+   gfx-bridge/shader_cache.c gfx-bridge/texture_upload.c gfx-bridge/live_texture_upload.c gfx-bridge/osk.c gfx-bridge/data_root.c gfx-bridge/port_settings.c gfx-bridge/telemetry.c gfx-bridge/jpeg_encode.c
    gfx-bridge/live_draw.c gfx-bridge/live_compute.c gfx-bridge/live_present.c gfx-bridge/game_capture.c
    gfx-bridge/fsp.c gfx-bridge/romfs.c gfx-bridge/account.c gfx-bridge/orbis_memory.c
    ps5/compat/vkloader/vkloader.c ps5/compat/vkloader/vkthunks.c ps5/compat/cold_disabled.c ps5/compat/log_writer.c
    gpu-present/present.c gpu-present/frame_capture.c gpu-present/debug_mailbox.c
    horizon/stack_source.c horizon/audio_device.c horizon/audio_out.c horizon/hwopus.c horizon/bsd_ssl.c
-   horizon/stpl.c horizon/offline_app.c horizon/hid.c horizon/hid_ps4.c horizon/debug_pad.c horizon/save_store.c horizon/save_profile.c
+   horizon/stpl.c horizon/offline_app.c horizon/hid.c horizon/hid_ps4.c horizon/debug_pad.c horizon/save_store.c horizon/save_backup.c horizon/save_profile.c
    horizon/ldn.c horizon/ngc.c gfx-bridge/linkplay.c gfx-bridge/dlc.c gfx-bridge/setup_web.c gfx-bridge/setup_screen.c gfx-bridge/splash.c
    third_party/pokopia-coop/coop_ldn.c third_party/pokopia-coop/coop_vnet.c third_party/pokopia-coop/coop_mpnet.c
    third_party/pokopia-coop/coop_plat.c third_party/pokopia-coop/coop_disc.c third_party/pokopia-coop/coop_auth.c
@@ -36,6 +36,10 @@ cpp_sources=(
    "$PINNED/tools/tiling/src/tegra_tiling.cpp"
    gfx-bridge/framegen_glue.cpp third_party/mihawkgen/src/fg_common.cpp third_party/mihawkgen/src/fg_neural.cpp
    third_party/mihawkgen/src/fg_splat.cpp third_party/mihawkgen/src/fg_vulkan.cpp
+   gfx-bridge/lsfg_glue.cpp third_party/lsfg/src/lsfg_alpha.cpp third_party/lsfg/src/lsfg_beta.cpp
+   third_party/lsfg/src/lsfg_chain.cpp third_party/lsfg/src/lsfg_common.cpp third_party/lsfg/src/lsfg_delta.cpp
+   third_party/lsfg/src/lsfg_dll.cpp third_party/lsfg/src/lsfg_gamma.cpp third_party/lsfg/src/lsfg_generate.cpp
+   third_party/lsfg/src/lsfg_mipmaps.cpp third_party/lsfg/src/lsfg_shaders.cpp third_party/lsfg/src/lsfg_shim.cpp
 )
 cpp_incs=(-I "$POKOPIA/gfx-bridge/nvn-layout-include" -I "$POKOPIA/third_party/mihawkgen/include" -I "$PINNED/runtime/include"
    -I "$PINNED/runtime/src/gfx/nvn" -I "$PINNED/runtime/src/gfx/nvn/third_party"

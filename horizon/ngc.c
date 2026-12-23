@@ -187,12 +187,12 @@ static HznNgcReply settings(HznNgc *s, const HznHipcRequest *r, const uint8_t *c
         const uint8_t flag = 0;
         return wrote(hzn_cmif_reply_data(tls, size, domain, 0, &flag, sizeof flag));
     }
-    case 11: { /* GetDeviceNickName: "Pokopia PS5", NUL padded */
+    case 11: { /* GetDeviceNickName: "PlayStation 5", NUL padded */
         const HznGuestBuffer out = hzn_hipc_out(r, 0);
         const size_t n = out.size < 0x80 ? (size_t)out.size : 0x80;
         uint8_t *dst = n && s->config.guest ? s->config.guest(s->config.opaque, out.address, n, true) : NULL;
         if (dst) {
-            static const char name[] = "Pokopia PS5";
+            static const char name[] = "PlayStation 5";
             memset(dst, 0, n);
             memcpy(dst, name, n > sizeof name ? sizeof name : n - 1);
         }

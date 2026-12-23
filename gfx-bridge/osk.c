@@ -3,6 +3,9 @@
 #include "osk_font.h"
 #include "telemetry.h"
 #include "dlc.h"
+#include "lsfg_glue.h"
+#include "data_root.h"
+#include "../horizon/save_backup.h"
 #include <stdio.h>
 
 #include <string.h>
@@ -287,7 +290,21 @@ static void draw_text(const Canvas *c, int x, int y, const char *text, float sca
     }
 }
 
-/* A small dark disc with a white PlayStation symbol, for the button legend. */
+/* The confirm button's name in texts: Cross or Circle, A with Nintendo prompts, and with Xbox
+ * prompts the Xbox letter at that button's place (A bottom, B right; 1.5.1, issue #16). */
+static const char *confirm_name(unsigned prompts, unsigned confirm)
+{
+    const bool cross = confirm == POKOPIA_CONFIRM_CROSS;
+    if (prompts == POKOPIA_PROMPTS_NINTENDO)
+        return "A";
+    if (prompts == POKOPIA_PROMPTS_XBOX)
+        return cross ? "A" : "B";
+    return cross ? "Cross" : "Circle";
+}
+
+/* A small dark disc with a white PlayStation symbol, for the button legend. The symbol names
+ * the DualSense button: x Cross (bottom), o Circle (right), s Square (left), t Triangle (top).
+ * 1.5.1: with Xbox prompts the disc shows that place's Xbox letter instead. */
 static void button_icon(const Canvas *c, int cx, int cy, int r, char symbol)
 {
     const Color dark = {60, 62, 72}, white = {255, 255, 255};
@@ -299,6 +316,18 @@ static void button_icon(const Canvas *c, int cx, int cy, int r, char symbol)
             else if (d <= (float)((r + 1) * (r + 1)))
                 put(c, cx + i, cy + j, dark, 128);
         }
+    if (pokopia_settings.prompts == POKOPIA_PROMPTS_XBOX) {
+        static const struct { char symbol; const char *letter; Color color; } xbox[] = {
+            {'x', "A", {110, 200, 80}}, {'o', "B", {240, 90, 85}}, {'s', "X", {90, 150, 240}}, {'t', "Y", {245, 200, 60}},
+        };
+        for (size_t i = 0; i < sizeof xbox / sizeof xbox[0]; ++i)
+            if (xbox[i].symbol == symbol) {
+                const float scale = (float)r / 46.0f; /* the font's capitals are about 46 px at scale 1 */
+                draw_text(c, cx - text_width(xbox[i].letter, scale) / 2, cy + r / 2, xbox[i].letter, scale,
+                          xbox[i].color);
+                return;
+            }
+    }
     const int k = r / 2, w = r / 6 > 2 ? r / 6 : 2;
     for (int t = -k; t <= k; ++t)
         for (int s = -w / 2; s <= w / 2; ++s) {
@@ -450,9 +479,40 @@ void pokopia_osk_draw(const PokopiaOsk *osk, uint8_t *pixels, unsigned width, un
 
 /* ------------------------------------------------------------ R92: port menu */
 
+/* L1 and R1 as Switch bits (horizon/hid_ps4.c: L and R) */
+enum { MENU_PAD_L1 = 1u << 6, MENU_PAD_R1 = 1u << 7 };
+
+/* 1.5.0: each tab's rows, in order, ending with Close (on every tab). */
+static const char *const menu_tab_names[POKOPIA_MENU_TABS] = {"Graphics", "Controls", "System", "Game"};
+static const unsigned char menu_tab_rows[POKOPIA_MENU_TABS][8] = {
+    {POKOPIA_MENU_CAP, POKOPIA_MENU_RESOLUTION, POKOPIA_MENU_UPSCALER, POKOPIA_MENU_SHARPNESS, POKOPIA_MENU_FRAMEGEN,
+     POKOPIA_MENU_LOSSLESS, POKOPIA_MENU_CLOSE},
+    {POKOPIA_MENU_PROMPTS, POKOPIA_MENU_CONFIRM, POKOPIA_MENU_RUMBLE, POKOPIA_MENU_SPEAKER, POKOPIA_MENU_CLOSE},
+    {POKOPIA_MENU_FPS, POKOPIA_MENU_DEBUG, POKOPIA_MENU_LINKPLAY, POKOPIA_MENU_DATA, POKOPIA_MENU_SAVES,
+     POKOPIA_MENU_LOGS, POKOPIA_MENU_CLOSE},
+    {POKOPIA_MENU_GAMEFILES, POKOPIA_MENU_DLC, POKOPIA_MENU_UPDATES, POKOPIA_MENU_CLOSE},
+};
+
+static unsigned menu_tab_count(unsigned tab)
+{
+    unsigned n = 0;
+    while (menu_tab_rows[tab][n] != POKOPIA_MENU_CLOSE)
+        ++n;
+    return n + 1;
+}
+
+static unsigned menu_tab_index(const PokopiaMenu *menu)
+{
+    const unsigned count = menu_tab_count(menu->tab);
+    for (unsigned i = 0; i < count; ++i)
+        if (menu_tab_rows[menu->tab][i] == menu->row)
+            return i;
+    return 0;
+}
+
 void pokopia_menu_init(PokopiaMenu *menu, const PokopiaSettings *settings)
 {
-    *menu = (PokopiaMenu){.values = *settings};
+    *menu = (PokopiaMenu){.values = *settings, .row = menu_tab_rows[0][0]};
 }
 
 /* Moves a value by step (-1/+1); toggles flip either way. */
@@ -467,7 +527,8 @@ static void menu_change(PokopiaMenu *menu, int step)
         v->debug_info = !v->debug_info;
         break;
     case POKOPIA_MENU_PROMPTS:
-        v->prompts = (v->prompts + (step < 0 ? POKOPIA_PROMPTS_XBOX : 1)) % (POKOPIA_PROMPTS_XBOX + 1);
+        /* PlayStation -> Nintendo -> Xbox -> PlayStation (Left goes the other way) */
+        v->prompts = (v->prompts + (step < 0 ? 2u : 1u)) % 3u;
         break;
     case POKOPIA_MENU_CONFIRM:
         v->confirm = v->confirm == POKOPIA_CONFIRM_CIRCLE ? POKOPIA_CONFIRM_CROSS : POKOPIA_CONFIRM_CIRCLE;
@@ -530,7 +591,8 @@ static void menu_change(PokopiaMenu *menu, int step)
         v->link_play = !v->link_play;
         break;
     case POKOPIA_MENU_FRAMEGEN:
-        v->frame_generation = !v->frame_generation;
+        v->frame_generation = (v->frame_generation + (step < 0 ? POKOPIA_FRAMEGEN_KINDS - 1 : 1)) %
+                              POKOPIA_FRAMEGEN_KINDS;
         break;
     case POKOPIA_MENU_DLC: /* A or Right: install the .nsp files in the DLC folder */
         if (step > 0) {
@@ -539,6 +601,58 @@ static void menu_change(PokopiaMenu *menu, int step)
             menu->notice = true;
             snprintf(menu->notice_title, sizeof menu->notice_title, "%s", installed > 0 ? "DLC installed" : "DLC");
             snprintf(menu->notice_text, sizeof menu->notice_text, "%s", message);
+        }
+        break;
+    case POKOPIA_MENU_GAMEFILES: /* A or Right: ask to restart into the setup screen for newer game files */
+        if (step > 0 && pokopia_game_files_version && pokopia_game_files_from_package) {
+            menu->notice = true;
+            snprintf(menu->notice_title, sizeof menu->notice_title, "Game files");
+            snprintf(menu->notice_text, sizeof menu->notice_text,
+                     "Your game was built with the PS5 Builder. To update it, build it again from your newer dump and "
+                     "copy the new game package to the PS5.");
+        } else if (step > 0 && pokopia_game_files_version) {
+            menu->notice = menu->ask_restart = true;
+            snprintf(menu->notice_title, sizeof menu->notice_title, "Update your game files?");
+            snprintf(menu->notice_text, sizeof menu->notice_text,
+                     "The game restarts to the setup screen, where you can send newer game files. "
+                     "Save in the game first: unsaved progress is lost. %s restarts, any other button cancels.",
+                     confirm_name(v->prompts, v->confirm));
+        }
+        break;
+    case POKOPIA_MENU_SAVES: { /* Left/Right: an older or newer one (A asks: saves_ask) */
+        char names[HZN_BACKUPS_LISTED][HZN_BACKUP_NAME];
+        const unsigned count = hzn_save_backup_list(names);
+        if (count)
+            menu->save_pick = (menu->save_pick + (step > 0 ? 1u : count - 1u)) % count;
+        break;
+    }
+    case POKOPIA_MENU_DATA: { /* 1.5.1, issue #17: ask to restart with the other data folder */
+        const char *const name = confirm_name(v->prompts, v->confirm);
+        menu->notice = menu->ask_relaunch = menu->ask_data = true;
+        if (pokopia_data_in_title()) {
+            snprintf(menu->notice_title, sizeof menu->notice_title, "Keep data on the console?");
+            snprintf(menu->notice_text, sizeof menu->notice_text,
+                     "The game restarts and copies your saves and settings to %s. Save in the game first. %s "
+                     "restarts, any other button cancels.", "/data/pokemon-za", name);
+        } else {
+            snprintf(menu->notice_title, sizeof menu->notice_title, "Keep data with the game?");
+            snprintf(menu->notice_text, sizeof menu->notice_text,
+                     "The game restarts and copies your saves and settings to its own folder, on the drive it is "
+                     "installed on. Deleting the game then deletes them too. Save first. %s restarts, any other button "
+                     "cancels.", name);
+        }
+        break;
+    }
+    case POKOPIA_MENU_LOSSLESS: /* A or Right: import Lossless.dll from a USB drive or /data */
+        if (step > 0) {
+            char message[260];
+            const int imported = pokopia_lsfg_import(message, sizeof message);
+            menu->notice = true;
+            snprintf(menu->notice_title, sizeof menu->notice_title, "%s",
+                     imported > 0 ? "Lossless Scaling file imported" : "Lossless Scaling file");
+            snprintf(menu->notice_text, sizeof menu->notice_text, "%s", message);
+            if (imported > 0)
+                pokopia_lsfg_missing = false;
         }
         break;
     case POKOPIA_MENU_UPDATES:
@@ -650,6 +764,34 @@ static void disc(const Canvas *c, int cx, int cy, int r, Color color)
         }
 }
 
+static void ask(PokopiaMenu *menu, const char *title, const char *text)
+{
+    menu->notice = true;
+    snprintf(menu->notice_title, sizeof menu->notice_title, "%s", title);
+    snprintf(menu->notice_text, sizeof menu->notice_text, "%s", text);
+}
+
+/* A on Save backups: ask to restart with the backup shown. */
+static void saves_ask(PokopiaMenu *menu)
+{
+    char names[HZN_BACKUPS_LISTED][HZN_BACKUP_NAME], when[32], text[sizeof menu->notice_text];
+    const unsigned count = hzn_save_backup_list(names);
+    if (!count) {
+        ask(menu, "Save backups", "There are no backups yet. One is made each time the game starts and every half hour "
+                                  "while you play.");
+        return;
+    }
+    if (menu->save_pick >= count)
+        menu->save_pick = 0;
+    snprintf(menu->save_name, sizeof menu->save_name, "%s", names[menu->save_pick]);
+    hzn_save_backup_label(menu->save_name, when, sizeof when);
+    snprintf(text, sizeof text,
+             "The game restarts with your save from %s. Your save as it is now is kept as a backup; progress "
+             "since you last saved is lost. %s restarts, any other button cancels.", when, confirm_name(menu->values.prompts, menu->values.confirm));
+    ask(menu, "Go back to this save?", text);
+    menu->ask_relaunch = menu->ask_save = true;
+}
+
 PokopiaMenuState pokopia_menu_input(PokopiaMenu *menu, uint64_t buttons, uint64_t previous, int lx, int ly,
                                     uint64_t now_ms, bool *changed)
 {
@@ -661,8 +803,35 @@ PokopiaMenuState pokopia_menu_input(PokopiaMenu *menu, uint64_t buttons, uint64_
         const bool was_pushed = menu->held_dx || menu->held_dy;
         menu->held_dx = lx < -16000 ? -1 : lx > 16000 ? 1 : 0;
         menu->held_dy = ly > 16000 ? -1 : ly < -16000 ? 1 : 0;
+        if (menu->ask_restart && (pressed & POKOPIA_OSK_A)) {
+            menu->notice = menu->ask_restart = false;
+            *changed = true;
+            return POKOPIA_MENU_RESTART_SETUP;
+        }
+        if (menu->ask_relaunch && (pressed & POKOPIA_OSK_A)) {
+            menu->notice = menu->ask_relaunch = false;
+            *changed = true;
+            if (menu->ask_data) {
+                char why[200];
+                menu->ask_data = false;
+                if (!pokopia_data_switch(why, sizeof why)) {
+                    ask(menu, "Data folder", why);
+                    menu->next_repeat_ms = now_ms + 380;
+                    return POKOPIA_MENU_OPEN;
+                }
+            }
+            if (menu->ask_save) {
+                menu->ask_save = false;
+                if (!hzn_save_backup_request(menu->save_name)) {
+                    ask(menu, "Save backups", "The backup could not be asked for: the save folder can't be written.");
+                    menu->next_repeat_ms = now_ms + 380;
+                    return POKOPIA_MENU_OPEN;
+                }
+            }
+            return POKOPIA_MENU_RESTART;
+        }
         if (pressed || (pushed && !was_pushed)) {
-            menu->notice = false;
+            menu->notice = menu->ask_restart = menu->ask_relaunch = menu->ask_data = menu->ask_save = false;
             menu->next_repeat_ms = now_ms + 380;
             *changed = true;
         }
@@ -700,6 +869,13 @@ PokopiaMenuState pokopia_menu_input(PokopiaMenu *menu, uint64_t buttons, uint64_
     }
     if (pressed & (POKOPIA_OSK_B | POKOPIA_OSK_PLUS | POKOPIA_OSK_MINUS))
         return POKOPIA_MENU_CLOSED;
+    /* 1.5.0: L1/R1 switch tabs, starting at the new tab's first row */
+    if (pressed & (MENU_PAD_L1 | MENU_PAD_R1)) {
+        menu->tab = (menu->tab + ((pressed & MENU_PAD_R1) ? 1u : POKOPIA_MENU_TABS - 1u)) % POKOPIA_MENU_TABS;
+        menu->row = menu_tab_rows[menu->tab][0];
+        *changed = true;
+        return POKOPIA_MENU_OPEN;
+    }
     int dx = 0, dy = 0;
     if ((buttons & POKOPIA_OSK_LEFT) || lx < -16000)
         dx = -1;
@@ -713,7 +889,10 @@ PokopiaMenuState pokopia_menu_input(PokopiaMenu *menu, uint64_t buttons, uint64_
         const bool fresh = dx != menu->held_dx || dy != menu->held_dy;
         if (fresh || now_ms >= menu->next_repeat_ms) {
             if (dy)
-                menu->row = (menu->row + POKOPIA_MENU_ROWS + (unsigned)(dy + POKOPIA_MENU_ROWS)) % POKOPIA_MENU_ROWS;
+            {
+                const unsigned count = menu_tab_count(menu->tab);
+                menu->row = menu_tab_rows[menu->tab][(menu_tab_index(menu) + count + (unsigned)(dy + (int)count)) % count];
+            }
             else if (menu->row != POKOPIA_MENU_CLOSE &&
                      !(menu->row == POKOPIA_MENU_SHARPNESS &&
                        ((dx > 0 && menu->values.sharpness + 1 >= POKOPIA_SHARPNESS_LEVELS) ||
@@ -728,7 +907,10 @@ PokopiaMenuState pokopia_menu_input(PokopiaMenu *menu, uint64_t buttons, uint64_
     if (pressed & POKOPIA_OSK_A) {
         if (menu->row == POKOPIA_MENU_CLOSE)
             return POKOPIA_MENU_CLOSED;
-        menu_change(menu, 1);
+        if (menu->row == POKOPIA_MENU_SAVES)
+            saves_ask(menu);
+        else
+            menu_change(menu, 1);
         *changed = true;
     }
     return POKOPIA_MENU_OPEN;
@@ -742,8 +924,12 @@ static const char *menu_value(const PokopiaSettings *v, unsigned row, char *buff
     case POKOPIA_MENU_DEBUG:
         return v->debug_info ? "On" : "Off";
     case POKOPIA_MENU_PROMPTS:
-        return v->prompts == POKOPIA_PROMPTS_PLAYSTATION ? "PlayStation" : v->prompts == POKOPIA_PROMPTS_XBOX ? "Xbox" : "Nintendo";
+        return v->prompts == POKOPIA_PROMPTS_PLAYSTATION ? "PlayStation"
+               : v->prompts == POKOPIA_PROMPTS_XBOX      ? "Xbox"
+                                                         : "Nintendo";
     case POKOPIA_MENU_CONFIRM:
+        if (v->prompts == POKOPIA_PROMPTS_XBOX)
+            return v->confirm == POKOPIA_CONFIRM_CIRCLE ? "B (right)" : "A (bottom)";
         return v->confirm == POKOPIA_CONFIRM_CIRCLE ? "Circle" : "Cross";
     case POKOPIA_MENU_SPEAKER:
         if (!v->speaker_volume)
@@ -771,13 +957,26 @@ static const char *menu_value(const PokopiaSettings *v, unsigned row, char *buff
         return v->anonymous_logs ? "On" : "Off";
     case POKOPIA_MENU_LINKPLAY:
         return v->link_play ? "Internet" : "Off";
+    case POKOPIA_MENU_DATA:
+        return pokopia_data_in_title() ? "Game's folder" : "Console";
     case POKOPIA_MENU_FRAMEGEN:
-        return v->frame_generation ? "On" : "Off";
+        if (v->frame_generation == POKOPIA_FRAMEGEN_LOSSLESS)
+            return pokopia_lsfg_missing ? "Lossless: no file" : "Lossless";
+        return v->frame_generation ? "MihawkGen" : "Off";
+    case POKOPIA_MENU_LOSSLESS:
+        return pokopia_lsfg_installed() ? "Installed" : "Import";
     case POKOPIA_MENU_DLC:
         if (!pokopia_dlc_count())
             return "Install";
         snprintf(buffer, size, "%u installed", pokopia_dlc_count());
         return buffer;
+    case POKOPIA_MENU_GAMEFILES: {
+        if (!pokopia_game_files_version)
+            return "-";
+        size_t n = strcspn(pokopia_game_files_version, " ");
+        snprintf(buffer, size, "Version %.*s", (int)(n < 12 ? n : 12), pokopia_game_files_version);
+        return buffer;
+    }
     case POKOPIA_MENU_UPDATES:
         switch (__atomic_load_n(&pokopia_update_state, __ATOMIC_ACQUIRE)) {
         case POKOPIA_UPDATE_CURRENT:
@@ -810,7 +1009,7 @@ static void updates_page_draw(const PokopiaMenu *menu, const Canvas *c, float s,
     if (state == POKOPIA_UPDATE_AVAILABLE) {
         snprintf(line, sizeof line, "Version %s is available", pokopia_update_latest);
         draw_text(c, x, top + (int)(110 * s), line, 0.85f * s, band);
-        snprintf(line, sizeof line, "You have %s. Update Pokopia (PS5) in RecompStore.", pokopia_port_version);
+        snprintf(line, sizeof line, "You have %s. Update the game in RecompStore.", pokopia_port_version);
         draw_text(c, x, top + (int)(180 * s), line, 0.55f * s, ink);
         const int bx = x, by = top + (int)(230 * s), bw = w, bh = height - by - (int)(140 * s);
         round_rect(c, bx, by, bw, bh, (int)(16 * s), box);
@@ -886,19 +1085,23 @@ void pokopia_menu_draw(const PokopiaMenu *menu, uint8_t *pixels, unsigned width,
     fill(&c, 0, 0, (int)width, (int)height, frame);
     const int border = (int)(6 * s) + 1, head = (int)(150 * s);
     fill(&c, border, border, (int)width - 2 * border, head, band);
-    draw_text(&c, (int)(60 * s), (int)(100 * s), menu->updates ? "Updates" : "Port settings", 0.9f * s, white);
+    char page_title[96] = "Port settings";
+    if (menu->updates) {
+        snprintf(page_title, sizeof page_title, "Updates");
+    }
+    draw_text(&c, (int)(60 * s), (int)(100 * s), page_title, 0.9f * s, white);
     /* A render resolution change takes effect on the next start: say so while it differs. */
     const bool restart = menu->values.render_height != pokopia_render_height_running;
     char version_hint[64];
-    snprintf(version_hint, sizeof version_hint, "Pokopia PS5 version %s", pokopia_port_version);
+    snprintf(version_hint, sizeof version_hint, "Pokemon Legends: Z-A PS5 version %s", pokopia_port_version);
     const bool frame_row = menu->row == POKOPIA_MENU_CAP || menu->row == POKOPIA_MENU_FRAMEGEN;
     const bool uncapped = menu->values.frame_cap == 0;
     const char *const hint = menu->updates ? version_hint
-        : frame_row && uncapped ? "Uncapped mode can change gameplay speed"
-        : menu->row == POKOPIA_MENU_CAP ? "30 and 60 fps use matching simulation steps"
-        : menu->row == POKOPIA_MENU_FRAMEGEN ? "Leave off for native frames. Interpolation requires FSR 1."
-        : restart ? "Render resolution applies after restarting the game"
-        : "PS5 port only - the game's own settings are unchanged";
+                             : frame_row && uncapped                ? "Uncapped mode can change gameplay speed"
+                             : menu->row == POKOPIA_MENU_CAP        ? "30 and 60 fps use matching simulation steps"
+                             : menu->row == POKOPIA_MENU_FRAMEGEN   ? "Leave off for native frames. Interpolation requires FSR 1."
+                             : restart ? "Render resolution applies after restarting the game"
+                                       : "PS5 port only - the game's own settings are unchanged";
     draw_text(&c, (int)width - (int)(60 * s) - text_width(hint, 0.45f * s), (int)(98 * s), hint, 0.45f * s,
               (frame_row ? uncapped : restart) && !menu->updates ? (Color){255, 214, 120} : (Color){190, 200, 240});
     fill(&c, border, border + head, (int)width - 2 * border, (int)height - 2 * border - head, panel);
@@ -906,23 +1109,46 @@ void pokopia_menu_draw(const PokopiaMenu *menu, uint8_t *pixels, unsigned width,
         updates_page_draw(menu, &c, s, border, head);
         return;
     }
-
     static const char *const labels[POKOPIA_MENU_ROWS] = {
         "FPS counter", "Debug info", "Button prompts", "Confirm button", "Controller speaker", "Vibration",
         "Frame rate cap", "Frame generation",
         "Upscaler",
-        "FSR sharpness", "Render resolution", "Send anonymous logs", "Link Play", "DLC", "Updates", "Close",
+        "FSR sharpness", "Render resolution", "Send anonymous logs", "Link Play", "DLC", "Game files", "Updates",
+        "Lossless Scaling file", "Data folder", "Save backups", "Close",
     };
-    /* 1.3.12: sixteen rows; a little shorter than the fourteen before so the panel still fits a 2160-row screen */
-    const int row_h = (int)(96 * s), gap = (int)(12 * s), x = (int)(60 * s), w = (int)width - 2 * x;
-    int y = border + head + (int)(40 * s);
+    const int row_h = (int)(100 * s), gap = (int)(14 * s), x = (int)(60 * s), w = (int)width - 2 * x;
     const int radius = (int)(16 * s);
-    for (unsigned row = 0; row < POKOPIA_MENU_ROWS; ++row) {
+    /* 1.5.0: the tab strip, with L1 and R1 (Xbox prompts: LB and RB) at its ends */
+    const bool xbox = menu->values.prompts == POKOPIA_PROMPTS_XBOX;
+    {
+        const Color tab_bg = {228, 231, 238}, tab_on = {48, 112, 232};
+        const int ty = border + head + (int)(30 * s), th = (int)(84 * s), key_w = (int)(90 * s);
+        const int tw = (w - 2 * key_w - (int)(40 * s)) / POKOPIA_MENU_TABS;
+        int tx = x;
+        round_rect(&c, tx, ty + (int)(14 * s), key_w, th - (int)(28 * s), (int)(12 * s), (Color){60, 62, 72});
+        draw_text(&c, tx + (key_w - text_width(xbox ? "LB" : "L1", 0.55f * s)) / 2, ty + th / 2 + (int)(18 * s), xbox ? "LB" : "L1", 0.55f * s,
+                  white);
+        tx += key_w + (int)(20 * s);
+        for (unsigned t = 0; t < POKOPIA_MENU_TABS; ++t, tx += tw) {
+            const bool on = t == menu->tab;
+            round_rect(&c, tx + (int)(6 * s), ty, tw - (int)(12 * s), th, (int)(14 * s), on ? tab_on : tab_bg);
+            draw_text(&c, tx + (tw - text_width(menu_tab_names[t], 0.62f * s)) / 2, ty + th / 2 + (int)(20 * s),
+                      menu_tab_names[t], 0.62f * s, on ? white : ink);
+        }
+        tx += (int)(20 * s);
+        round_rect(&c, tx, ty + (int)(14 * s), key_w, th - (int)(28 * s), (int)(12 * s), (Color){60, 62, 72});
+        draw_text(&c, tx + (key_w - text_width(xbox ? "RB" : "R1", 0.55f * s)) / 2, ty + th / 2 + (int)(18 * s), xbox ? "RB" : "R1", 0.55f * s,
+                  white);
+    }
+    int y = border + head + (int)(150 * s);
+    const unsigned tab_rows = menu_tab_count(menu->tab);
+    for (unsigned at = 0; at < tab_rows; ++at) {
+        const unsigned row = menu_tab_rows[menu->tab][at];
         const bool selected = row == menu->row;
         const bool closing = row == POKOPIA_MENU_CLOSE;
         const bool inactive = row == POKOPIA_MENU_SHARPNESS && menu->values.upscaler != POKOPIA_UPSCALER_FSR;
-        if (closing)
-            y += (int)(16 * s);
+        if (closing) /* Close sits at the bottom of every tab */
+            y = (int)height - border - (int)(130 * s) - row_h - (int)(16 * s);
         if (selected)
             round_rect(&c, x - (int)(8 * s), y - (int)(8 * s), w + (int)(16 * s), row_h + (int)(16 * s),
                        radius + (int)(8 * s), select);
@@ -940,13 +1166,23 @@ void pokopia_menu_draw(const PokopiaMenu *menu, uint8_t *pixels, unsigned width,
         draw_text(&c, x + (int)(36 * s), y + row_h / 2 + (int)(22 * s), labels[row], 0.7f * s, inactive ? muted : ink);
         char buffer[32];
         const char *value = menu_value(&menu->values, row, buffer, sizeof buffer);
+        if (row == POKOPIA_MENU_SAVES) {
+            char names[HZN_BACKUPS_LISTED][HZN_BACKUP_NAME];
+            const unsigned count = hzn_save_backup_list(names);
+            value = "None yet";
+            if (count) {
+                hzn_save_backup_label(names[menu->save_pick < count ? menu->save_pick : 0], buffer, sizeof buffer);
+                value = buffer;
+            }
+        }
         const int vw = (int)(420 * s), vx = x + w - vw - (int)(24 * s), vy = y + (int)(14 * s), vh = row_h - (int)(28 * s);
         round_rect(&c, vx, vy, vw, vh, (int)(12 * s), value_bg);
         const Color value_ink = inactive ? muted : ink;
         draw_text(&c, vx + (vw - text_width(value, 0.65f * s)) / 2, vy + vh / 2 + (int)(20 * s), value, 0.65f * s,
                   value_ink);
         if (selected) {
-            if (row != POKOPIA_MENU_UPDATES && row != POKOPIA_MENU_DLC) /* these only open or run */
+            if (row != POKOPIA_MENU_UPDATES && row != POKOPIA_MENU_DLC && row != POKOPIA_MENU_GAMEFILES &&
+                row != POKOPIA_MENU_LOSSLESS) /* these only open or run */
                 draw_text(&c, vx + (int)(18 * s), vy + vh / 2 + (int)(20 * s), "<", 0.65f * s, value_ink);
             draw_text(&c, vx + vw - (int)(18 * s) - text_width(">", 0.65f * s), vy + vh / 2 + (int)(20 * s), ">",
                       0.65f * s, value_ink);
@@ -966,11 +1202,16 @@ void pokopia_menu_draw(const PokopiaMenu *menu, uint8_t *pixels, unsigned width,
     lx += 2 * icon_r + (int)(14 * s);
     draw_text(&c, lx, legend_y + (int)(18 * s), "Close", 0.55f * s, ink);
     lx += text_width("Close", 0.55f * s) + (int)(60 * s);
-    draw_text(&c, lx, legend_y + (int)(18 * s), "Left/Right  Change    Up/Down  Select", 0.55f * s, ink);
+    draw_text(&c, lx, legend_y + (int)(18 * s), xbox ? "Left/Right  Change    Up/Down  Select    LB/RB  Tabs"
+                   : "Left/Right  Change    Up/Down  Select    L1/R1  Tabs", 0.55f * s,
+              ink);
 
     if (menu->notice) {
-        /* Pop-up over the middle of the panel. */
-        const int bw = (int)(1180 * s), bh = (int)(430 * s);
+        /* Pop-up over the middle of the panel; 1.5.0: taller for a long message (the import directions), up to six lines */
+        const int bw = (int)(1180 * s), room = bw - (int)(80 * s);
+        const int text_lines = (menu->ask_restart || menu->ask_relaunch) ? 4 : (text_width(menu->notice_text, 0.62f * s) + room - 1) / room + 1;
+        const int shown_lines = text_lines < 3 ? 3 : text_lines > 6 ? 6 : text_lines;
+        const int bh = (int)((430 + 70 * ((menu->ask_restart || menu->ask_relaunch) ? 0 : shown_lines - 3)) * s);
         const int bx = ((int)width - bw) / 2, by = ((int)height - bh) / 2;
         round_rect(&c, bx - (int)(8 * s), by - (int)(8 * s), bw + (int)(16 * s), bh + (int)(16 * s), (int)(30 * s), frame);
         round_rect(&c, bx, by, bw, bh, (int)(24 * s), row_bg);
@@ -978,11 +1219,10 @@ void pokopia_menu_draw(const PokopiaMenu *menu, uint8_t *pixels, unsigned width,
         fill(&c, bx, by + (int)(80 * s), bw, (int)(30 * s), band);
         const char *title = menu->notice_title;
         draw_text(&c, bx + (bw - text_width(title, 0.8f * s)) / 2, by + (int)(76 * s), title, 0.8f * s, white);
-        /* the message, word-wrapped to three lines */
+        /* the message, word-wrapped (four lines for a question, which has no "press any button" line) */
         const char *p = menu->notice_text;
-        const int room = bw - (int)(80 * s);
-        for (int i = 0; i < 3 && *p; ++i) {
-            char line[200];
+        for (int i = 0; i < ((menu->ask_restart || menu->ask_relaunch) ? 4 : shown_lines) && *p; ++i) {
+            char line[300];
             size_t n = 0, cut = 0;
             while (p[n] && n + 1 < sizeof line) {
                 line[n] = p[n];
@@ -1002,7 +1242,7 @@ void pokopia_menu_draw(const PokopiaMenu *menu, uint8_t *pixels, unsigned width,
             while (*p == ' ')
                 ++p;
         }
-        static const char *const dismiss = "Press any button to continue";
+        const char *const dismiss = (menu->ask_restart || menu->ask_relaunch) ? "" : "Press any button to continue";
         draw_text(&c, bx + (bw - text_width(dismiss, 0.5f * s)) / 2, by + bh - (int)(40 * s), dismiss, 0.5f * s, muted);
     }
 }
@@ -1042,7 +1282,7 @@ void pokopia_setup_draw(const PokopiaSetupView *v, uint8_t *pixels, unsigned wid
     const Canvas c = {pixels, width, height, bgra};
     fill(&c, 0, 0, (int)width, (int)height, back);
     fill(&c, 0, 0, (int)width, (int)(96 * s), band);
-    draw_text(&c, (int)(60 * s), (int)(64 * s), "Pokopia PS5 setup", 0.9f * s, white);
+    draw_text(&c, (int)(60 * s), (int)(64 * s), "Pokemon Legends: Z-A PS5 setup", 0.9f * s, white);
     char line[220];
     snprintf(line, sizeof line, "Version %s", v->version ? v->version : "");
     draw_text(&c, (int)width - (int)(60 * s) - text_width(line, 0.45f * s), (int)(62 * s), line, 0.45f * s, soft);
@@ -1051,7 +1291,7 @@ void pokopia_setup_draw(const PokopiaSetupView *v, uint8_t *pixels, unsigned wid
     /* card 1: the game files */
     int y = (int)(130 * s);
     round_rect(&c, x, y, w, (int)(200 * s), r, card);
-    draw_text(&c, x + (int)(36 * s), y + (int)(56 * s), "Your game files (Pokopia 2.0.1, update 655360)", 0.62f * s, ink);
+    draw_text(&c, x + (int)(36 * s), y + (int)(56 * s), "Your game files (Pokemon Legends: Z-A)", 0.62f * s, ink);
     check_mark(&c, x + (int)(60 * s), y + (int)(110 * s), (int)(20 * s), v->exefs);
     draw_text(&c, x + (int)(96 * s), y + (int)(124 * s), v->exefs ? "exefs found" : "exefs missing", 0.55f * s, ink);
     check_mark(&c, x + (int)(400 * s), y + (int)(110 * s), (int)(20 * s), v->romfs);
@@ -1110,7 +1350,7 @@ void pokopia_setup_draw(const PokopiaSetupView *v, uint8_t *pixels, unsigned wid
 }
 
 /* A notice from the maintainer's server (an update is available, or a message), drawn as a band for
- * the top of the screen: the accent bar, "Pokopia PS5" and the text, shrunk to fit. */
+ * the top of the screen: the accent bar, the port's name and the text, shrunk to fit. */
 void pokopia_notice_draw(const char *text, uint8_t *pixels, unsigned width, unsigned height, bool bgra)
 {
     const float s = (float)width / 1600.0f;
@@ -1122,7 +1362,7 @@ void pokopia_notice_draw(const char *text, uint8_t *pixels, unsigned width, unsi
     fill(&c, border, border, (int)width - 2 * border, (int)height - 2 * border, band);
     fill(&c, border, border, (int)(14 * s) + 1, (int)height - 2 * border, accent);
     const int x = (int)(50 * s);
-    draw_text(&c, x, (int)(52 * s), "Pokopia PS5", 0.45f * s, soft);
+    draw_text(&c, x, (int)(52 * s), "Pokemon Legends: Z-A PS5", 0.45f * s, soft);
     float scale = 0.72f * s;
     const int room = (int)width - x - (int)(40 * s);
     const int w = text_width(text, scale);
@@ -1136,6 +1376,14 @@ void pokopia_notice_draw(const char *text, uint8_t *pixels, unsigned width, unsi
 void pokopia_save_prompt_draw(const char *message, int choice, bool cross, uint8_t *pixels, unsigned width,
                               unsigned height, bool bgra)
 {
+    pokopia_question_draw("Help fix a bug",
+                          message && *message ? message : "The developer would like a copy of your save to fix a bug.",
+                          "Send my save", "Don't send", choice, cross, pixels, width, height, bgra);
+}
+
+void pokopia_question_draw(const char *title, const char *message, const char *yes, const char *no, int choice,
+                           bool cross, uint8_t *pixels, unsigned width, unsigned height, bool bgra)
+{
     /* Laid out for a 1400 x 600 panel and scaled. */
     const float s = (float)width / 1400.0f;
     const Color frame = {24, 32, 80}, band = {38, 52, 128}, white = {255, 255, 255}, panel = {247, 248, 250},
@@ -1144,15 +1392,14 @@ void pokopia_save_prompt_draw(const char *message, int choice, bool cross, uint8
     fill(&c, 0, 0, (int)width, (int)height, frame);
     const int border = (int)(6 * s) + 1, head = (int)(110 * s);
     fill(&c, border, border, (int)width - 2 * border, head, band);
-    static const char *const title = "Help fix a bug";
     draw_text(&c, (int)(50 * s), (int)(76 * s), title, 0.8f * s, white);
-    static const char *const brand = "Pokopia PS5";
+    static const char *const brand = "Pokemon Legends: Z-A PS5";
     draw_text(&c, (int)width - (int)(50 * s) - text_width(brand, 0.45f * s), (int)(72 * s), brand, 0.45f * s,
               (Color){190, 200, 240});
     fill(&c, border, border + head, (int)width - 2 * border, (int)height - 2 * border - head, panel);
 
     /* the message, word-wrapped to four lines */
-    const char *p = message && *message ? message : "The developer would like a copy of your save to fix a bug.";
+    const char *p = message ? message : "";
     const float text_scale = 0.6f * s;
     const int room = (int)width - (int)(100 * s);
     for (int i = 0; i < 4 && *p; ++i) {
@@ -1178,7 +1425,7 @@ void pokopia_save_prompt_draw(const char *message, int choice, bool cross, uint8
     }
 
     /* the two buttons */
-    static const char *const labels[2] = {"Send my save", "Don't send"};
+    const char *const labels[2] = {yes, no};
     const int bw = (int)(470 * s), bh = (int)(96 * s), gap = (int)(60 * s), by = (int)height - (int)(200 * s);
     int bx = ((int)width - 2 * bw - gap) / 2;
     for (int i = 0; i < 2; ++i, bx += bw + gap) {
@@ -1200,7 +1447,7 @@ void pokopia_save_prompt_draw(const char *message, int choice, bool cross, uint8
     lx += text_width("Choose", 0.5f * s) + (int)(50 * s);
     button_icon(&c, lx + icon_r, legend_y, icon_r, cross ? 'o' : 'x');
     lx += 2 * icon_r + (int)(12 * s);
-    draw_text(&c, lx, legend_y + (int)(16 * s), "Don't send", 0.5f * s, ink);
-    lx += text_width("Don't send", 0.5f * s) + (int)(50 * s);
+    draw_text(&c, lx, legend_y + (int)(16 * s), no, 0.5f * s, ink);
+    lx += text_width(no, 0.5f * s) + (int)(50 * s);
     draw_text(&c, lx, legend_y + (int)(16 * s), "Left/Right  Select", 0.5f * s, ink);
 }
