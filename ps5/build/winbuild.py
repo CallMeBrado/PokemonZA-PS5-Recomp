@@ -59,9 +59,6 @@ DEFAULT_CONFIG = {
     "out": "out",
 }
 
-# Main units built with the packed-float helpers. These were Pokopia's units; none for Z-A until profiling says so.
-PACKED_UNITS = set()
-
 
 class Fail(Exception):
     pass
@@ -221,6 +218,20 @@ def prepare_za_patch(name, source, folder):
     if not dest.is_file() or dest.read_bytes() != data:
         folder.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
+    return dest
+
+
+def wrap_unit(source, folder):
+    """A unit that includes `source` with every function parameter marked noescape: a call may use the Ctx it is given but
+    keeps no pointer to it, so the caller's registers stay private to it (see build_game's flags)."""
+    text = ("#include <nxrecomp/cxx.h>\n"
+            "#pragma clang attribute push(__attribute__((noescape)), apply_to = variable(is_parameter))\n"
+            f'#include "{source.as_posix()}"\n'
+            "#pragma clang attribute pop\n").encode()
+    dest = folder / source.name
+    if not dest.is_file() or dest.read_bytes() != text:
+        folder.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(text)
     return dest
 
 
@@ -433,14 +444,19 @@ class Build:
 
     # --- game modules ------------------------------------------------------------
     def build_game(self):
+        # The guest's registers live in the Ctx every function gets a pointer to. The compiler keeps them in host registers
+        # across the game's memory writes only when it can prove that nobody else holds that pointer. It stops looking after
+        # 100 uses unless told otherwise, and most functions of the game have more. See also wrap_unit.
+        # 128-bit vectors: the game has no wider ones, and 256-bit code costs a vzeroupper before every call.
         flags = ["-std=c++20", "-march=znver2", "-mcx16", "-O2", "-fPIC", "-fno-exceptions", "-fno-rtti",
-                 "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", "-I", str(self.cfg["recomp_include"])]
-        # Every unit builds against the prepared copy of the recomp headers (the FRSQRTE table, 12-07); the
-        # packed-float helpers stay limited to PACKED_UNITS. The copy's folder name hashes its contents and the
-        # flags, so a change rebuilds everything into a new object folder.
+                 "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", "-mprefer-vector-width=128",
+                 "-mllvm", "-capture-tracking-max-uses-to-explore=1000000", "-Wno-ignored-attributes",
+                 "-I", str(self.cfg["recomp_include"])]
+        # Every unit builds against the prepared copy of the recomp headers (packed vector helpers and more). The copy's
+        # folder name hashes its contents and the flags, so a change rebuilds everything into a new object folder.
         result = self.run([sys.executable, str(HERE / "prepare-packed-floats.py"),
                            str(self.cfg["recomp_include"] / "nxrecomp"),
-                           str(self.work / "packed-float32")] + flags, "packed floats")
+                           str(self.work / "packed-float32")] + flags, "recomp headers")
         packed = Path(result.stdout.strip().splitlines()[-1])
         for name, lift in self.cfg["lift"].items():
             if not lift.is_dir():
@@ -450,9 +466,6 @@ class Build:
             for source in sorted(lift.glob("*.cpp")):
                 extra = ["-I", str(packed / "include")]
                 obj_dir = obj
-                if name == "main" and source.stem in PACKED_UNITS:
-                    extra = ["-DPOKOPIA_PACKED_FLOAT32"] + extra
-                    obj_dir = packed / "obj"
                 if name == "main" and source.stem == "c_125":
                     source = prepare_za_timing(source, packed / "za-timing")
                     extra += ["-I", str(lift)]
@@ -461,7 +474,7 @@ class Build:
                     source = prepare_za_patch(name, source, packed / f"za-{name}")
                     extra += ["-I", str(lift)]
                     obj_dir = packed / f"obj-za-{name}"
-                units.append((source, obj_dir / (source.stem + ".o"), extra + flags))
+                units.append((wrap_unit(source, packed / f"units-{name}"), obj_dir / (source.stem + ".o"), extra + flags))
             self.compile_all(units, f"game {name}")
             self.archive([u[1] for u in units], self.work / f"libpokopia-{name}-ps5.a")
         self.build_glue()
