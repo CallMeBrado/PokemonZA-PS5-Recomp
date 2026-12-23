@@ -87,10 +87,14 @@ bool pokopia_debug_capture(PokopiaDebugMailbox *mailbox, char path[POKOPIA_DEBUG
 {
     unsigned char header[HEADER_BYTES];
     uint64_t seq = request(mailbox, "capture.req", CAPTURE_KIND, header, sizeof header, mailbox->capture_seq);
+    /* A quarter-size picture: the PS5 takes up to 20 s to store the 25 MB of a full one, and the game waits. */
+    const bool small = !seq && (seq = request(mailbox, "capture-small.req", CAPTURE_KIND, header, sizeof header,
+                                              mailbox->capture_seq)) != 0;
     if (!seq)
         return false;
     mailbox->capture_seq = seq;
-    snprintf(path, POKOPIA_DEBUG_PATH_BYTES, "%s/frame-%016" PRIx64 ".png", mailbox->directory, seq);
+    snprintf(path, POKOPIA_DEBUG_PATH_BYTES, "%s/frame-%016" PRIx64 "%s.png", mailbox->directory, seq,
+             small ? POKOPIA_DEBUG_SMALL : "");
     return true;
 }
 

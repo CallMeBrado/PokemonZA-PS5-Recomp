@@ -9,6 +9,7 @@
 
 #define POKOPIA_DEBUG_DIRECTORY "/data/pokemon-za/debug"
 enum { POKOPIA_DEBUG_PATH_BYTES = 512 };
+#define POKOPIA_DEBUG_SMALL ".small" /* in the name of a quarter-size picture */
 
 typedef struct {
     const char *directory;

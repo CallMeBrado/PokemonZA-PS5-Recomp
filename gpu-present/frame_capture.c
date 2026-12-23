@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "frame_capture.h"
+#include "debug_mailbox.h"
 #include "../gfx-bridge/vk_ledger.h"
 
 #include <errno.h>
@@ -231,9 +232,11 @@ static bool png_append(FILE *file, PngStream *stream, const unsigned char *bytes
     return true;
 }
 
-static bool write_png(FILE *file, const PokopiaFrameCapture *capture)
+/* scale 1, or 4: a picture of a quarter of the width and height, each pixel the mean of four in its 4x4 square. */
+static bool write_png(FILE *file, const PokopiaFrameCapture *capture, uint32_t scale)
 {
-    const size_t row_size = (size_t)capture->extent.width * 3 + 1;
+    const uint32_t width = capture->extent.width / scale, height = capture->extent.height / scale;
+    const size_t row_size = (size_t)width * 3 + 1;
     PngStream *stream = malloc(sizeof *stream);
     unsigned char *row = malloc(row_size);
     if (!stream || !row) {
@@ -247,26 +250,29 @@ static bool write_png(FILE *file, const PokopiaFrameCapture *capture)
     static const unsigned char zlib_header[] = {0x78, 0x01};
     static const unsigned char intent[] = {0};
     unsigned char header[13] = {0};
-    big_endian(header, capture->extent.width);
-    big_endian(header + 4, capture->extent.height);
+    big_endian(header, width);
+    big_endian(header + 4, height);
     header[8] = 8;
     header[9] = 2; /* RGB matches opaque scanout regardless of the swapchain's alpha bytes. */
     bool ok = fwrite(signature, 1, sizeof signature, file) == sizeof signature &&
               png_chunk(file, stream, "IHDR", header, sizeof header) &&
               png_chunk(file, stream, "sRGB", intent, sizeof intent) &&
               png_chunk(file, stream, "IDAT", zlib_header, sizeof zlib_header);
-    const unsigned char *pixel = capture->mapped;
+    const size_t pitch = (size_t)capture->extent.width * 4, near = scale / 2 * 4, below = scale / 2 * pitch;
     const size_t red = capture->bgra ? 2 : 0;
     const size_t blue = capture->bgra ? 0 : 2;
     row[0] = 0;
-    for (uint32_t y = 0; ok && y < capture->extent.height; ++y) {
+    for (uint32_t y = 0; ok && y < height; ++y) {
+        const unsigned char *pixel = (const unsigned char *)capture->mapped + y * scale * pitch;
         unsigned char *rgb = row + 1;
-        for (uint32_t x = 0; x < capture->extent.width; ++x) {
-            rgb[0] = pixel[red];
-            rgb[1] = pixel[1];
-            rgb[2] = pixel[blue];
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t channel[3] = {red, 1, blue};
+            for (unsigned i = 0; i < 3; ++i) {
+                const unsigned char *const p = pixel + channel[i];
+                rgb[i] = scale == 1 ? *p : (unsigned char)((p[0] + p[near] + p[below] + p[below + near] + 2) / 4);
+            }
             rgb += 3;
-            pixel += 4;
+            pixel += 4 * scale;
         }
         ok = png_append(file, stream, row, row_size);
     }
@@ -298,7 +304,7 @@ static bool publish_png(const char *path, const PokopiaFrameCapture *capture)
         FILE *file = fopen(temporary, "wb");
         if (!file)
             return false;
-        bool ok = write_png(file, capture);
+        bool ok = write_png(file, capture, strstr(path, POKOPIA_DEBUG_SMALL) ? 4 : 1);
         if (fclose(file) != 0)
             ok = false;
         if (ok && rename(temporary, path) == 0)
@@ -353,7 +359,7 @@ static bool publish_png(const char *path, const PokopiaFrameCapture *capture)
     int error = 0;
     if (file) {
         errno = 0;
-        if (!write_png(file, capture))
+        if (!write_png(file, capture, 1))
             error = errno ? errno : EIO;
         if (fclose(file) != 0 && !error)
             error = errno ? errno : EIO;

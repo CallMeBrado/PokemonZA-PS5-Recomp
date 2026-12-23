@@ -30,7 +30,9 @@ bool pokopia_game_capture_requested(PokopiaGameCapture *capture)
         snprintf(capture->path, sizeof capture->path, "%s", THUMB_PATH);
         return true;
     }
-    return pokopia_debug_capture(&capture->mailbox, capture->path);
+    /* Each look is a pair of file system calls. */
+    static unsigned frames;
+    return ++frames % 8 == 0 && pokopia_debug_capture(&capture->mailbox, capture->path);
 }
 
 VkResult pokopia_game_capture_record(PokopiaGameCapture *capture, VkPhysicalDevice physical,
