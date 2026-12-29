@@ -52,8 +52,7 @@ int main(void)
         fprintf(stderr, "Could not open %s (%s)\n", log_path, strerror(errno));
 #ifdef __PROSPERO__
     pokopia_log_start(log);
-    /* Anonymous reports, unless turned off in Port settings (docs/TELEMETRY.md); the
-     * reporting thread itself starts later, from the present loop. */
+    /* Anonymous reports, unless turned off in Port settings (docs/TELEMETRY.md). */
     pokopia_telemetry_set_log(log_path);
     pokopia_data_root_log(log);
     if (pokopia_data_root_notice()) {
