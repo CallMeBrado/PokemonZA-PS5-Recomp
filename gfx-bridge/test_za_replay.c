@@ -255,6 +255,26 @@ static void test_pass_state(void)
     assert(a.color_write_masks == mask && source.target == 12 && source.color_write_masks == 15);
 }
 
+/* A draw list keeps the depth range another thread had set while it was recorded. It must not reach the screen. */
+static void test_borrowed_depth_range(void)
+{
+    PassState pass = first_pass();
+    Draw draw = {0};
+    draw.state.viewport.maxDepth = 0.0f; /* the sky's 0..0 */
+    bind_pass(&pass, &draw);
+    assert(draw.state.viewport.minDepth == 0.0f && draw.state.viewport.maxDepth == 1.0f);
+
+    /* A range the game sets in this submit still counts, for the lists after it too. */
+    const float sky[2] = {0.0f, 0.0f}, half[2] = {0.25f, 0.5f};
+    update_pass(&pass, OP_DEPTH_RANGE, (const uint8_t *)sky);
+    draw.state.viewport.maxDepth = 1.0f;
+    bind_pass(&pass, &draw);
+    assert(draw.state.viewport.maxDepth == 0.0f);
+    update_pass(&pass, OP_DEPTH_RANGE, (const uint8_t *)half);
+    bind_pass(&pass, &draw);
+    assert(draw.state.viewport.minDepth == 0.25f && draw.state.viewport.maxDepth == 0.5f);
+}
+
 static void test_uniform_retry(void)
 {
     NvnReplay *replay = calloc(1, sizeof *replay);
@@ -1028,6 +1048,7 @@ int main(void)
     test_input_bindings();
     test_recording_storage();
     test_pass_state();
+    test_borrowed_depth_range();
     test_uniform_retry();
     test_ordered_textures();
     puts("Z-A stream bounds, scissor, draw encoding, pass state, uniform retry and ordered textures passed");

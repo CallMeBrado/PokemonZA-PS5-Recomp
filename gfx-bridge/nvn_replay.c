@@ -6205,6 +6205,15 @@ static void bind_raster_pass(const PassRaster *r, Draw *draw)
     }
 }
 
+/* The state a submit starts with. A list that never sets the depth range runs with its caller's, and with the full
+ * range when the caller sets none either. The range noted while recording is only what some encoder had set last: the
+ * sky's 0..0, recorded on another thread at that moment, drew characters behind everything for as long as their list
+ * was used. */
+static PassState first_pass(void)
+{
+    return (PassState){.depth_range = {0.0f, 1.0f}, .depth_range_set = true};
+}
+
 /* Work on a copy. The same list may be used more than once per submit. */
 static void bind_pass(PassState *pass, Draw *draw)
 {
@@ -6521,7 +6530,7 @@ static NvnFrontReplyKind run_job(NvnReplay *replay, NvnReplayJob *job)
     NvnFrontReplyKind result = NVN_FRONT_HANDLED;
     /* Lists in one submit share state. Validation and other submits must not
      * read or mutate this job's pass, including during asynchronous replay. */
-    PassState pass = {0};
+    PassState pass = first_pass();
     restore_compute_bindings(&pass, &replay->executed_compute, job->device, job->queue);
     for (uint32_t i = 0; i < job->count && result == NVN_FRONT_HANDLED; ++i)
         if (job->batch[i])
