@@ -7460,8 +7460,8 @@ static bool run_applet_keyboard(void *opaque, const HznSwkbdRequest *request, ui
     if (max >= capacity)
         max = (unsigned)capacity - 1;
     const unsigned min = request->min_length <= max ? request->min_length : 0;
-    fprintf(probe_log, "Software keyboard: \"%s\" max=%u min=%u text=%s config=%" PRIu64 " bytes\n", title, max, min,
-            request->utf8 ? "utf-8" : "utf-16",
+    fprintf(probe_log, "Software keyboard: \"%s\" max=%u min=%u text=%s%s config=%" PRIu64 " bytes\n", title, max, min,
+            request->utf8 ? "utf-8" : "utf-16", request->number ? " number" : "",
             request->config_size);
     fflush(probe_log);
     if (request->config) {
@@ -7473,7 +7473,7 @@ static bool run_applet_keyboard(void *opaque, const HznSwkbdRequest *request, ui
     }
 
     PokopiaOsk osk;
-    pokopia_osk_init(&osk, title, max, min);
+    pokopia_osk_init(&osk, title, max, min, request->number);
     GuestBoundary *scope = pokopia_host_thread();
     const bool kernel = scope && scope->kernel_locked;
     if (kernel)
@@ -7497,9 +7497,9 @@ static bool run_applet_keyboard(void *opaque, const HznSwkbdRequest *request, ui
 
     PokopiaOskState state = POKOPIA_OSK_OPEN;
     if (ready != VK_SUCCESS) {
-        fprintf(probe_log, "Software keyboard: panels unavailable (%d); entering \"Player\"\n", (int)ready);
-        snprintf(osk.text, sizeof osk.text, "Player");
-        osk.length = 6;
+        fprintf(probe_log, "Software keyboard: panels unavailable (%d); entering a default\n", (int)ready);
+        snprintf(osk.text, sizeof osk.text, "%s", request->number ? "1" : "Player");
+        osk.length = (unsigned)strlen(osk.text);
         state = POKOPIA_OSK_DONE;
     }
     atomic_store_explicit(&osk_active, true, memory_order_release);
@@ -7561,7 +7561,9 @@ static bool run_applet_keyboard(void *opaque, const HznSwkbdRequest *request, ui
     for (; osk.text[i] && i + 1 < capacity; ++i)
         text[i] = (uint8_t)osk.text[i];
     text[i] = 0;
-    fprintf(probe_log, "Software keyboard: %s \"%s\"\n", state == POKOPIA_OSK_DONE ? "entered" : "cancelled", osk.text);
+    /* Never the text itself: it can be a name or a birthday, and logs may leave the console. */
+    fprintf(probe_log, "Software keyboard: %s, %u characters\n", state == POKOPIA_OSK_DONE ? "entered" : "cancelled",
+            osk.length);
     fflush(probe_log);
     return state == POKOPIA_OSK_DONE;
 }

@@ -29,6 +29,7 @@ typedef struct {
     uint16_t header[65], sub[129], guide[257];
     uint32_t max_length, min_length;
     bool password;
+    bool number; /* only digits: the game reads the text as a number (a birth month or day) */
     bool utf8; /* the game wants the text back as UTF-8, else UTF-16 */
     /* R86: the raw KeyboardConfig storage (its Switch 2 layout is not fully known). */
     const uint8_t *config;

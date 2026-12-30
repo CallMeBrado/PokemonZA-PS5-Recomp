@@ -25,10 +25,26 @@ static const char *const char_rows[4][2] = {
     {"asdfghjkl:'", "ASDFGHJKL;\""},
     {"zxcvbnm,.?!", "ZXCVBNM<>=+"},
 };
-enum { ROWS = 5, MAX_KEYS = 12 };
+enum { ROWS = 5, NUMBER_ROWS = 4, MAX_KEYS = 12 };
 
-static unsigned row_keys(unsigned row, Key *keys)
+static unsigned row_count(bool number)
 {
+    return number ? NUMBER_ROWS : ROWS;
+}
+
+static unsigned row_keys(bool number, unsigned row, Key *keys)
+{
+    if (number) {
+        for (unsigned i = 0; i < 3; ++i) {
+            const char digit = row < 3 ? (char)('1' + row * 3 + i) : '0';
+            keys[i] = (Key){KEY_CHAR, digit, digit, 1.0f};
+        }
+        if (row == 3) {
+            keys[0] = (Key){KEY_DELETE, 0, 0, 1.0f};
+            keys[2] = (Key){KEY_OK, 0, 0, 1.0f};
+        }
+        return 3;
+    }
     if (row < 4) {
         unsigned count = 0;
         for (const char *c = char_rows[row][0], *s = char_rows[row][1]; *c; ++c, ++s)
@@ -53,16 +69,18 @@ typedef struct {
     int margin, top, key_h, gap;
 } Metrics;
 
-static Metrics metrics(unsigned width)
+static Metrics metrics(bool number, unsigned width)
 {
     const float s = (float)width / 3840.0f;
+    if (number)
+        return (Metrics){s, (int)(1290 * s), (int)(154 * s), (int)(150 * s), (int)(18 * s)};
     return (Metrics){s, (int)(150 * s), (int)(70 * s), (int)(150 * s), (int)(18 * s)};
 }
 
-static Rect key_rect(const Metrics *m, unsigned width, unsigned row, unsigned index)
+static Rect key_rect(bool number, const Metrics *m, unsigned width, unsigned row, unsigned index)
 {
     Key keys[MAX_KEYS];
-    const unsigned count = row_keys(row, keys);
+    const unsigned count = row_keys(number, row, keys);
     float total = 0;
     for (unsigned i = 0; i < count; ++i)
         total += keys[i].weight;
@@ -76,32 +94,33 @@ static Rect key_rect(const Metrics *m, unsigned width, unsigned row, unsigned in
 
 /* ------------------------------------------------------------------- input */
 
-void pokopia_osk_init(PokopiaOsk *osk, const char *title, unsigned max_length, unsigned min_length)
+void pokopia_osk_init(PokopiaOsk *osk, const char *title, unsigned max_length, unsigned min_length, bool number)
 {
     memset(osk, 0, sizeof *osk);
     osk->max_length = max_length && max_length <= POKOPIA_OSK_TEXT ? max_length : 16;
     osk->min_length = min_length <= osk->max_length ? min_length : 0;
     strncpy(osk->title, title && *title ? title : "Enter text", POKOPIA_OSK_TITLE);
-    osk->row = 1;
+    osk->number = number;
+    osk->row = number ? 0 : 1;
 }
 
 static void move(PokopiaOsk *osk, int dx, int dy)
 {
     Key keys[MAX_KEYS];
     if (dx) {
-        const unsigned count = row_keys(osk->row, keys);
+        const unsigned count = row_keys(osk->number, osk->row, keys);
         osk->key = (osk->key + count + (unsigned)dx) % count;
     }
     if (dy) {
-        const Metrics m = metrics(3840);
-        const Rect from = key_rect(&m, 3840, osk->row, osk->key);
+        const Metrics m = metrics(osk->number, 3840);
+        const Rect from = key_rect(osk->number, &m, 3840, osk->row, osk->key);
         const int center = from.x + from.w / 2;
-        osk->row = (osk->row + ROWS + (unsigned)dy) % ROWS;
-        const unsigned count = row_keys(osk->row, keys);
+        osk->row = (osk->row + row_count(osk->number) + (unsigned)dy) % row_count(osk->number);
+        const unsigned count = row_keys(osk->number, osk->row, keys);
         unsigned best = 0;
         int best_distance = 1 << 30;
         for (unsigned i = 0; i < count; ++i) {
-            const Rect r = key_rect(&m, 3840, osk->row, i);
+            const Rect r = key_rect(osk->number, &m, 3840, osk->row, i);
             const int d = r.x + r.w / 2 - center;
             if ((d < 0 ? -d : d) < best_distance) {
                 best_distance = d < 0 ? -d : d;
@@ -154,7 +173,7 @@ PokopiaOskState pokopia_osk_input(PokopiaOsk *osk, uint64_t buttons, uint64_t pr
 
     if (pressed & POKOPIA_OSK_A) {
         Key keys[MAX_KEYS];
-        row_keys(osk->row, keys);
+        row_keys(osk->number, osk->row, keys);
         const Key *key = &keys[osk->key];
         switch (key->kind) {
         case KEY_CHAR:
@@ -178,11 +197,11 @@ PokopiaOskState pokopia_osk_input(PokopiaOsk *osk, uint64_t buttons, uint64_t pr
         backspace(osk);
         *changed = true;
     }
-    if (pressed & POKOPIA_OSK_X) {
+    if ((pressed & POKOPIA_OSK_X) && !osk->number) {
         osk->shift = !osk->shift;
         *changed = true;
     }
-    if (pressed & POKOPIA_OSK_Y) {
+    if ((pressed & POKOPIA_OSK_Y) && !osk->number) {
         type_char(osk, ' ');
         *changed = true;
     }
@@ -372,7 +391,7 @@ static void button_icon(const Canvas *c, int cx, int cy, int r, char symbol)
 void pokopia_osk_draw(const PokopiaOsk *osk, uint8_t *pixels, unsigned width, unsigned top, unsigned bottom,
                       bool bgra, uint64_t now_ms)
 {
-    const Metrics m = metrics(width);
+    const Metrics m = metrics(osk->number, width);
     const float s = m.scale;
     const Color band = {38, 52, 128}, white = {255, 255, 255}, panel = {214, 217, 224}, key_bg = {247, 248, 250},
                 special_bg = {196, 200, 210}, ink = {52, 54, 64}, select = {0, 168, 255}, ok_bg = {48, 112, 232},
@@ -413,11 +432,11 @@ void pokopia_osk_draw(const PokopiaOsk *osk, uint8_t *pixels, unsigned width, un
     const Canvas kb = {pixels + (size_t)width * top * 4, width, bottom, bgra};
     fill(&kb, 0, 0, (int)width, (int)bottom, panel);
     const int radius = (int)(18 * s);
-    for (unsigned row = 0; row < ROWS; ++row) {
+    for (unsigned row = 0; row < row_count(osk->number); ++row) {
         Key keys[MAX_KEYS];
-        const unsigned count_keys = row_keys(row, keys);
+        const unsigned count_keys = row_keys(osk->number, row, keys);
         for (unsigned i = 0; i < count_keys; ++i) {
-            const Rect r = key_rect(&m, width, row, i);
+            const Rect r = key_rect(osk->number, &m, width, row, i);
             const bool selected = row == osk->row && i == osk->key;
             const bool ok_enabled = osk->length >= osk->min_length;
             Color bg = keys[i].kind == KEY_CHAR || keys[i].kind == KEY_SPACE ? key_bg : special_bg;
@@ -466,8 +485,10 @@ void pokopia_osk_draw(const PokopiaOsk *osk, uint8_t *pixels, unsigned width, un
         const char *label;
     } legend[] = {{cross ? 'x' : 'o', "Select"}, {cross ? 'o' : 'x', "Delete"}, {'t', "Shift"}, {'s', "Space"},
                   {0, "OPTIONS  OK"}, {0, "Touch pad  Cancel"}};
-    int x = m.margin;
+    int x = metrics(false, width).margin;
     for (unsigned i = 0; i < sizeof legend / sizeof legend[0]; ++i) {
+        if (osk->number && (legend[i].symbol == 't' || legend[i].symbol == 's'))
+            continue; /* no capitals or spaces in a number */
         if (legend[i].symbol) {
             button_icon(&kb, x + icon_r, legend_y, icon_r, legend[i].symbol);
             x += 2 * icon_r + (int)(16 * s);

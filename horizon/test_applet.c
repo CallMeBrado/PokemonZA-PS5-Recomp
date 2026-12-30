@@ -379,7 +379,7 @@ int main(void)
     set_domain_call(tls, common_state, 66);
     tls[1] = 13;
     tls[4] = 0x140001;
-    tls[12] = 1;
+    tls[12] = 3; /* 0 to 2 are the known modes */
     assert(hzn_applet_send_sync(&applet, tls, sizeof tls).result == 0xe801);
     assert(applet.cpu_boost_mode == 2 && tls[10] == 66);
     tls[12] = 0;

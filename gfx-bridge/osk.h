@@ -16,6 +16,7 @@ typedef struct {
     char title[POKOPIA_OSK_TITLE + 1];
     unsigned row, key;
     bool shift;
+    bool number; /* a number pad: digits only */
     /* auto-repeat of the held direction */
     int held_dx, held_dy;
     uint64_t next_repeat_ms;
@@ -31,7 +32,7 @@ enum {
 
 typedef enum { POKOPIA_OSK_OPEN, POKOPIA_OSK_DONE, POKOPIA_OSK_CANCELLED } PokopiaOskState;
 
-void pokopia_osk_init(PokopiaOsk *osk, const char *title, unsigned max_length, unsigned min_length);
+void pokopia_osk_init(PokopiaOsk *osk, const char *title, unsigned max_length, unsigned min_length, bool number);
 /* One pad sample (buttons held now, left stick, -32767..32767 with up positive).
  * Sets *changed when the picture must be redrawn. */
 PokopiaOskState pokopia_osk_input(PokopiaOsk *osk, uint64_t buttons, uint64_t previous, int lx, int ly,
