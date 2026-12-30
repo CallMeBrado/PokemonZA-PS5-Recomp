@@ -528,15 +528,18 @@ void pokopia_button_font(void *font, uint32_t size)
     uint32_t new_offsets[ZA_BUTTON_GLYPHS], used = 0;
     for (uint32_t i = 0; i < ZA_BUTTON_GLYPHS; ++i) {
         ZaButtonGlyph from = drawn[cross && i < 2 ? 1 - i : i];
+        const uint8_t width = from.data ? za_button_fonts[known].width[i] : 0;
         if (!from.data) {
             const uint32_t at = be16(offsets + 2 * i), end = be16(offsets + 2 * i + 2);
             if (at < start || end < at || end > start + room)
                 return;
             from = (ZaButtonGlyph){strings + at, (uint16_t)(end - at)};
         }
-        if (used + from.bytes > room)
+        if (used + !!width + from.bytes > room)
             return;
         new_offsets[i] = start + used;
+        if (width)
+            new_strings[used++] = width;
         memcpy(new_strings + used, from.data, from.bytes);
         used += from.bytes;
     }

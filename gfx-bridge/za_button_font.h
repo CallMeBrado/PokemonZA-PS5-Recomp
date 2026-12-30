@@ -179,10 +179,11 @@ static const ZaButtonGlyph za_button_glyphs[2][ZA_BUTTON_GLYPHS] = { /* PlayStat
         {za_glyph_view, sizeof za_glyph_view},
     },
 };
-/* The fonts: file size, position of the CharStrings INDEX (two-byte offsets), glyph of the first button. */
-static const struct { uint32_t size, index; uint16_t glyph; } za_button_fonts[] = {
-    {10308, 2354, 7},
-    {9568, 2475, 28},
+/* The fonts: file size, position of the CharStrings INDEX (two-byte offsets), glyph of the first button, and the byte
+ * that gives a button its width at the start of its outline (0: it has the font's default width). */
+static const struct { uint32_t size, index; uint16_t glyph; uint8_t width[ZA_BUTTON_GLYPHS]; } za_button_fonts[] = {
+    {10308, 2354, 7, {0, 0, 0, 232, 0, 239, 0, 0, 0, 0, 0, 0, 0, 0}},
+    {9568, 2475, 28, {0, 0, 0, 234, 0, 241, 0, 0, 0, 0, 0, 0, 0, 0}},
 };
 
 #endif
