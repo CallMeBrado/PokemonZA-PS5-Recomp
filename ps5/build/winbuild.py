@@ -261,12 +261,17 @@ def depfile_inputs(depfile):
     return paths
 
 
-def up_to_date(source, obj):
-    """The object exists and is newer than its source and, when a depfile exists, every input it lists."""
+def up_to_date(source, obj, flags):
+    """The object exists, was made with these flags (when recorded), and is newer than its source and, when a
+    depfile exists, every input it lists."""
     if not obj.exists():
         return False
     built = obj.stat().st_mtime
     if source.stat().st_mtime > built:
+        return False
+    # a new ps5/builder/VERSION, for example, only changes a -D flag
+    record = obj.with_suffix(".flags")
+    if record.exists() and record.read_text(encoding="utf-8") != "\n".join(map(str, flags)):
         return False
     depfile = obj.with_suffix(".d")
     if not depfile.exists():
@@ -323,7 +328,7 @@ class Build:
 
     def compile_all(self, units, label):
         """units: list of (source, object, flags). Skips objects newer than their source."""
-        todo = [u for u in units if not up_to_date(u[0], u[1])]
+        todo = [u for u in units if not up_to_date(*u)]
         log(f"{label}: {len(units)} units, {len(todo)} to compile, {self.jobs} jobs")
         failed = []
 
@@ -338,6 +343,7 @@ class Build:
                                     capture_output=True, text=True, errors="replace")
             if result.returncode:
                 return source, (result.stdout + result.stderr)[-3000:]
+            obj.with_suffix(".flags").write_text("\n".join(map(str, flags)), encoding="utf-8")
             os.replace(tmp, obj)
             return source, None
 
