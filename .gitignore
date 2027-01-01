@@ -72,3 +72,5 @@ ps5/ctl/*.elf
 !ps5/title/store/pic0.dds
 !/ps5/builder/main-port.sites
 !/ps5/game.json
+!/ps5/builder/source-files.txt
+!/ps5/builder/VERSION

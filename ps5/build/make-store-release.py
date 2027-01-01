@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build the RecompStore release of the Pokopia PS5 runtime: PPSA94013.zip, with no game in it.
+"""Build the runtime half of the RecompStore release: PPSA94013.zip, with no game in it.
 
-The store installs this zip; each player adds their own game package, made from their own dump
-by the Pokopia PS5 Builder ("Game package for RecompStore"), which the runtime loads at boot
-(ps5/game-api). This script needs no dump and runs on a clean checkout (GitHub Actions):
+make-store-game.py adds the game module and the shaders to it. This script needs no dump and runs on
+a clean checkout:
 
     python ps5/build/make-store-release.py --toolchain toolchain-2.zip --icon icon0.png --out dist
         [--cache cache] [--work work] [--jobs N]
@@ -117,7 +116,7 @@ def stage_source(work, toolchain, upstream_tar):
     src = work / "src"
     shutil.rmtree(src, ignore_errors=True)
     files = [l for l in (REPO / "ps5/builder/source-files.txt").read_text(encoding="utf-8").splitlines() if l]
-    files += ["ps5/title/param-store.json", "ps5/game-api/game_loader.c"]
+    files += ["ps5/title/param-store.json"]
     for rel in files:
         dest = src / rel
         dest.parent.mkdir(parents=True, exist_ok=True)

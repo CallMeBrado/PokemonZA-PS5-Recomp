@@ -13,6 +13,10 @@
 #ifndef ZA_CACHE_PATH
 #define ZA_CACHE_PATH "/data/pokemon-za/graphics-v1.cache"
 #endif
+/* Filled by playing the port and shipped with the store title, for a console that has none of its own yet. */
+#ifndef ZA_CACHE_SHIPPED
+#define ZA_CACHE_SHIPPED "/app0/port/graphics-v1.cache"
+#endif
 enum { ZA_CACHE_LIMIT = 64u * 1024 * 1024 };
 typedef struct {
     VkDevice device;
@@ -40,10 +44,10 @@ static uint64_t za_checksum(const void *data, size_t bytes)
     return h;
 }
 
-static void *za_cache_read(const VkPhysicalDeviceProperties *device, size_t *size)
+static void *za_cache_read(const char *path, const VkPhysicalDeviceProperties *device, size_t *size)
 {
     *size = 0;
-    FILE *file = fopen(ZA_CACHE_PATH, "rb");
+    FILE *file = fopen(path, "rb");
     if (!file)
         return NULL;
     uint64_t header[2];
@@ -75,7 +79,9 @@ static void za_cache_open(ZaPipelineCache *s, PokopiaVkAdapter *adapter)
     s->destroy = (PFN_vkDestroyPipelineCache)proc(s->device, "vkDestroyPipelineCache");
     if (!create || !s->get || !s->destroy)
         return;
-    void *data = za_cache_read(&adapter->properties, &s->bytes);
+    void *data = za_cache_read(ZA_CACHE_PATH, &adapter->properties, &s->bytes);
+    if (!data)
+        data = za_cache_read(ZA_CACHE_SHIPPED, &adapter->properties, &s->bytes);
     /* Leave flags zero. Vulkan synchronizes access by the compiler and
      * GetPipelineCacheData on the writer thread. */
     VkPipelineCacheCreateInfo info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,

@@ -27,7 +27,7 @@ SCRIPTS = [
     "third_party/mihawkgen/models/network.fgw", "third_party/mihawkgen/LICENSE.md", "third_party/lsfg/LICENSE", "third_party/lsfg/README.md", "ps5/title/splash/splash.qoi",
     "cpu-probe/generate.py", "loader-probe/prepare.py", "sdk-bringup/worker-site.py",
     "sdk-bringup/graphics-sites.py", "gfx-bridge/build-romfs-index.py",
-    "ps5/game-api/game_exports.cpp", "ps5/game-api/pokopia_game_api.h", "ps5/builder/VERSION",
+    "ps5/game.json", "ps5/game_profile.py", "ps5/game-api/game_exports.cpp", "ps5/game-api/pokopia_game_api.h", "ps5/builder/VERSION",
 ]
 # Made from the dump by the builder: never shipped.
 GENERATED = ("cpu-probe/generated/", "loader-probe/generated/", "gfx-bridge/generated/", "gfx-bridge/sdk-graphics.inc", "gfx-bridge/sdk-worker.inc",
@@ -41,11 +41,13 @@ def main():
     spec = importlib.util.spec_from_file_location("winbuild", REPO / "ps5/build/winbuild.py")
     winbuild = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(winbuild)
-    b = winbuild.Build(a.config, os.cpu_count() or 4)
+    b = winbuild.Build(a.config, os.cpu_count() or 4, True)   # the store runtime: the full title's sources and more
     c_sources, cpp_sources = b.runtime_sources()
+    c_sources.append(REPO / "ps5/game-api/game_loader.c")
     arch, defs, incs = b.ps5_flags()
     pinned = REPO / "upstream/switch2-recomp-0.2.0"
-    cpp_incs = ["-I", str(REPO / "gfx-bridge/nvn-layout-include"), "-I", str(pinned / "runtime/include"),
+    cpp_incs = ["-I", str(REPO / "gfx-bridge/nvn-layout-include"), "-I", str(REPO / "third_party/mihawkgen/include"),
+                "-I", str(pinned / "runtime/include"),
                 "-I", str(pinned / "runtime/src/gfx/nvn"), "-I", str(pinned / "runtime/src/gfx/nvn/third_party"),
                 "-I", str(pinned / "tools/tiling/include")]
     jobs = [(s, ["-std=gnu11"] + arch + defs + incs + ["-I", str(REPO / "ps5/compat/vkloader")]) for s in c_sources]

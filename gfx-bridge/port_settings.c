@@ -7,7 +7,7 @@
 
 PokopiaSettings pokopia_settings = {
     .fps_counter = true, .debug_info = false, .prompts = POKOPIA_PROMPTS_PLAYSTATION,
-    .confirm = POKOPIA_CONFIRM_CIRCLE, .frame_cap = 30, .upscaler = POKOPIA_UPSCALER_FSR, .sharpness = 3,
+    .confirm = POKOPIA_CONFIRM_CIRCLE, .frame_cap = 60, .upscaler = POKOPIA_UPSCALER_FSR, .sharpness = 3,
     .render_height = 1080, .anonymous_logs = true, .link_play = true, .speaker_volume = 100,
     .rumble = POKOPIA_RUMBLE_HIGH,
 };
@@ -30,7 +30,7 @@ void pokopia_settings_defaults(PokopiaSettings *settings)
 {
     *settings = (PokopiaSettings){
         .fps_counter = true, .debug_info = false, .prompts = POKOPIA_PROMPTS_PLAYSTATION,
-        .confirm = POKOPIA_CONFIRM_CIRCLE, .frame_cap = 30, .upscaler = POKOPIA_UPSCALER_FSR, .sharpness = 3,
+        .confirm = POKOPIA_CONFIRM_CIRCLE, .frame_cap = 60, .upscaler = POKOPIA_UPSCALER_FSR, .sharpness = 3,
         .render_height = 1080, .anonymous_logs = true, .link_play = true, .speaker_volume = 100,
         .rumble = POKOPIA_RUMBLE_HIGH,
     };

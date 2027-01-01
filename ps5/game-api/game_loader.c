@@ -404,14 +404,13 @@ done:
 const char *pokopia_game_exefs_dir;
 const char *pokopia_game_romfs_dir;
 
-/* The exact update 655360 files the shipped module was made from (loader-probe/prepare.py). */
+/* The exact update 393216 files the shipped module was made from (loader-probe/prepare.py). */
 static const struct {
     const char *name, *sha256;
 } exefs_files[] = {
-    { "main", "8a8ce87b4edfce88c6260da5dd80d6cafc03a761eebc842d7a3476e353a8336f" },
-    { "sdk", "7c12078e9f853f5d77f395155f7308f264fa6e93fadaeba8dca525f4483c09b2" },
-    { "subsdk0", "2e91ffc8b6f036ffd34fdb3c3dc280dec80956308e34ea866167650842c9f3be" },
-    { "rtld", "166d3b75ec5559cd241cbacf03dbf16c267a2cbfc95c33c41ba02d3a03c5616f" },
+    { "main", "2308530d73b7fea60bb845ad57d9b1f10d3ff213f89c01f73627dc8224f43ef9" },
+    { "sdk", "0449487b457490afae879c08d6a90dd28295eaaa5c55677089a46b13991afbab" },
+    { "rtld", "714ead44bbd81ccba54509399a5dca59c1a24e068b384292f6755829f1e9d523" },
 };
 
 typedef struct {
@@ -644,7 +643,7 @@ static bool exefs_file_ok(const char *name, const char *digest, int fd, size_t s
     }
     sha256_hex(&sha, hex);
     if (strcmp(hex, digest) != 0) {
-        snprintf(why, why_size, "exefs/%s is not from Pokopia 2.0.1 update 655360", name);
+        snprintf(why, why_size, "exefs/%s is not from the Switch 2 Edition, update 393216", name);
         return false;
     }
     exefs_mark_checked(name, st);
@@ -749,7 +748,7 @@ done:
  * copy exefs/ and romfs/ themselves, the update folder, or the whole dump. */
 static const char *find_dump_folder(const char *sub, const char *marker)
 {
-    static const char *const prefixes[] = { "", "655360/", "updates/655360/" };
+    static const char *const prefixes[] = { "", "393216/", "updates/393216/" };
     /* The setup screen's folder first, then the one RecompStore and FTP use. */
     static const char *const roots[] = { POKOPIA_SETUP_GAME_ROOT, POKOPIA_GAME_PACKAGE_ROOT };
     char path[600];
@@ -764,7 +763,7 @@ static const char *find_dump_folder(const char *sub, const char *marker)
             }
         }
     }
-    /* One folder deeper: a dump copied in under its own name (game/<name>/updates/655360). */
+    /* One folder deeper: a dump copied in under its own name (game/<name>/updates/393216). */
     DIR *root = opendir(POKOPIA_GAME_PACKAGE_ROOT);
     const char *found = NULL;
     if (root) {
@@ -772,7 +771,7 @@ static const char *find_dump_folder(const char *sub, const char *marker)
         while (!found && (entry = readdir(root)) != NULL) {
             if (entry->d_name[0] == '.')
                 continue;
-            snprintf(path, sizeof path, "%s/%s/updates/655360/%s/%s", POKOPIA_GAME_PACKAGE_ROOT, entry->d_name, sub,
+            snprintf(path, sizeof path, "%s/%s/updates/393216/%s/%s", POKOPIA_GAME_PACKAGE_ROOT, entry->d_name, sub,
                      marker);
             if (access(path, R_OK) == 0) {
                 path[strlen(path) - strlen(marker) - 1] = '\0';
@@ -860,10 +859,10 @@ bool pokopia_game_boot(FILE *log)
     const char *exefs = have_port ? find_dump_folder("exefs", "main") : NULL;
     const char *romfs = have_port ? find_dump_folder("romfs", "arc/data.trpfs") : NULL;
     if (have_port && log)
-        fprintf(log, "Pokopia: your exefs: %s, romfs: %s\n", exefs ? exefs : "not found", romfs ? romfs : "not found");
+        fprintf(log, "Z-A: your exefs: %s, romfs: %s\n", exefs ? exefs : "not found", romfs ? romfs : "not found");
     bool dump_ok = exefs && romfs;
     if (dump_ok && !(dump_ok = exefs_verify(exefs, error, sizeof error)) && log)
-        fprintf(log, "Pokopia: your exefs can't be used: %s\n", error);
+        fprintf(log, "Z-A: your exefs can't be used: %s\n", error);
     if (dump_ok) {
         if (pokopia_game_load(port, error, sizeof error)) {
             pokopia_game_dir = POKOPIA_PORT_DIR;
@@ -871,10 +870,10 @@ bool pokopia_game_boot(FILE *log)
             pokopia_game_romfs_dir = romfs;
             loaded = true;
             if (log)
-                fprintf(log, "Pokopia: shipped game module (game %s, API %u) loaded at %#" PRIxPTR "\n",
+                fprintf(log, "Z-A: shipped game module (game %s, API %u) loaded at %#" PRIxPTR "\n",
                         pokopia_game->game_version, pokopia_game->api_version, pokopia_game_base);
         } else if (log) {
-            fprintf(log, "Pokopia: shipped game module skipped: %s\n", error);
+            fprintf(log, "Z-A: shipped game module skipped: %s\n", error);
         }
     }
     for (size_t i = 0; i < count && !loaded; ++i) {
@@ -885,10 +884,10 @@ bool pokopia_game_boot(FILE *log)
             pokopia_game_dir = directory;
             loaded = true;
             if (log)
-                fprintf(log, "Pokopia: game package %s (game %s, API %u) loaded at %#" PRIxPTR "\n", names[i],
+                fprintf(log, "Z-A: game package %s (game %s, API %u) loaded at %#" PRIxPTR "\n", names[i],
                         pokopia_game->game_version, pokopia_game->api_version, pokopia_game_base);
         } else if (log) {
-            fprintf(log, "Pokopia: game package %s skipped: %s\n", names[i], error);
+            fprintf(log, "Z-A: game package %s skipped: %s\n", names[i], error);
         }
     }
     for (size_t i = 0; i < count; ++i)
@@ -899,17 +898,16 @@ bool pokopia_game_boot(FILE *log)
     char message[700];
     if (have_port && count == 0)
         snprintf(message, sizeof message,
-                 "Pokopia: your game files are not set up (%s).\nAdd your Pokopia 2.0.1 dump's update 655360 exefs and "
-                 "romfs folders in RecompStore > Pokopia > Your game files, or copy both by FTP into "
+                 "Pokemon Legends: Z-A: your game files are not set up (%s).\nAdd the exefs and romfs folders of your Switch 2 "
+                 "Edition dump (update 393216) in the setup screen, or copy both by FTP into "
                  "/data/homebrew/PPSA94013/game.",
                  !exefs && !romfs ? "no exefs or romfs" : !exefs ? "no exefs" : !romfs ? "no romfs" : error);
     else if (count == 0)
         snprintf(message, sizeof message,
-                 "Pokopia: your game files are not set up.\nBuild the game package with the Pokopia PS5 Builder "
-                 "(game API %u), then add it in RecompStore under Pokopia > Your game files.",
+                 "Pokemon Legends: Z-A: this title is incomplete (no game module for API %u).\nInstall it again from RecompStore.",
                  POKOPIA_GAME_API_VERSION);
     else
-        snprintf(message, sizeof message, "Pokopia: your game package could not be used.\n%s", error);
+        snprintf(message, sizeof message, "Pokemon Legends: Z-A: your game package could not be used.\n%s", error);
     if (log) {
         fprintf(log, "%s\n", message);
         fflush(log);

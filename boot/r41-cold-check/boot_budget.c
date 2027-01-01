@@ -764,7 +764,7 @@ void nx_catch_call(Ctx *cpu, void (*body)(Ctx *, uint64_t))
     restore_catch_depth(depth);
 }
 
-#if defined(__PROSPERO__) && defined(POKOPIA_GFX) && !defined(POKOPIA_GAME_MODULE)
+#if defined(__PROSPERO__) && defined(POKOPIA_GFX)
 #include "za_fiber.inc"
 #endif
 

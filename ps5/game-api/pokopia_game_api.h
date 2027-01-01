@@ -29,7 +29,8 @@
 extern "C" {
 #endif
 
-#define POKOPIA_GAME_API_VERSION 3u /* 2: Z-A (no subsdk0; SDK addresses by export name); 3: render size, button font */
+#define POKOPIA_GAME_API_VERSION 4u /* 2: Z-A (no subsdk0; SDK addresses by export name); 3: render size, button font;
+                                       * 4: fiber switch */
 #define POKOPIA_GAME_EXPORTS_SYMBOL "pokopia_game_exports"
 
 /* What the game module imports from the runtime (name, then nothing else: the
@@ -38,6 +39,7 @@ extern "C" {
     X(guest_svc) X(guest_mrs) X(guest_trap) X(call_indirect) X(host_import) \
     X(nx_catch_call) X(nx_hook_entry) X(nx_site_inline) X(nx_site_midhook) X(stx_diag) \
     X(pokopia_frame_limit_bits) X(pokopia_render_base_size) X(pokopia_render_3d_size) X(pokopia_button_font) \
+    X(pokopia_fiber_switch) \
     X(memcpy) X(memset) X(__cxa_guard_acquire) X(__cxa_guard_release) \
     X(strcmp) X(inflate_fast) /* native inflate (ps5/build/native-inflate.h): zlib from the RADV archive */
 
@@ -69,7 +71,7 @@ typedef struct {
 typedef struct {
     uint32_t api_version;
     uint32_t size; /* sizeof(PokopiaGameExports) the module was built with */
-    const char *game_version; /* e.g. "2.0.1 (655360)" */
+    const char *game_version; /* e.g. "393216 (Switch 2 Edition)" */
 
     /* Recompiled guest modules (nxrecomp descriptors and their ABI tags). module_subsdk0 is NULL for a game
      * without one (Z-A). */
@@ -117,15 +119,15 @@ extern const PokopiaGameExports *pokopia_game;
 /* Folder with the game package's modules/, shaders/ and optional romfs/ (runtime side). */
 extern const char *pokopia_game_dir;
 
-/* The port's own files in a store title (pokopia-game.elf, shaders/). Not in a full title: the runtime then
+/* The port's own files in a store title (za-game.elf, shaders/, graphics-v1.cache). Not in a full title: the runtime then
  * falls back to the game folder's shaders/. */
 #define POKOPIA_PORT_DIR "/app0/port"
 
 #ifdef POKOPIA_GAME_MODULE
 /* Where the store's folder setup puts game packages: one folder per package,
- * each with pokopia-game.elf, modules/, shaders/ and optionally romfs/. */
+ * each with za-game.elf, modules/, shaders/ and optionally romfs/. */
 #define POKOPIA_GAME_PACKAGE_ROOT "/app0/game"
-#define POKOPIA_GAME_MODULE_FILE "pokopia-game.elf"
+#define POKOPIA_GAME_MODULE_FILE "za-game.elf"
 #include <stdbool.h>
 #include <stdio.h>
 /* Pick the newest package in POKOPIA_GAME_PACKAGE_ROOT that loads and matches this
@@ -139,7 +141,7 @@ bool pokopia_game_boot(FILE *log);
 /* Written when an upload of the game files finishes and removed when one starts: the setup folder is used only
  * with it, so a cut upload never hides the files in /app0/game. */
 #define POKOPIA_SETUP_GAME_COMPLETE POKOPIA_SETUP_GAME_ROOT "/.complete"
-/* The setup screen's check: exefs and romfs found (in either place), and ok when the exefs is the 2.0.1 build;
+/* The setup screen's check: exefs and romfs found (in either place), and ok when the exefs is the supported build;
  * why says what is wrong (empty when ok). */
 bool pokopia_game_dump_check(bool *exefs, bool *romfs, char *why, size_t why_size);
 /* Load a game module ELF (ET_DYN) into direct memory, bind its imports to the

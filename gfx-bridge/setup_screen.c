@@ -13,9 +13,9 @@
 #include "../horizon/save_store.h"
 #include "../ps5/game-api/pokopia_game_api.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -53,34 +53,33 @@ static struct {
     volatile unsigned generation;
 } files;
 
+static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER; /* the TV loop and the web page both check */
+
 static void check_files(void)
 {
     bool exefs = false, romfs = false;
     char why[200];
+    pthread_mutex_lock(&files_lock);
     const bool ok = pokopia_game_dump_check(&exefs, &romfs, why, sizeof why);
     files.exefs = exefs;
     files.romfs = romfs;
     files.ok = ok;
     snprintf(files.why, sizeof files.why, "%s", ok ? "" : why);
     ++files.generation;
+    pthread_mutex_unlock(&files_lock);
 }
 
 static void web_check(void *opaque, bool *exefs, bool *romfs, bool *ok, char *why, unsigned why_size)
 {
     (void)opaque;
+    check_files(); /* fresh: the page asks right after an upload ends */
     *exefs = files.exefs;
     *romfs = files.romfs;
     *ok = files.ok;
     snprintf(why, why_size, "%s", files.why);
 }
 
-/* --- save import: the staged G00 / S00 / B00 replace the save, which is backed up first ---------------------- */
-
-static bool is_dir(const char *path)
-{
-    struct stat info;
-    return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
-}
+/* --- save import: the staged main replaces the save, which is backed up first ------------------------------- */
 
 static bool copy_file(const char *from, const char *to)
 {
@@ -102,98 +101,36 @@ static bool copy_file(const char *from, const char *to)
     return fclose(out) == 0 && ok;
 }
 
-/* Copies the tree at from into to (made), files 0666 and folders 0777 so FTP apps can reach them too. */
-static bool copy_tree(const char *from, const char *to, int depth)
-{
-    if (depth > 8)
-        return false;
-    mkdir(to, 0777);
-    chmod(to, 0777);
-    DIR *dir = opendir(from);
-    if (!dir)
-        return false;
-    bool ok = true;
-    struct dirent *entry;
-    while (ok && (entry = readdir(dir))) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
-            continue;
-        char a[600], b[600];
-        snprintf(a, sizeof a, "%s/%s", from, entry->d_name);
-        snprintf(b, sizeof b, "%s/%s", to, entry->d_name);
-        if (is_dir(a)) {
-            ok = copy_tree(a, b, depth + 1);
-        } else {
-            ok = copy_file(a, b);
-            chmod(b, 0666);
-        }
-    }
-    closedir(dir);
-    return ok;
-}
-
-static void remove_tree(const char *path, int depth)
-{
-    if (depth > 8)
-        return;
-    DIR *dir = opendir(path);
-    if (dir) {
-        struct dirent *entry;
-        while ((entry = readdir(dir))) {
-            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
-                continue;
-            char child[600];
-            snprintf(child, sizeof child, "%s/%s", path, entry->d_name);
-            if (is_dir(child))
-                remove_tree(child, depth + 1);
-            else
-                remove(child);
-        }
-        closedir(dir);
-    }
-    rmdir(path);
-}
-
 static const char *web_apply_save(void *opaque)
 {
     (void)opaque;
-    static const char *const parts[] = { "G00", "S00", "B00" };
-    char staged[600];
-    snprintf(staged, sizeof staged, SAVE_STAGE "/G00/CMNDAT.BIN");
     struct stat info;
-    if (stat(staged, &info))
-        return "That save has no G00/CMNDAT.BIN. Choose the folder that holds G00, S00 and B00.";
+    if (stat(SAVE_STAGE "/main", &info) || info.st_size < 1 << 20 || info.st_size > 64 << 20)
+        return "That is not a Pokemon Legends: Z-A save. Choose the file named main.";
     if (hzn_save_ensure_account(SAVE_ROOT, HZN_OFFLINE_UID_WORD0, HZN_OFFLINE_UID_WORD1))
         return "The PS5's save folder could not be prepared.";
-    char account[HZN_SAVE_PATH_MAX];
+    char account[HZN_SAVE_PATH_MAX], current[HZN_SAVE_PATH_MAX + 16], fresh[HZN_SAVE_PATH_MAX + 16];
     if (hzn_save_open_account(SAVE_ROOT, HZN_OFFLINE_UID_WORD0, HZN_OFFLINE_UID_WORD1, account))
         return "The PS5's save folder could not be opened.";
-    /* back up the current save */
-    char backup[300];
-    snprintf(backup, sizeof backup, SAVE_BACKUPS "/%" PRId64, (int64_t)time(NULL));
-    mkdir(SAVE_BACKUPS, 0777);
-    for (size_t i = 0; i < 3; ++i) {
-        char from[600], to[600];
-        snprintf(from, sizeof from, "%s/%s", account, parts[i]);
-        snprintf(to, sizeof to, "%s/%s", backup, parts[i]);
-        if (is_dir(from)) {
-            mkdir(backup, 0777);
-            if (!copy_tree(from, to, 0))
-                return "The current save could not be backed up, so nothing was changed.";
-        }
+    snprintf(current, sizeof current, "%s/main", account);
+    snprintf(fresh, sizeof fresh, "%s/main.import", account);
+    if (stat(current, &info) == 0) {
+        char backup[300];
+        snprintf(backup, sizeof backup, SAVE_BACKUPS "/%" PRId64, (int64_t)time(NULL));
+        mkdir(SAVE_BACKUPS, 0777);
+        mkdir(backup, 0777);
+        strncat(backup, "/main", sizeof backup - strlen(backup) - 1);
+        if (!copy_file(current, backup))
+            return "The current save could not be backed up, so nothing was changed.";
+        chmod(backup, 0666);
     }
-    /* put the new one in place */
-    for (size_t i = 0; i < 3; ++i) {
-        char from[600], to[600];
-        snprintf(from, sizeof from, SAVE_STAGE "/%s", parts[i]);
-        snprintf(to, sizeof to, "%s/%s", account, parts[i]);
-        if (!is_dir(from))
-            continue;
-        remove_tree(to, 0);
-        if (!copy_tree(from, to, 0))
-            return "The save could not be copied in. Your old save is in /data/pokemon-za/save-backups.";
+    /* copied beside the old save first: a full disk leaves that one as it is */
+    if (!copy_file(SAVE_STAGE "/main", fresh) || rename(fresh, current)) {
+        remove(fresh);
+        return "The save could not be copied in, so nothing was changed.";
     }
-    remove_tree(SAVE_STAGE, 0);
-    mkdir(SAVE_STAGE, 0777);
+    chmod(current, 0666);
+    remove(SAVE_STAGE "/main");
     note("save imported (old save backed up)");
     return NULL;
 }

@@ -1721,7 +1721,7 @@ bool pokopia_vk_open(PokopiaVkAdapter *adapter, FILE *log)
 #endif
     const VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "Pokopia PS4",
+        .pApplicationName = "Pokemon Legends Z-A PS5",
         .apiVersion = VK_API_VERSION_1_3,
     };
 #if defined(__PROSPERO__)

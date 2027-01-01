@@ -7,12 +7,13 @@ Runs on a PC that has a built game package (the builder's PokopiaGamePackage/<id
 folder), never on GitHub Actions: the game module is made from a dump.
 
     python ps5/build/make-store-game.py --runtime dist/PPSA94013.zip
-        --package <PokopiaGamePackage>/<id> --list ps5/builder/shader_order.txt [--list more.txt]
-        --version 1.2.0 --out dist
+        --package <PokopiaGamePackage>/<id> [--list keys.txt] [--cache graphics-v1.cache]
+        --version 1.0.0 --out dist
 
 --runtime is make-store-release.py's runtime-only zip. The output, PPSA94013-<version>.zip, adds
-PPSA94013/port/: pokopia-game.elf (the translated game code) and shaders/ (shaders.spvpack and
-results.tsv with only the listed shaders, copied as they are from the package's full pack).
+PPSA94013/port/: za-game.elf (the translated game code), shaders/ (shaders.spvpack and results.tsv: the
+package's full pack, or only the listed shaders) and, with --cache, graphics-v1.cache (the pipelines a
+PS5 compiled from those shaders while playing, so a new console stutters less).
 
 The guard refuses game assets: no romfs, no NSOs or module images, nothing in game/, and only the
 listed port/ files. Upload the zip to the version's GitHub release by hand; RecompStore picks it up
@@ -26,7 +27,7 @@ import zipfile
 from pathlib import Path
 
 TITLE_ID = "PPSA94013"
-PORT_FILES = {"port/pokopia-game.elf", "port/shaders/shaders.spvpack", "port/shaders/results.tsv"}
+PORT_FILES = {"port/za-game.elf", "port/shaders/shaders.spvpack", "port/shaders/results.tsv", "port/graphics-v1.cache"}
 KEY = re.compile(r"^[0-9a-f]{16}$")
 
 
@@ -93,9 +94,9 @@ def check_module(path):
     data = path.read_bytes()
     problems = []
     if data[:4] != b"\x7fELF" or int.from_bytes(data[16:18], "little") != 3:
-        problems.append("pokopia-game.elf is not an ELF shared object")
+        problems.append("za-game.elf is not an ELF shared object")
     if b"pokopia_game_exports" not in data:
-        problems.append("pokopia-game.elf does not export pokopia_game_exports")
+        problems.append("za-game.elf does not export pokopia_game_exports")
     return problems
 
 
@@ -128,20 +129,28 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runtime", required=True, type=Path, help="make-store-release.py's PPSA94013.zip")
     ap.add_argument("--package", required=True, type=Path,
-                    help="a built game package folder with pokopia-game.elf and shaders/ (the full pack)")
-    ap.add_argument("--list", required=True, action="append", help="shader keys to ship (repeatable)")
+                    help="a built game package folder with za-game.elf and shaders/ (the full pack)")
+    ap.add_argument("--list", action="append", help="shader keys to ship (repeatable; default: all)")
+    ap.add_argument("--cache", type=Path, help="graphics-v1.cache of a PS5 that played this version")
     ap.add_argument("--version", required=True)
     ap.add_argument("--out", required=True, type=Path)
     a = ap.parse_args()
 
-    module = a.package / "pokopia-game.elf"
+    module = a.package / "za-game.elf"
     problems = check_module(module)
     if problems:
         raise SystemExit("\n".join(problems))
     work = a.out / "store-game-work"
-    keys = read_list(a.list)
+    if a.list:
+        keys = read_list(a.list)
+    else:
+        with open(a.package / "shaders/results.tsv", encoding="utf-8") as f:
+            f.readline()
+            keys = [line.split("\t", 1)[0] for line in f]
     kept, missing, pack_bytes = subset_shaders(a.package / "shaders", keys, work / "shaders")
     log(f"shaders: {kept} of {len(keys)} listed, {pack_bytes >> 20} MB")
+    if missing and not a.list:
+        raise SystemExit(f"{len(missing)} shaders of the pack are not translated")
     for key in missing[:20]:
         log(f"  not in the package's pack: {key}")
 
@@ -153,11 +162,13 @@ def main():
             if info.filename.startswith(f"{TITLE_ID}/port"):
                 continue
             z.writestr(info, runtime.read(info))
-        z.write(module, f"{TITLE_ID}/port/pokopia-game.elf")
+        z.write(module, f"{TITLE_ID}/port/za-game.elf")
         # Already compressed per shader: stored, so the runtime's offsets stay simple to check.
         z.write(work / "shaders/shaders.spvpack", f"{TITLE_ID}/port/shaders/shaders.spvpack",
                 compress_type=zipfile.ZIP_STORED)
         z.write(work / "shaders/results.tsv", f"{TITLE_ID}/port/shaders/results.tsv")
+        if a.cache:
+            z.write(a.cache, f"{TITLE_ID}/port/graphics-v1.cache")
     with zipfile.ZipFile(tmp) as z:
         guard(z)
     os.replace(tmp, archive)

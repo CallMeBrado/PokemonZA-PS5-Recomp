@@ -376,7 +376,8 @@ class Build:
 
     def ps5_flags(self):
         c = self.cfg
-        arch = ["-march=znver2", "-O2", "-fPIC", "-funwind-tables", "-ffunction-sections", "-fdata-sections"]
+        arch = ["-march=znver2", "-O2", "-fPIC", "-funwind-tables", "-ffunction-sections", "-fdata-sections",
+                f"-fmacro-prefix-map={REPO}{os.sep}="]  # no build folder in __FILE__
         defs = ["-D__ORBIS__", "-D__PROSPERO__", "-D_BSD_SOURCE=1", "-D_XOPEN_SOURCE=700", "-DPOKOPIA_GUEST_PROBE",
                 "-DPOKOPIA_LOADER_PROBE", "-DPOKOPIA_BOOT_PROBE", "-DPOKOPIA_BOOT_GAME", "-DPOKOPIA_GFX",
                 "-DPOKOPIA_AUDIO_OUT", "-DPOKOPIA_HWOPUS", "-DPOKOPIA_GAME_BOOT=65",
@@ -600,13 +601,13 @@ class Build:
         self.compile_all(units, "game module glue")
         exports_map = obj / "exports.map"
         exports_map.write_text("{ global: pokopia_game_exports; local: *; };\n", encoding="utf-8")
-        elf = self.work / "pokopia-game.elf"
+        elf = self.work / "za-game.elf"
         game_libs = [self.work / f"libpokopia-{n}-ps5.a" for n in self.cfg["lift"]]
         # Each segment gets its own page protection in game_loader.c, hence
         # separate-loadable-segments; only pokopia_game_exports is exported.
         args = (["-m", "elf_x86_64", "-shared", "-Bsymbolic", "--hash-style=both", "-z", "max-page-size=0x4000",
                  "-z", "separate-loadable-segments", "-z", "now", "-z", "noexecstack", "--gc-sections",
-                 "--version-script", str(exports_map), "-u", "pokopia_game_exports", "-o", str(elf)]
+                 "--wrap=f_7500143a74", "--version-script", str(exports_map), "-u", "pokopia_game_exports", "-o", str(elf)]
                 + [str(u[1]) for u in units] + ["--start-group"] + [str(l) for l in game_libs] + ["--end-group"])
         rsp = self.work / "game-module.rsp"
         rsp.write_text("\n".join('"' + a.replace("\\", "/") + '"' for a in args), encoding="utf-8")
@@ -621,7 +622,7 @@ class Build:
         folder = root / package_id
         (folder / "modules").mkdir(parents=True)
         (folder / "shaders").mkdir()
-        shutil.copy2(elf, folder / "pokopia-game.elf")
+        shutil.copy2(elf, folder / "za-game.elf")
         for module in c["modules"]:
             shutil.copy2(c["modules_dir"] / f"{module}.bin", folder / "modules" / f"{module}.bin")
         for name in ("shaders.spvpack", "results.tsv"):

@@ -213,11 +213,9 @@ static bool safe_path(const char *kind, const char *path)
                 return false;
         return true;
     }
-    const bool game = !strcmp(kind, "game");
-    if (!game && strcmp(kind, "save"))
-        return false;
-    if (game ? strncmp(path, "exefs/", 6) && strncmp(path, "romfs/", 6)
-             : strncmp(path, "G00/", 4) && strncmp(path, "S00/", 4) && strncmp(path, "B00/", 4))
+    if (!strcmp(kind, "save")) /* Z-A keeps its save in one file */
+        return !strcmp(path, "main");
+    if (strcmp(kind, "game") || (strncmp(path, "exefs/", 6) && strncmp(path, "romfs/", 6)))
         return false;
     if (strlen(path) > 400)
         return false;

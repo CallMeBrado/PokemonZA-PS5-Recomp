@@ -14,7 +14,7 @@
 #include "../../loader-probe/generated/process.inc"
 
 #ifndef POKOPIA_GAME_VERSION
-#define POKOPIA_GAME_VERSION "Switch 2 Edition (393216)"
+#define POKOPIA_GAME_VERSION "393216 (Switch 2 Edition)" /* Port settings shows the first word */
 #endif
 
 extern "C" {
@@ -90,6 +90,14 @@ extern "C" __attribute__((visibility("default"))) const PokopiaGameExports pokop
     .romfs_files = romfs_files,
     .romfs_file_count = ROMFS_FILE_COUNT,
 };
+
+#ifdef POKOPIA_GAME_MODULE
+/* The SDK's fiber switch: its callers reach this (--wrap in winbuild.py), and the runtime pairs the lifted switch
+ * with one of the native stacks (boot/r41-cold-check/za_fiber.inc). */
+extern "C" void __real_f_7500143a74(Ctx *);
+extern "C" void pokopia_fiber_switch(Ctx *, void (*)(Ctx *));
+extern "C" void __wrap_f_7500143a74(Ctx *cpu) { pokopia_fiber_switch(cpu, __real_f_7500143a74); }
+#endif
 
 #ifndef POKOPIA_GAME_MODULE
 /* Static build: the eboot links the game in, so the runtime reads it directly. */

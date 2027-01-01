@@ -62,7 +62,7 @@ static void gallery_export(const char *path)
         if (id >= 0) {
             ExportParam param;
             memset(&param, 0, sizeof param);
-            strcpy(param.title, "Pokopia");
+            strcpy(param.title, "Pokemon Legends Z-A");
             strcpy(param.content_type, "image/jpeg");
             result = sceContentExportFromFile(id, &param, path, exported, sizeof exported - 1);
             sceContentExportFinish(id);
@@ -225,7 +225,7 @@ static void save_picture(HznNgc *s, HznGuestBuffer image, const struct tm *when)
         const size_t bytes = pokopia_jpeg_encode(rgb, width, height, 92, jpeg, jpeg_capacity);
         mkdir("/data/pokemon-za/screenshots", 0777);
         char path[96];
-        snprintf(path, sizeof path, "/data/pokemon-za/screenshots/pokopia-%04d%02d%02d-%02d%02d%02d.jpg",
+        snprintf(path, sizeof path, "/data/pokemon-za/screenshots/za-%04d%02d%02d-%02d%02d%02d.jpg",
                  when->tm_year + 1900, when->tm_mon + 1, when->tm_mday, when->tm_hour, when->tm_min, when->tm_sec);
         FILE *file = bytes ? fopen(path, "wb") : NULL;
         if (file) {

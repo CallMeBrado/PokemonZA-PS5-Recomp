@@ -13,6 +13,4 @@ if [ -f "$notes" ]; then
     cat "$notes"
     echo
 fi
-echo "_Needs your own dump of Pokopia ${game:-2.0.1} (update 655360); no game files are included. Install"
-echo "\"Pokopia (PS5)\" from RecompStore and add your dump's exefs and romfs, or build the whole title"
-echo "yourself with PokopiaPS5Builder-${version}.exe._"
+echo "_Needs your own dump of Pokemon Legends: Z-A, Nintendo Switch 2 Edition, update 393216; no game files are included._"

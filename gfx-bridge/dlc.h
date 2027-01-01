@@ -13,8 +13,8 @@
 
 #define POKOPIA_DLC_DROP "/data/pokemon-za/dlc"
 #define POKOPIA_DLC_STORE "/data/pokemon-za/aoc"
-/* The game's add-on ids: its program id + 0x1000 + index (index 1: Bubbly Basin). */
-#define POKOPIA_AOC_BASE_ID UINT64_C(0x0400A3A01EE4D000)
+/* The game's add-on ids: its program id + 0x1000 + index (index 1: Mega Dimension). */
+#define POKOPIA_AOC_BASE_ID UINT64_C(0x0100F43008C45000)
 
 enum { POKOPIA_DLC_MAX = 16 };
 

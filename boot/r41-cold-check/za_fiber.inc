@@ -131,11 +131,8 @@ static void za_start_fiber(void)
     guest_trap("fiber entry returned without switching", cpu->x[30]);
 }
 
-/* The SDK module is in the same link as the runtime in a folder build.
- * Its PLT wrapper calls DispatchFiberContext from a separate translation unit. */
-extern void __real_f_7500143a74(Ctx *cpu);
-
-void __wrap_f_7500143a74(Ctx *cpu)
+/* lifted: the SDK's recompiled switch, which changes the guest registers. */
+void pokopia_fiber_switch(Ctx *cpu, void (*lifted)(Ctx *))
 {
     const uint64_t from = cpu->x[0], to = cpu->x[1];
     const uint64_t sp = cpu->x[31], lr = cpu->x[30];
@@ -156,7 +153,7 @@ void __wrap_f_7500143a74(Ctx *cpu)
     here->lr = lr;
     here->count = guest_catch_count;
     memcpy(here->catches, guest_catches, here->count * sizeof(GuestCatch *));
-    __real_f_7500143a74(cpu);
+    lifted(cpu);
     static atomic_uint logged;
     if (atomic_fetch_add_explicit(&logged, 1, memory_order_relaxed) < 18 && za_fiber_log) {
         fprintf(za_fiber_log, "Fiber cpu=%p %#" PRIx64 " -> %#" PRIx64 " lr=%#" PRIx64 " -> %#" PRIx64
@@ -202,3 +199,10 @@ void __wrap_f_7500143a74(Ctx *cpu)
     za_swap_stack(&here->host, target->host);
     za_arrive();
 }
+
+#ifndef POKOPIA_GAME_MODULE
+/* The SDK module is in the same link as the runtime in a folder build. Its PLT wrapper calls DispatchFiberContext
+ * from a separate translation unit. A game module has its own wrapper (ps5/game-api/game_exports.cpp). */
+extern void __real_f_7500143a74(Ctx *cpu);
+void __wrap_f_7500143a74(Ctx *cpu) { pokopia_fiber_switch(cpu, __real_f_7500143a74); }
+#endif
