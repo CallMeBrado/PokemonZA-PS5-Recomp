@@ -329,6 +329,11 @@ static unsigned prompt_seen_seq;
 static uint64_t prompt_since_ms, prompt_previous;
 static char prompt_message[sizeof pokopia_save_message];
 static atomic_bool prompt_dirty;
+/* Or whether to copy an emulator's save, at a start without a save: as soon as the game reads the pad, before it asks for
+ * the language (a first start has no title screen until then). */
+static bool prompt_import;
+static HznFoundSave prompt_import_save;
+static atomic_bool title_seen;
 
 /* Called with pad_mutex held, on the pad as the guest would see it. */
 static bool save_prompt_pad(HznHidPad *pad, uint64_t now_ms)
@@ -341,6 +346,7 @@ static bool save_prompt_pad(HznHidPad *pad, uint64_t now_ms)
         if (prompt_request > 0) {
             memcpy(prompt_message, pokopia_save_message, sizeof prompt_message);
             prompt_message[sizeof prompt_message - 1] = '\0';
+            prompt_import = false;
             prompt_open = true;
             prompt_armed = false;
             prompt_choice = 1;
@@ -348,6 +354,20 @@ static bool save_prompt_pad(HznHidPad *pad, uint64_t now_ms)
             atomic_store_explicit(&prompt_dirty, true, memory_order_release);
             fprintf(probe_log, "Save request %ld: asking the player\n", prompt_request);
         }
+    }
+    if (!prompt_open && !menu_open && !menu_release_wait && !atomic_load_explicit(&osk_active, memory_order_acquire) &&
+        hzn_save_import_offer(&prompt_import_save)) {
+        char when[32];
+        hzn_save_import_when(&prompt_import_save, when, sizeof when);
+        snprintf(prompt_message, sizeof prompt_message,
+                 "Found your Pokemon Legends: Z-A save from %s, played %s. Copy it here and carry on? The game restarts, "
+                 "and the emulator's save is not changed.", prompt_import_save.from, when);
+        prompt_import = prompt_open = true;
+        prompt_armed = false;
+        prompt_choice = 0;
+        prompt_since_ms = now_ms;
+        atomic_store_explicit(&prompt_dirty, true, memory_order_release);
+        fprintf(probe_log, "Save import: asking the player (%s)\n", prompt_import_save.from);
     }
     if (!prompt_open)
         return false;
@@ -370,8 +390,24 @@ static bool save_prompt_pad(HznHidPad *pad, uint64_t now_ms)
         if (answer >= 0) {
             prompt_open = false;
             menu_release_wait = true; /* the game sees nothing until these buttons are let go */
-            pokopia_save_request_answer(prompt_request, answer);
-            fprintf(probe_log, "Save request %ld: the player said %s\n", prompt_request, answer ? "yes" : "no");
+            if (prompt_import) {
+                char why[160] = "";
+                bool restarting = false;
+                if (!answer)
+                    hzn_save_import_decline();
+                else if (hzn_save_import_request(account_save_root, &prompt_import_save, why, sizeof why))
+                    restarting = pokopia_setup_relaunch();
+                fprintf(probe_log, "Save import: the player said %s%s%s\n", answer ? "yes" : "no", *why ? "; " : "", why);
+                if (answer) {
+                    snprintf(pokopia_notice_text, sizeof pokopia_notice_text, "%s",
+                             *why ? why : restarting ? "Restarting with your save..."
+                                                     : "Close the game and start it again to use your save.");
+                    __atomic_add_fetch(&pokopia_notice_seq, 1, __ATOMIC_RELEASE);
+                }
+            } else {
+                pokopia_save_request_answer(prompt_request, answer);
+                fprintf(probe_log, "Save request %ld: the player said %s\n", prompt_request, answer ? "yes" : "no");
+            }
             atomic_store_explicit(&prompt_dirty, true, memory_order_release);
         }
     }
@@ -5151,6 +5187,9 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
                      "Your save looks damaged. Port settings > System > Save backups can go back.");
             __atomic_add_fetch(&pokopia_notice_seq, 1, __ATOMIC_RELEASE);
         }
+        if (atomic_load_explicit(&title_seen, memory_order_acquire) &&
+            hzn_save_import_result(pokopia_notice_text, sizeof pokopia_notice_text))
+            __atomic_add_fetch(&pokopia_notice_seq, 1, __ATOMIC_RELEASE);
 #endif
         const unsigned seq = __atomic_load_n(&pokopia_notice_seq, __ATOMIC_ACQUIRE);
         const uint64_t now_ms = stat_now_ns() / 1000000u;
@@ -5180,6 +5219,7 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
         pthread_mutex_lock(&pad_mutex);
         const bool open = prompt_open;
         const int choice = prompt_choice;
+        const bool import = prompt_import;
         char message[sizeof prompt_message];
         memcpy(message, prompt_message, sizeof message);
         pthread_mutex_unlock(&pad_mutex);
@@ -5189,8 +5229,13 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
         const uint32_t prompt_h = prompt_w * 600 / 1400;
         if (open && pokopia_live_present_prompt_pixels(&live_output, prompt_w, prompt_h, &prompt_pixels, &prompt_bgra) ==
                         VK_SUCCESS) {
-            pokopia_save_prompt_draw(message, choice, pokopia_settings.confirm == POKOPIA_CONFIRM_CROSS, prompt_pixels,
-                                     prompt_w, prompt_h, prompt_bgra);
+            if (import)
+                pokopia_question_draw("Copy your emulator save?", message, "Yes", "No", choice,
+                                      pokopia_settings.confirm == POKOPIA_CONFIRM_CROSS, prompt_pixels, prompt_w, prompt_h,
+                                      prompt_bgra);
+            else
+                pokopia_save_prompt_draw(message, choice, pokopia_settings.confirm == POKOPIA_CONFIRM_CROSS, prompt_pixels,
+                                         prompt_w, prompt_h, prompt_bgra);
             pokopia_live_present_prompt_flush(&live_output);
             live_output.prompt_visible = true;
         } else {
@@ -5198,17 +5243,14 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
         }
     }
     {
-        /* R96: "PlayStation Edition" under the logo while the title screen's logo
-         * texture is being drawn, fading in and out (FSR output path). */
+        /* The title screen's logo is being drawn: a notice on a copied save can show. */
         extern volatile int pokopia_title_drawn;
         const bool title = pokopia_title_drawn != 0;
         pokopia_title_drawn = 0;
-        float alpha = live_output.banner_alpha + (title ? 0.1f : -0.2f);
-        live_output.banner_alpha = alpha < 0.0f ? 0.0f : alpha > 1.0f ? 1.0f : alpha;
-        if (live_output.present) {
-            live_output.banner_x = (int32_t)((uint64_t)live_output.present->extent.width * 2510 / 3840);
-            live_output.banner_y = (int32_t)((uint64_t)live_output.present->extent.height * 1285 / 2160);
-        }
+#if defined(__PROSPERO__)
+        if (title)
+            atomic_store_explicit(&title_seen, true, memory_order_release);
+#endif
     }
 #endif
     /* 1.3.4: frame generation at any cap (uncapped counts as 60) with FSR, on a display at least twice as fast as

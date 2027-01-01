@@ -82,19 +82,6 @@ typedef struct {
     void *prompt_pixels;
     bool prompt_coherent, prompt_visible;
     uint32_t prompt_width, prompt_height;
-    /* R96: the title screen's "PlayStation Edition" banner (ps_banner.h),
-     * blended into the FSR output at (banner_x, banner_y) while banner_alpha
-     * is above zero. Built on first use. */
-    bool banner_tried, banner_ready;
-    VkBuffer banner_buffer;
-    VkDeviceMemory banner_memory;
-    VkDescriptorSetLayout banner_set_layout;
-    VkPipelineLayout banner_layout;
-    VkPipeline banner_pipeline;
-    VkDescriptorPool banner_pool;
-    VkDescriptorSet banner_set;
-    float banner_alpha;
-    int32_t banner_x, banner_y;
     /* The launch splash (gfx-bridge/splash.c): a whole-display panel, kept until the game's first frame. */
     VkBuffer splash_buffer;
     VkDeviceMemory splash_memory;

@@ -46,6 +46,7 @@ void pokopia_osk_draw(const PokopiaOsk *osk, uint8_t *pixels, unsigned width, un
 /* R92: the port settings menu (opened by holding the touch pad), drawn in the
  * keyboard's style. It edits a copy of the settings; the caller applies them. */
 #include "port_settings.h"
+#include "../horizon/save_backup.h"
 
 enum {
     POKOPIA_MENU_FPS, POKOPIA_MENU_DEBUG, POKOPIA_MENU_PROMPTS, POKOPIA_MENU_CONFIRM, POKOPIA_MENU_SPEAKER,
@@ -55,6 +56,7 @@ enum {
     POKOPIA_MENU_LOSSLESS, /* 1.5.0: import the player's Lossless.dll (gfx-bridge/lsfg_glue.cpp) */
     POKOPIA_MENU_DATA,     /* 1.5.1: the data folder, /data/pokemon-za or the title's own (gfx-bridge/data_root.c) */
     POKOPIA_MENU_SAVES,    /* 1.5.1: go back to a backup of the save (horizon/save_backup.c) */
+    POKOPIA_MENU_EMUSAVE,  /* copy the save of an emulator on this PS5 (horizon/save_backup.c) */
     POKOPIA_MENU_CLOSE, POKOPIA_MENU_ROWS
 };
 /* 1.5.0: the rows are shown a tab at a time (L1/R1 switch): Graphics, Controls, System, Game. */
@@ -78,6 +80,9 @@ typedef struct {
     bool ask_save;     /* with ask_relaunch: confirm also asks for the backup save_pick at the restart */
     unsigned save_pick; /* 0: the newest */
     char save_name[24]; /* the one the pop-up asks about */
+    bool ask_import;   /* with ask_relaunch: confirm also copies the emulator's save import_save for the restart */
+    unsigned import_pick; /* 0: the last played */
+    HznFoundSave import_save; /* the one the pop-up asks about */
 } PokopiaMenu;
 
 /* RESTART_SETUP: the player chose Game files > restart: save the settings, then restart into the setup screen. */
@@ -122,6 +127,8 @@ typedef struct {
     const char *message;
     bool confirm_cross;         /* the confirm button is Cross (else Circle) */
     bool starting;              /* Start was pressed: "Starting..." */
+    const char *save_offer;     /* a line on an emulator's save found on this PS5, or "" */
+    const char *save_button;    /* what Triangle does with it, or "" */
 } PokopiaSetupView;
 void pokopia_setup_draw(const PokopiaSetupView *view, uint8_t *pixels, unsigned width, unsigned height, bool bgra);
 

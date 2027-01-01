@@ -431,8 +431,8 @@ typedef struct {
  * shutter is in colour (BC3). The controller in the options is BC4. With PlayStation or Xbox prompts the symbols are
  * replaced as the texture is uploaded; a texture is recognised by a hash of its blocks, and has one or more areas to
  * replace (za_button_icons.h, ps5/scripts/gen-za-icons.py). */
-/* R96: the title screen's "PRESS (A)", and a flag any draw sampling it sets; present reads and clears it to show the
- * "PlayStation Edition" banner while the title screen is up. */
+/* R96: the title screen's "PRESS (A)", and a flag any draw sampling it sets; present reads and clears it to know
+ * that the title screen is up. */
 void *volatile pokopia_title_texture;
 volatile int pokopia_title_drawn;
 

@@ -25,6 +25,11 @@
 !/docs/screenshots/outdoor-gameplay.webp
 !/docs/screenshots/port-settings.webp
 
+# Pictures in the README, and the Sponsor button
+!/docs/images/*.jpg
+!/docs/images/*.png
+!/.github/FUNDING.yml
+
 # Never track these trees
 upstream/
 toolchain/*

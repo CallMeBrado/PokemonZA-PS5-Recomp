@@ -54,6 +54,129 @@ static bool holds(const char *folder, int n)
     return same;
 }
 
+/* An emulator's save in base/where, last played `ago` seconds ago. */
+static void emulator_save(const char *where, int n, long ago)
+{
+    static unsigned char data[50000];
+    char path[PATH_ROOM];
+    snprintf(path, sizeof path, "mkdir -p '%s/%s'", import_base, where);
+    assert(!system(path));
+    const size_t size = player_file(n, data);
+    snprintf(path, sizeof path, "%s/%s/main", import_base, where);
+    FILE *file = fopen(path, "wb");
+    assert(file && fwrite(data, 1, size, file) == size && !fclose(file));
+    const struct timespec times[2] = {{.tv_sec = time(NULL) - ago}, {.tv_sec = time(NULL) - ago}};
+    assert(!utimensat(AT_FDCWD, path, times, 0));
+}
+
+static bool has(const char *folder, const char *file)
+{
+    char path[PATH_ROOM];
+    snprintf(path, sizeof path, "%s/%s", folder, file);
+    return exists(path);
+}
+
+static void imports(const char *root)
+{
+    static char base[PATH_ROOM];
+    HznFoundSave found[HZN_IMPORTS_LISTED], offered;
+    char why[200], path[PATH_ROOM];
+    snprintf(base, sizeof base, "%s-data", root);
+    import_base = base;
+    assert(!look_for_saves(found)); /* no emulator */
+    /* other games and files beside it, two players, and Eden's layout; the last played first */
+    emulator_save("mariachii/save/0100F43008C44000", 11, 300);
+    emulator_save("mariachii/profiles/2/save/0100F43008C44000", 12, 200);
+    emulator_save("prosperoeden/user/nand/user/save/0000000000000000/00112233445566778899AABBCCDDEEFF/0100F43008C44000", 13, 100);
+    emulator_save("mariachii/save/0100A3D008C5C000", 14, 50); /* another game's, a file named main too */
+    snprintf(path, sizeof path, "echo x > '%s/mariachii/save/notes.txt'", base);
+    assert(!system(path));
+    assert(look_for_saves(found) == 3);
+    assert(!strcmp(found[0].from, "ProsperoEden") && !strcmp(found[1].from, "Mariachii profile 2") &&
+           !strcmp(found[2].from, "Mariachii"));
+
+    /* a first start: the last played is offered, once */
+    hzn_save_backup_start(root, USER, stdout);
+    idle();
+    assert(hzn_save_import_offer(&offered) && !strcmp(offered.from, "ProsperoEden") && !hzn_save_import_offer(&offered));
+    /* no: not asked again */
+    hzn_save_import_decline();
+    hzn_save_backup_start(root, USER, stdout);
+    assert(!hzn_save_import_offer(&offered));
+    /* requested while the salts are not known (the setup screen) and damaged: the start refuses it, changes nothing */
+    snprintf(path, sizeof path, "%s/main", found[0].folder);
+    assert(!truncate(path, 30000));
+    hzn_save_backup_salts(NULL);
+    assert(hzn_save_import_request(root, &found[0], why, sizeof why) && has(root, "import/save/main"));
+    hzn_save_backup_salts(test_salts);
+    hzn_save_backup_start(root, USER, stdout);
+    idle();
+    assert(hzn_save_import_result(why, sizeof why) && strstr(why, "nothing was changed") &&
+           !hzn_save_import_result(why, sizeof why) && !has(root, "import") && !has(account, "main"));
+    emulator_save("prosperoeden/user/nand/user/save/0000000000000000/00112233445566778899AABBCCDDEEFF/0100F43008C44000", 13, 100);
+
+    /* into an empty profile; then the player plays on, and another one replaces that save, which stays */
+    assert(hzn_save_import_request(root, &found[2], why, sizeof why));
+    hzn_save_backup_start(root, USER, stdout);
+    idle();
+    assert(hzn_save_import_result(why, sizeof why) && !strcmp(why, "Your save from Mariachii is ready."));
+    static unsigned char want[50000];
+    size_t size = player_file(11, want), got;
+    snprintf(path, sizeof path, "%s/main", account);
+    unsigned char *there = read_file(path, &got);
+    assert(there && got == size && !memcmp(there, want, size) && !has(root, "import"));
+    free(there);
+    save(5);
+    sleep(1);
+    assert(hzn_save_import_request(root, &found[1], why, sizeof why));
+    hzn_save_backup_start(root, USER, stdout);
+    idle();
+    char names[HZN_BACKUPS_LISTED][HZN_BACKUP_NAME];
+    assert(hzn_save_backup_list(names) >= 2 && holds(account, 12));
+    bool kept = false;
+    for (unsigned i = 0; i < hzn_save_backup_list(names); ++i) {
+        snprintf(path, sizeof path, "%s/backups/%s", root, names[i]);
+        kept = kept || holds(path, 5);
+    }
+    assert(kept);
+
+    /* the save replaced is the same as an old backup that thinning out would remove: it must still be kept */
+    snprintf(path, sizeof path, "%s/backups", root);
+    remove_folder(path, 0);
+    save(21);
+    snprintf(path, sizeof path, "mkdir -p '%s/backups/2026-01-01_01-00-00' && cp -r '%s/.' '%s/backups/2026-01-01_01-00-00/' && "
+             "for h in 02 03 04; do mkdir '%s/backups/2026-01-01_'$h-00-00; done", root, account, root, root);
+    assert(!system(path));
+    assert(hzn_save_import_request(root, &found[2], why, sizeof why));
+    hzn_save_backup_start(root, USER, stdout);
+    idle();
+    kept = false;
+    for (unsigned i = 0, n = hzn_save_backup_list(names); i < n; ++i) {
+        snprintf(path, sizeof path, "%s/backups/%s", root, names[i]);
+        kept = kept || holds(path, 21);
+    }
+    assert(kept);
+    /* going back to the backup that is the same as the current save still works */
+    save(22);
+    snprintf(path, sizeof path, "mkdir -p '%s/backups/2026-01-02_01-00-00' && cp -r '%s/.' '%s/backups/2026-01-02_01-00-00/'", root,
+             account, root);
+    assert(!system(path) && hzn_save_backup_request("2026-01-02_01-00-00"));
+    hzn_save_backup_start(root, USER, stdout);
+    idle();
+    assert(holds(account, 22));
+
+    /* taken back before the start, and a damaged one */
+    assert(hzn_save_import_request(root, &found[0], why, sizeof why));
+    hzn_save_import_cancel(root);
+    assert(!has(root, "import"));
+    snprintf(path, sizeof path, "%s/main", found[0].folder);
+    assert(!truncate(path, 30000) && !hzn_save_import_request(root, &found[0], why, sizeof why) && strstr(why, "damaged") &&
+           !has(root, "import"));
+    /* the emulators' files are as they were */
+    assert(has(found[2].folder, "main"));
+    puts("emulator saves: ok");
+}
+
 int main(int argc, char **argv)
 {
     hzn_save_backup_salts(test_salts);
@@ -120,6 +243,9 @@ int main(int argc, char **argv)
     tzset();
     hzn_save_backup_label("2026-12-22_21-05-33", label, sizeof label);
     assert(!strcmp(label, "Dec 22, 21:05"));
+    snprintf(path, sizeof path, "%s-import", argv[1]);
+    assert(!mkdir(path, 0777));
+    imports(path);
     puts("save backups: ok");
     return 0;
 }
