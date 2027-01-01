@@ -2648,6 +2648,10 @@ static bool resolve_copy_side(NvnReplay *replay, uint64_t device, uint64_t textu
             side->layer = layer;
         if (side->level >= 32 || side->level >= (config->levels ? config->levels : 1))
             return false;
+        if (side->level >= nvn_guest_texture_levels(config)) {
+            *reason = "copy texture: the texture is too small for this mip level";
+            return true;
+        }
         if ((fields & 4u) && format != config->format) {
             *reason = "copy texture: view changes the format";
             return true;

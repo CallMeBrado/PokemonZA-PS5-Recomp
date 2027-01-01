@@ -159,7 +159,7 @@ static VkResult untile_texture(const NvnFrontTextureConfig *config, const void *
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     const auto texture = nxrt::nvn::be::compute_texture_layout(builder);
     if (!texture.valid || !texture.block_linear || (compressed_only && !texture.fmt->compressed) ||
-        texture.levels != config->levels)
+        texture.levels != nvn_guest_texture_levels(config))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
     const auto &layout = texture.layout;

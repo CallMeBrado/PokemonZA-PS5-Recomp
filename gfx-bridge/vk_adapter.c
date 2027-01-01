@@ -656,10 +656,7 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
     const bool pitch_linear = (config->flags & TEXTURE_LINEAR) != 0;
     const VkImageViewType view_type = volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     const unsigned texel_bytes = color_texel_bytes(linear_format) ? color_texel_bytes(linear_format) : 4;
-    uint32_t max_levels = 0;
-    uint32_t edge = config->width > config->height ? config->width : config->height;
-    for (; edge; edge >>= 1)
-        ++max_levels;
+    const uint32_t levels = nvn_guest_texture_levels(config);
     /* SetSize2D leaves a cube's depth field at one. Cube arrays count faces. */
     const bool valid_cube = config->width == config->height &&
         (cube_array ? config->depth % CUBE_FACES == 0 : (config->depth == 1 || config->depth == CUBE_FACES));
@@ -673,9 +670,9 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
     if ((!depth && !block_compressed && !color_texel_bytes(linear_format)) ||
         (block_compressed && (volume || (config->flags & (TEXTURE_DISPLAY | TEXTURE_LINEAR)))) ||
         !valid_shape || !config->width || !config->height ||
-        !config->levels || config->levels > max_levels ||
+        !levels ||
         /* Z-A: mipmapped depth (a depth pyramid) is allowed. */
-        (config->levels > 1 && (volume || pitch_linear || (config->flags & TEXTURE_DISPLAY))) ||
+        (levels > 1 && (volume || pitch_linear || (config->flags & TEXTURE_DISPLAY))) ||
         /* Z-A sets a packaged layout without packaged data; only packaged data needs it. */
         config->samples > 1 || (config->packaged_layout && config->packaged_data) ||
         config->packaged_data || config->gl_texture_name ||
@@ -687,6 +684,14 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
         (config->flags & ~(uint32_t)(TEXTURE_DISPLAY | TEXTURE_IMAGE | TEXTURE_COMPRESSIBLE | TEXTURE_LINEAR)) ||
         config->swizzle[0] != 2 || config->swizzle[1] != 3 || config->swizzle[2] != 4 || config->swizzle[3] != 5)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+    static unsigned cut_logged;
+    if (levels != config->levels && adapter->log && cut_logged < 8) {
+        ++cut_logged;
+        fprintf(adapter->log, "NVN texture %ux%u asks for %u mip levels, its size has %u\n", config->width,
+                config->height, config->levels, levels);
+        fflush(adapter->log);
+    }
 
     if ((cube_array && !adapter->features.imageCubeArray) ||
         (block_compressed && !adapter->features.textureCompressionBC))
@@ -716,7 +721,7 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
                  (cube_compatible || cube_view ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0),
         .imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .format = format,
         .extent = {config->width, config->height, volume ? config->depth : 1},
-        .mipLevels = config->levels, .arrayLayers = cube ? CUBE_FACES : layered ? config->depth : 1,
+        .mipLevels = levels, .arrayLayers = cube ? CUBE_FACES : layered ? config->depth : 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .usage = view_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -724,10 +729,10 @@ static VkResult open_texture(PokopiaVkAdapter *adapter, const NvnFrontTextureCon
     };
     /* Keep a 3D sampler and expose 2D slices to the layered vertex
      * shader for the grading LUT and the six-slice R16F volume. */
-    const bool lut = volume && config->flags == TEXTURE_COMPRESSIBLE && config->levels == 1 &&
+    const bool lut = volume && config->flags == TEXTURE_COMPRESSIBLE && levels == 1 &&
         config->width == 32 && config->height == 32 && config->depth == 32 &&
         format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    const bool six_slices = volume && config->levels == 1 && config->width == 64 && config->height == 64 &&
+    const bool six_slices = volume && levels == 1 && config->width == 64 && config->height == 64 &&
         config->depth == 6 && format == VK_FORMAT_R16_SFLOAT;
     bool volume_attachment = (lut || six_slices) && adapter->layered_volume_rendering;
     if (volume_attachment) {
@@ -2178,6 +2183,7 @@ VkResult pokopia_vk_texture_snapshot_into(PokopiaVkAdapter *adapter, PokopiaVkTe
     if (!adapter || !source || !config || !snapshot || !source->backing.image || source->deferred ||
         !config->levels || config->levels > MAX_LEVELS)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    const uint32_t levels = nvn_guest_texture_levels(config);
     if (!source->feedback_copy) {
         PokopiaVkTexture *copy = calloc(1, sizeof *copy);
         if (!copy)
@@ -2194,7 +2200,7 @@ VkResult pokopia_vk_texture_snapshot_into(PokopiaVkAdapter *adapter, PokopiaVkTe
         source->feedback_copy = copy;
         if (adapter->log) {
             fprintf(adapter->log, "NVN feedback copy %ux%u format=%d levels=%u layers=%u\n", source->extent.width,
-                    source->extent.height, (int)source->format, config->levels, source->array_layers);
+                    source->extent.height, (int)source->format, levels, source->array_layers);
             fflush(adapter->log);
         }
     }
@@ -2215,7 +2221,7 @@ VkResult pokopia_vk_texture_snapshot_into(PokopiaVkAdapter *adapter, PokopiaVkTe
 
     const bool volume = config->target == TARGET_3D;
     VkImageCopy regions[MAX_LEVELS];
-    for (uint32_t level = 0; level < config->levels; ++level) {
+    for (uint32_t level = 0; level < levels; ++level) {
         const uint32_t width = source->extent.width >> level, height = source->extent.height >> level;
         const uint32_t depth = volume ? config->depth >> level : 1;
         const VkImageSubresourceLayers layers = {source->aspects, level, 0, volume ? 1 : source->array_layers};
@@ -2252,7 +2258,7 @@ VkResult pokopia_vk_texture_snapshot_into(PokopiaVkAdapter *adapter, PokopiaVkTe
         /* R75: recorded into the open draw batch, in order with its draws. */
         barrier(into, wait_stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, before);
         copy_image(into, source->backing.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination->backing.image,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, config->levels, regions);
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, regions);
         if (source->layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
             barrier(into, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL,
                     1, &restore);
@@ -2276,7 +2282,7 @@ VkResult pokopia_vk_texture_snapshot_into(PokopiaVkAdapter *adapter, PokopiaVkTe
     if (result == VK_SUCCESS) {
         barrier(command, wait_stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, before);
         copy_image(command, source->backing.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination->backing.image,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, config->levels, regions);
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, regions);
         if (source->layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
             barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL,
                     1, &restore);
