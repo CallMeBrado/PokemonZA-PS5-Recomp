@@ -11,6 +11,9 @@
 #if defined(__x86_64__) && defined(__SSE4_2__)
 #include <nmmintrin.h>
 #endif
+#include <pthread.h>
+#include <stdatomic.h>
+#include "vk_program.h"
 
 /* R75: open-addressed pipeline cache (power of two). */
 enum { GENERIC_SUPPORT_BINDING = 0, GENERIC_CACHE_SLOTS = 4096, GENERIC_MAX_UNIFORM = 65536 };
@@ -215,6 +218,7 @@ typedef struct {
     VkSampler samplers[POKOPIA_GENERIC_TEXTURES];
     VkPipeline pipeline;
     bool pipeline_cached;
+    bool late; /* its pipeline is still being compiled: nothing is drawn */
     VkCommandBuffer command;
     VkDeviceSize support_offset, uniform_offsets[POKOPIA_GENERIC_UNIFORMS];
     VkDeviceSize stream_offsets[POKOPIA_GENERIC_STREAMS], index_offset;
@@ -1959,6 +1963,256 @@ static void generic_scene_probe(FILE *log, const PokopiaGenericDraw *d, const Ge
     fprintf(log, " cb9min=%u%s\n", minimum, cb9 < minimum ? "!short" : "");
 }
 
+static unsigned generic_instance_streams(const PokopiaGenericDraw *draw)
+{
+    unsigned count = 0;
+    for (uint32_t i = 0; i < draw->binding_count; ++i)
+        count += draw->bindings[i].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+    return count;
+}
+
+/* Everything one vkCreateGraphicsPipelines call reads, in one place, so that the call can run on another thread. */
+typedef struct {
+    GenericKey key;
+    char entries[2][256];
+    VkPipelineShaderStageCreateInfo shaders[2];
+    VkPipelineVertexInputStateCreateInfo vertex;
+    VkPipelineInputAssemblyStateCreateInfo assembly;
+    VkPipelineViewportStateCreateInfo viewport;
+    VkPipelineDynamicStateCreateInfo dynamic;
+    VkPipelineRasterizationStateCreateInfo raster;
+    VkPipelineMultisampleStateCreateInfo samples;
+    VkPipelineColorBlendAttachmentState attachments[8];
+    VkPipelineColorBlendStateCreateInfo color;
+    VkPipelineDepthStencilStateCreateInfo depth;
+    VkPipelineRenderingCreateInfo rendering;
+    VkGraphicsPipelineCreateInfo info;
+} GenericBuild;
+
+/* `b` must not move afterwards: its parts point at each other. */
+static void generic_build_fill(GenericBuild *b, const PokopiaGenericDraw *draw, const GenericKey *draw_key,
+                               VkPipelineLayout layout)
+{
+    b->key = *draw_key;
+#define key (b->key)
+    const bool has_fragment = draw->fragment_shader.module != VK_NULL_HANDLE;
+    snprintf(b->entries[0], sizeof b->entries[0], "%s", draw->vertex_shader.entry);
+    snprintf(b->entries[1], sizeof b->entries[1], "%s", has_fragment ? draw->fragment_shader.entry : "main");
+    const VkPipelineShaderStageCreateInfo shaders[] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = draw->vertex_shader.module, .pName = b->entries[0]},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = draw->fragment_shader.module, .pName = b->entries[1]},
+    };
+    memcpy(b->shaders, shaders, sizeof shaders);
+    b->vertex = (VkPipelineVertexInputStateCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = draw->binding_count, .pVertexBindingDescriptions = key.bindings,
+        .vertexAttributeDescriptionCount = draw->attribute_count, .pVertexAttributeDescriptions = key.attributes,
+    };
+    b->assembly = (VkPipelineInputAssemblyStateCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = draw->topology,
+    };
+    b->viewport = (VkPipelineViewportStateCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1,
+    };
+    /* R75: viewport and scissor are set per draw in the command buffer. */
+    static const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    b->dynamic = (VkPipelineDynamicStateCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2,
+        .pDynamicStates = dynamic_states,
+    };
+    b->raster = (VkPipelineRasterizationStateCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .rasterizerDiscardEnable = key.feedback,
+        .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = draw->cull_mode, .frontFace = draw->front_face,
+        .depthBiasEnable = draw->depth_bias, .depthBiasConstantFactor = draw->depth_bias ? draw->depth_bias_units : 0.0f,
+        .depthBiasSlopeFactor = draw->depth_bias ? draw->depth_bias_factor : 0.0f,
+        .lineWidth = 1.0f,
+    };
+    b->samples = (VkPipelineMultisampleStateCreateInfo){
+        .alphaToCoverageEnable = key.alpha_to_coverage,
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+    };
+    for (uint32_t i = 0; i < key.color_count; ++i)
+        b->attachments[i] = (VkPipelineColorBlendAttachmentState){
+            .blendEnable = (key.blend_bits >> i) & 1u, .colorWriteMask = key.color_masks[i],
+            .srcColorBlendFactor = key.factors[i][0], .dstColorBlendFactor = key.factors[i][1],
+            .srcAlphaBlendFactor = key.factors[i][2], .dstAlphaBlendFactor = key.factors[i][3],
+            .colorBlendOp = key.ops[i][0], .alphaBlendOp = key.ops[i][1],
+        };
+    b->color = (VkPipelineColorBlendStateCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = has_fragment ? key.color_count : 0u, .pAttachments = has_fragment ? b->attachments : NULL,
+    };
+    b->depth = (VkPipelineDepthStencilStateCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = key.depth_test, .depthWriteEnable = key.depth_write, .depthCompareOp = key.depth_compare,
+        .stencilTestEnable = key.stencil_test, .front = key.stencil[0], .back = key.stencil[1],
+    };
+    const VkFormat depth_format = draw->depth_target ? draw->depth_target->format : VK_FORMAT_UNDEFINED;
+    const bool has_stencil = draw->depth_target && (draw->depth_target->aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
+    b->rendering = (VkPipelineRenderingCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = has_fragment ? key.color_count : 0u,
+        .pColorAttachmentFormats = has_fragment ? key.color_formats : NULL,
+        .depthAttachmentFormat = depth_format,
+        .stencilAttachmentFormat = has_stencil ? depth_format : VK_FORMAT_UNDEFINED,
+    };
+    b->info = (VkGraphicsPipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &b->rendering,
+        .stageCount = has_fragment ? 2u : 1u, .pStages = b->shaders,
+        .pVertexInputState = &b->vertex, .pInputAssemblyState = &b->assembly,
+        .pViewportState = &b->viewport, .pRasterizationState = &b->raster, .pMultisampleState = &b->samples,
+        .pColorBlendState = &b->color, .layout = layout,
+        .pDepthStencilState = draw->depth_target ? &b->depth : NULL, .pDynamicState = &b->dynamic,
+    };
+#undef key
+}
+
+/* A particle or see-through effect whose shader the driver has to compile first (10 to 50 ms, a visible stop) is left
+ * out for the few frames a background thread needs. Solid objects, menus and full-screen passes still wait. */
+enum { LATE_FREE, LATE_QUEUED, LATE_DONE, LATE_JOBS = 32 };
+typedef struct {
+    atomic_int state;
+    uint64_t hash;
+    GenericBuild build;
+    PFN_vkCreateGraphicsPipelines create;
+    VkDevice device;
+    VkPipelineCache cache;
+    VkPipeline pipeline;
+    VkResult result;
+    double ms;
+    unsigned skipped;
+} LatePipeline;
+static LatePipeline late_jobs[LATE_JOBS];
+static pthread_mutex_t late_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t late_wake = PTHREAD_COND_INITIALIZER;
+static pthread_t late_thread;
+static bool late_started, late_stop;
+
+static void *generic_late_main(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&late_lock);
+    while (!late_stop) {
+        LatePipeline *job = NULL;
+        for (unsigned i = 0; i < LATE_JOBS && !job; ++i)
+            if (atomic_load_explicit(&late_jobs[i].state, memory_order_acquire) == LATE_QUEUED)
+                job = &late_jobs[i];
+        if (!job) {
+            pthread_cond_wait(&late_wake, &late_lock);
+            continue;
+        }
+        pthread_mutex_unlock(&late_lock);
+        const uint64_t begin = draw_now_ns();
+        job->result = job->create(job->device, job->cache, 1, &job->build.info, NULL, &job->pipeline);
+        job->ms = (draw_now_ns() - begin) * 1e-6;
+        atomic_store_explicit(&job->state, LATE_DONE, memory_order_release);
+        pthread_mutex_lock(&late_lock);
+    }
+    pthread_mutex_unlock(&late_lock);
+    return NULL;
+}
+
+static LatePipeline *generic_late_find(uint64_t hash, const GenericKey *key)
+{
+    if (!late_started)
+        return NULL;
+    for (unsigned i = 0; i < LATE_JOBS; ++i)
+        if (atomic_load_explicit(&late_jobs[i].state, memory_order_acquire) != LATE_FREE && late_jobs[i].hash == hash &&
+            !memcmp(&late_jobs[i].build.key, key, sizeof *key))
+            return &late_jobs[i];
+    return NULL;
+}
+
+static bool generic_late_allowed(const PokopiaVkAdapter *adapter, const PokopiaGenericDraw *draw, const GenericKey *key,
+                                 const GenericWork *work)
+{
+    if (!adapter->pipeline_cache_control || !adapter->pipelines || !work->layouts_cached || key->feedback ||
+        key->fragment_image || !key->has_depth || key->stencil_test || !key->color_count)
+        return false;
+    /* Particles take four or more per-instance streams, objects of the world none (theirs are in storage buffers). */
+    const bool particles = generic_instance_streams(draw) >= 4;
+    if (key->depth_write && !particles)
+        return false;
+    for (uint32_t i = 0; i < key->color_count && !particles; ++i)
+        if (key->color_formats[i] && key->color_masks[i] && !((key->blend_bits >> i) & 1u))
+            return false;
+    /* The thread reads the modules after this draw: only those kept for the whole session. */
+    return draw->fragment_shader.module && pokopia_vk_module_kept(draw->vertex_shader.module) &&
+        pokopia_vk_module_kept(draw->fragment_shader.module);
+}
+
+static bool generic_late_start(PokopiaVkAdapter *adapter, const DrawFunctions *fn, const PokopiaGenericDraw *draw,
+                               uint64_t hash, const GenericKey *key, VkPipelineLayout layout)
+{
+    LatePipeline *job = NULL;
+    for (unsigned i = 0; i < LATE_JOBS && !job; ++i)
+        if (atomic_load_explicit(&late_jobs[i].state, memory_order_acquire) == LATE_FREE)
+            job = &late_jobs[i];
+    /* All taken: reuse one whose effect was never drawn again. The driver's cache keeps the compiled code. */
+    for (unsigned i = 0; i < LATE_JOBS && !job; ++i)
+        if (atomic_load_explicit(&late_jobs[i].state, memory_order_acquire) == LATE_DONE) {
+            job = &late_jobs[i];
+            if (job->pipeline)
+                fn->DestroyPipeline(job->device, job->pipeline, NULL);
+            atomic_store_explicit(&job->state, LATE_FREE, memory_order_release);
+        }
+    if (!job)
+        return false;
+    if (!late_started) {
+        pthread_attr_t attr;
+        late_stop = false;
+        if (pthread_attr_init(&attr))
+            return false;
+        late_started = !pthread_attr_setstacksize(&attr, 4u << 20) &&
+            !pthread_create(&late_thread, &attr, generic_late_main, NULL);
+        pthread_attr_destroy(&attr);
+        if (!late_started)
+            return false;
+    }
+    job->hash = hash;
+    generic_build_fill(&job->build, draw, key, layout);
+    job->create = fn->CreateGraphicsPipelines;
+    job->device = adapter->device;
+    job->cache = adapter->pipelines;
+    job->pipeline = VK_NULL_HANDLE;
+    job->skipped = 1;
+    pthread_mutex_lock(&late_lock);
+    atomic_store_explicit(&job->state, LATE_QUEUED, memory_order_release);
+    pthread_cond_signal(&late_wake);
+    pthread_mutex_unlock(&late_lock);
+    return true;
+}
+
+/* Before the device and its pipeline cache go away. Waits for the compile that is running, drops the others. */
+void pokopia_live_draw_stop_builds(void)
+{
+    if (!late_started)
+        return;
+    pthread_mutex_lock(&late_lock);
+    late_stop = true;
+    pthread_cond_signal(&late_wake);
+    pthread_mutex_unlock(&late_lock);
+    pthread_join(late_thread, NULL);
+    late_started = false;
+    for (unsigned i = 0; i < LATE_JOBS; ++i)
+        atomic_store_explicit(&late_jobs[i].state, LATE_FREE, memory_order_release);
+}
+
+static void generic_pipeline_keep(uint64_t hash, const GenericKey *key, size_t slot, size_t probes, bool last,
+                                  GenericWork *work)
+{
+    if (probes >= GENERIC_CACHE_SLOTS / 2 || generic_cache_count >= GENERIC_CACHE_SLOTS * 3 / 4)
+        return;
+    generic_cache[slot] = (GenericEntry){hash, *key, work->pipeline};
+    if (last)
+        generic_last_pipeline = &generic_cache[slot];
+    ++generic_cache_count;
+    work->pipeline_cached = true;
+}
+
 static VkResult generic_pipeline(PokopiaVkAdapter *adapter, const DrawFunctions *fn, const PokopiaGenericDraw *draw,
                                  GenericWork *work)
 {
@@ -1991,92 +2245,68 @@ static VkResult generic_pipeline(PokopiaVkAdapter *adapter, const DrawFunctions 
             return VK_SUCCESS;
         }
     ++pokopia_generic_pipeline_misses;
-    const bool has_fragment = draw->fragment_shader.module != VK_NULL_HANDLE;
-    const VkPipelineShaderStageCreateInfo shaders[] = {
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
-         .module = draw->vertex_shader.module, .pName = draw->vertex_shader.entry},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = draw->fragment_shader.module, .pName = draw->fragment_shader.entry},
-    };
-    const VkPipelineVertexInputStateCreateInfo vertex = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        .vertexBindingDescriptionCount = draw->binding_count, .pVertexBindingDescriptions = draw->bindings,
-        .vertexAttributeDescriptionCount = draw->attribute_count, .pVertexAttributeDescriptions = draw->attributes,
-    };
-    const VkPipelineInputAssemblyStateCreateInfo assembly = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = draw->topology,
-    };
-    const VkPipelineViewportStateCreateInfo viewport = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1,
-    };
-    /* R75: viewport and scissor are set per draw in the command buffer. */
-    static const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    const VkPipelineDynamicStateCreateInfo dynamic = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2,
-        .pDynamicStates = dynamic_states,
-    };
-    const VkPipelineRasterizationStateCreateInfo raster = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        .rasterizerDiscardEnable = key.feedback,
-        .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = draw->cull_mode, .frontFace = draw->front_face,
-        .depthBiasEnable = draw->depth_bias, .depthBiasConstantFactor = draw->depth_bias ? draw->depth_bias_units : 0.0f,
-        .depthBiasSlopeFactor = draw->depth_bias ? draw->depth_bias_factor : 0.0f,
-        .lineWidth = 1.0f,
-    };
-    const VkPipelineMultisampleStateCreateInfo samples = {
-        .alphaToCoverageEnable = key.alpha_to_coverage,
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-    };
-    VkPipelineColorBlendAttachmentState attachments[8];
-    for (uint32_t i = 0; i < key.color_count; ++i)
-        attachments[i] = (VkPipelineColorBlendAttachmentState){
-            .blendEnable = (key.blend_bits >> i) & 1u, .colorWriteMask = key.color_masks[i],
-            .srcColorBlendFactor = key.factors[i][0], .dstColorBlendFactor = key.factors[i][1],
-            .srcAlphaBlendFactor = key.factors[i][2], .dstAlphaBlendFactor = key.factors[i][3],
-            .colorBlendOp = key.ops[i][0], .alphaBlendOp = key.ops[i][1],
-        };
-    const VkPipelineColorBlendStateCreateInfo color = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = has_fragment ? key.color_count : 0u, .pAttachments = has_fragment ? attachments : NULL,
-    };
-    const VkPipelineDepthStencilStateCreateInfo depth = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable = key.depth_test, .depthWriteEnable = key.depth_write, .depthCompareOp = key.depth_compare,
-        .stencilTestEnable = key.stencil_test, .front = key.stencil[0], .back = key.stencil[1],
-    };
     const VkFormat depth_format = draw->depth_target ? draw->depth_target->format : VK_FORMAT_UNDEFINED;
-    const bool has_stencil = draw->depth_target && (draw->depth_target->aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
-    const VkPipelineRenderingCreateInfo rendering = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-        .colorAttachmentCount = has_fragment ? key.color_count : 0u,
-        .pColorAttachmentFormats = has_fragment ? key.color_formats : NULL,
-        .depthAttachmentFormat = depth_format,
-        .stencilAttachmentFormat = has_stencil ? depth_format : VK_FORMAT_UNDEFINED,
-    };
-    const VkGraphicsPipelineCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering,
-        .stageCount = has_fragment ? 2u : 1u, .pStages = shaders,
-        .pVertexInputState = &vertex, .pInputAssemblyState = &assembly,
-        .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &samples,
-        .pColorBlendState = &color, .layout = work->pipeline_layout,
-        .pDepthStencilState = draw->depth_target ? &depth : NULL, .pDynamicState = &dynamic,
-    };
+    LatePipeline *late = generic_late_find(hash, &key);
+    if (late) {
+        const int state = atomic_load_explicit(&late->state, memory_order_acquire);
+        if (state != LATE_DONE) {
+            ++late->skipped;
+            work->late = work->pipeline_cached = true;
+            return VK_SUCCESS;
+        }
+        const VkResult built = late->result;
+        work->pipeline = late->pipeline;
+        if (adapter->log) {
+            fprintf(adapter->log, "Pipeline built in the background vs=%s fs=%s result=%d ms=%.2f draws left out=%u\n",
+                    key.vertex_hash, key.fragment_hash, (int)built, late->ms, late->skipped);
+            fflush(adapter->log);
+        }
+        atomic_store_explicit(&late->state, LATE_FREE, memory_order_release);
+        if (built == VK_SUCCESS) {
+            ++adapter->pipeline_builds;
+            generic_pipeline_keep(hash, &key, slot, probes, cache, work);
+            return VK_SUCCESS;
+        }
+        work->pipeline = VK_NULL_HANDLE; /* build it here, where a failure is reported */
+    }
+    GenericBuild built;
+    generic_build_fill(&built, draw, &key, work->pipeline_layout);
+    if (!late && generic_late_allowed(adapter, draw, &key, work)) {
+        /* Ask the driver for it without a compile: most are in its cache. */
+        built.info.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        const VkResult ready = fn->CreateGraphicsPipelines(device, adapter->pipelines, 1, &built.info, NULL,
+                                                           &work->pipeline);
+        built.info.flags = 0;
+        if (ready == VK_SUCCESS) {
+            generic_pipeline_keep(hash, &key, slot, probes, cache, work);
+            return VK_SUCCESS;
+        }
+        work->pipeline = VK_NULL_HANDLE;
+        if (ready == VK_PIPELINE_COMPILE_REQUIRED &&
+            generic_late_start(adapter, fn, draw, hash, &key, work->pipeline_layout)) {
+            work->late = work->pipeline_cached = true;
+            return VK_SUCCESS;
+        }
+    }
     /* A failed driver compile may never return. Log only cache misses. */
     static unsigned builds;
     const unsigned build = ++builds;
     FILE *log = build <= 2048 ? adapter->log : NULL;
     if (log) {
-        fprintf(log, "Pipeline begin n=%u serial=%llu vs=%s fs=%s extent=%ux%u colors=%u ds=%d tex=%u attrs=%u\n",
+        fprintf(log, "Pipeline begin n=%u serial=%llu vs=%s fs=%s extent=%ux%u colors=%u ds=%d tex=%u attrs=%u"
+                " blend=%#x depth_write=%u stencil=%u masks=%x%x%x%x%x%x%x%x instanced=%u\n",
                 build, (unsigned long long)adapter->render_serial,
                 draw->vertex_shader.hash ? draw->vertex_shader.hash : "-",
                 draw->fragment_shader.hash ? draw->fragment_shader.hash : "-",
                 draw->extent.width, draw->extent.height, key.color_count, (int)depth_format,
-                draw->texture_count, draw->attribute_count);
+                draw->texture_count, draw->attribute_count, key.blend_bits, key.depth_write, key.stencil_test,
+                key.color_masks[0], key.color_masks[1], key.color_masks[2], key.color_masks[3], key.color_masks[4],
+                key.color_masks[5], key.color_masks[6], key.color_masks[7], generic_instance_streams(draw));
         generic_scene_probe(log, draw, work, &key, build);
         fflush(log);
     }
     const uint64_t begin = pokopia_now_ns ? pokopia_now_ns() : 0;
-    VkResult result = fn->CreateGraphicsPipelines(device, adapter->pipelines, 1, &info, NULL, &work->pipeline);
+    VkResult result = fn->CreateGraphicsPipelines(device, adapter->pipelines, 1, &built.info, NULL, &work->pipeline);
     if (result == VK_SUCCESS)
         ++adapter->pipeline_builds;
     if (log) {
@@ -2084,13 +2314,8 @@ static VkResult generic_pipeline(PokopiaVkAdapter *adapter, const DrawFunctions 
         fprintf(log, "Pipeline end n=%u result=%d ms=%.2f\n", build, (int)result, ms);
         fflush(log);
     }
-    if (result == VK_SUCCESS && probes < GENERIC_CACHE_SLOTS / 2 && generic_cache_count < GENERIC_CACHE_SLOTS * 3 / 4) {
-        generic_cache[slot] = (GenericEntry){hash, key, work->pipeline};
-        if (cache)
-            generic_last_pipeline = &generic_cache[slot];
-        ++generic_cache_count;
-        work->pipeline_cached = true;
-    }
+    if (result == VK_SUCCESS)
+        generic_pipeline_keep(hash, &key, slot, probes, cache, work);
     return result;
 }
 
@@ -2622,11 +2847,11 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
     if (result == VK_SUCCESS)
         result = generic_pipeline(adapter, &fn, draw, &work);
     GENERIC_PHASE(3);
-    if (result == VK_SUCCESS)
+    if (result == VK_SUCCESS && !work.late)
         result = generic_layer_views(device, &fn, draw, &work);
     if (result == VK_SUCCESS)
         result = generic_batch_open(adapter, &fn);
-    if (result == VK_SUCCESS)
+    if (result == VK_SUCCESS && !work.late)
         result = generic_record(adapter, &fn, draw, &work, generic_batch.command);
     GENERIC_PHASE(4);
     /* R75: the work's objects (and its descriptor sets in the shared pool) stay
@@ -2651,6 +2876,10 @@ VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGener
         generic_release(adapter, &fn, &work);
     GENERIC_PHASE(6);
 #undef GENERIC_PHASE
+    if (work.late) {
+        *completed_render_serial = adapter->render_serial;
+        return result;
+    }
     if (result == VK_SUCCESS) {
         for (uint32_t i = 0; i < draw->texture_count; ++i) {
             PokopiaVkTexture *texture = draw->textures[i].texture;

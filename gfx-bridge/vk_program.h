@@ -34,6 +34,8 @@ typedef struct {
     bool expandable_particle; /* Mesh inputs independent of the original vertex indices. */
 } PokopiaVkProgramModule;
 
+/* True for a module that stays until the program ends. */
+bool pokopia_vk_module_kept(VkShaderModule module);
 PokopiaVkProgram *pokopia_vk_program_create(PokopiaVkAdapter *adapter);
 void pokopia_vk_program_destroy(PokopiaVkProgram *program);
 /* Registered stages retain their hash. Resources are null on a cache miss. */

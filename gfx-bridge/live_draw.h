@@ -258,5 +258,7 @@ VkResult pokopia_live_compute_generic(PokopiaVkAdapter *adapter, const PokopiaGe
  * draw was not attempted and changed nothing. */
 VkResult pokopia_live_draw_generic(PokopiaVkAdapter *adapter, const PokopiaGenericDraw *draw,
                                    uint64_t *completed_render_serial);
+/* Ends the thread that compiles effect shaders. Call before the pipeline cache and the device are closed. */
+void pokopia_live_draw_stop_builds(void);
 
 #endif

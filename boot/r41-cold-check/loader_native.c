@@ -9531,6 +9531,7 @@ done:
     nvn_shader_cache_close(shaders);
     shaders = NULL;
 #if defined(__PROSPERO__)
+    pokopia_live_draw_stop_builds();
     za_cache_close(&pipeline_cache);
 #endif
     pokopia_vk_close(&graphics);

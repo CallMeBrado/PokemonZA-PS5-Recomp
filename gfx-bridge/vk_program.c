@@ -633,6 +633,14 @@ static bool module_keep(VkDevice device, unsigned stage, const ProgramStage *lin
     return false;
 }
 
+bool pokopia_vk_module_kept(VkShaderModule module)
+{
+    for (unsigned i = 0; module && i < MODULE_CACHE; ++i)
+        if (module_cache[i].module == module)
+            return true;
+    return false;
+}
+
 static void release_stages(const PokopiaVkProgram *program, ProgramStage *stages)
 {
     for (unsigned i = 0; i <= NVN_SHADER_COMPUTE; ++i) {

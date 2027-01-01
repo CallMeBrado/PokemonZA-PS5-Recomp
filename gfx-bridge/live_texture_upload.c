@@ -1389,6 +1389,13 @@ VkResult pokopia_live_texture_prepare_sample(PokopiaLiveTextureUpload *upload, c
 {
     if (!info || !info->native)
         return prepare_sample_slow(upload, info);
+#if defined(__PROSPERO__)
+    static uint64_t tick_epoch;
+    if (tick_epoch != pokopia_replay_job_epoch) {
+        tick_epoch = pokopia_replay_job_epoch;
+        pokopia_vk_memory_tick(upload->adapter);
+    }
+#endif
     const PokopiaVkTexture *texture = info->native;
     /* After a prompts or confirm change a button icon is uploaded again from the game's bytes when next sampled. */
     if (texture->icon_generation &&
