@@ -1022,8 +1022,63 @@ static void test_storage_outputs(void)
     assert(draw.extent.width == 480 && draw.extent.height == 270);
 }
 
+/* Objects the game freed or remade between its submit and the worker's turn. */
+static uint64_t live_sync_owner = 2;
+static void *live_sync;
+static unsigned syncs_run;
+uint64_t pokopia_vk_guest_write_epoch;
+bool nvn_front_resolve_pool(const NvnFront *front, uint64_t device, uint64_t address, size_t size, NvnFrontPoolHit *hit)
+{
+    return false;
+}
+bool nvn_front_get_sync(NvnFront *front, uint64_t address, void **native)
+{
+    (void)front;
+    if (address != (uintptr_t)&live_sync_owner)
+        return false;
+    *native = live_sync;
+    return true;
+}
+bool nvn_front_get_texture(NvnFront *front, uint64_t address, NvnFrontTextureInfo *info)
+{
+    (void)front, (void)address, (void)info;
+    return false;
+}
+static bool count_sync(void *opaque, void *native, bool wait)
+{
+    (void)opaque;
+    assert(native == live_sync && !wait);
+    ++syncs_run;
+    return true;
+}
+static void test_lost_objects(void)
+{
+    static uint8_t stream[4096];
+    int old_sync, new_sync;
+    live_sync = &new_sync;
+    Recording rec = {.stream = stream, .capacity = sizeof stream};
+    const uint64_t address = (uintptr_t)&live_sync_owner;
+    const Operation operations[] = {
+        {.kind = OP_CLEAR, .data.clear = {.address = 0x1000, .native = &old_sync}}, /* texture freed */
+        {.kind = OP_SYNC, .data.sync = {address, &old_sync, false}},                /* fence remade */
+        {.kind = OP_SYNC, .data.sync = {address, &new_sync, false}},                /* must still run */
+    };
+    for (unsigned i = 0; i < 3; ++i)
+        assert(append_operation(NULL, &rec, &operations[i]));
+    RecordedList list = {.operations = stream, .used = rec.used, .capacity = rec.capacity, .count = rec.count, .device = 2};
+    NvnReplay *replay = calloc(1, sizeof *replay);
+    assert(replay);
+    replay->config.read_guest = test_read_guest;
+    replay->config.sync = count_sync;
+    assert(run_list(replay, 2, &list, NULL) != NVN_FRONT_HANDLED && !syncs_run); /* the submit check still refuses */
+    PassState pass = {0};
+    assert(run_list(replay, 2, &list, &pass) == NVN_FRONT_HANDLED && syncs_run == 1);
+    free(replay);
+}
+
 int main(void)
 {
+    test_lost_objects();
     test_storage_outputs();
     test_compute_submit();
     test_incremental_trim();

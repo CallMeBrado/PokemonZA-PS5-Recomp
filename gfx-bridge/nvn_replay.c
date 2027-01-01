@@ -4536,7 +4536,7 @@ static NvnFrontReplyKind run_draw_generic(NvnReplay *replay, uint64_t device, co
               (double)record->state.viewport.y, (double)record->state.viewport.width,
               (double)record->state.viewport.height, record->state.scissor.offset.x, record->state.scissor.offset.y,
               record->state.scissor.extent.width, record->state.scissor.extent.height);
-        GENERIC_SKIP("general draw: empty viewport or scissor");
+        return NVN_FRONT_HANDLED; /* covers no pixels: nothing is lost, so it is not a skip */
     }
     PokopiaGenericDraw draw = {0};
     if (record->feedback[0].address)
@@ -6295,6 +6295,43 @@ static void apply_texture_bindings(const PassState *pass, unsigned stage, uint64
     }
 }
 
+/* Says which operation failed at execution and, for clears and fences, whether its object was freed or remade. */
+static void note_lost_operation(NvnReplay *replay, OperationKind kind, NvnFrontReplyKind result, const uint8_t *data)
+{
+    note_skip("operation failed at execution and was skipped");
+    static unsigned logged;
+    if (!nvn_replay_error_log || logged >= 32)
+        return;
+    ++logged;
+    uint64_t address = 0;
+    const void *recorded = NULL, *current = NULL;
+    NvnFrontTextureInfo texture;
+    if (kind == OP_CLEAR) {
+        Clear clear;
+        memcpy(&clear, data, sizeof clear);
+        address = clear.address;
+        recorded = clear.native;
+    } else if (kind == OP_DEPTH_CLEAR) {
+        DepthClear clear;
+        memcpy(&clear, data, sizeof clear);
+        address = clear.address;
+        recorded = clear.native;
+    } else if (kind == OP_SYNC) {
+        Sync sync;
+        memcpy(&sync, data, sizeof sync);
+        address = sync.address;
+        recorded = sync.native;
+        void *native;
+        if (nvn_front_get_sync(replay->config.front, address, &native))
+            current = native;
+    }
+    if ((kind == OP_CLEAR || kind == OP_DEPTH_CLEAR) && nvn_front_get_texture(replay->config.front, address, &texture))
+        current = texture.native;
+    fprintf(nvn_replay_error_log, "Replay operation kind=%d failed result=%d object=%#llx recorded=%p now=%p; skipped\n",
+            (int)kind, (int)result, (unsigned long long)address, recorded, current);
+    fflush(nvn_replay_error_log);
+}
+
 static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const RecordedList *list, PassState *pass)
 {
     size_t offset = 0;
@@ -6396,8 +6433,14 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
             nvn_replay_op_ns[kind][execute] += (replay_now_ns() - op_start) * weight;
         if (counted)
             ++nvn_replay_op_calls[kind][execute];
-        if (result != NVN_FRONT_HANDLED)
-            return result;
+        if (result != NVN_FRONT_HANDLED) {
+            if (!execute)
+                return result;
+            /* The list passed its check when the game submitted it, but the game can free or remake an object
+             * (seen at scene changes) before the worker gets here. Skip only this operation: stopping would also
+             * drop every later draw and fence of the job. */
+            note_lost_operation(replay, kind, result, data);
+        }
         if (execute && replay->config.execute_yield)
             replay->config.execute_yield(replay->config.opaque);
     }
