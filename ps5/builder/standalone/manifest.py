@@ -17,7 +17,7 @@ def digest(stream):
 def main(payload, toolchain, output):
     files = {}
     digests = []
-    for source, prefix in ((payload, "PokopiaPS5Builder/"), (toolchain, "toolchain/")):
+    for source, prefix in ((payload, "PokemonZAPS5Builder/"), (toolchain, "toolchain/")):
         with source.open("rb") as stream:
             digests.append(digest(stream))
         with zipfile.ZipFile(source) as archive:
@@ -31,7 +31,7 @@ def main(payload, toolchain, output):
                     raise ValueError(f"Invalid or duplicate package path: {rel!r}")
                 with archive.open(entry) as data:
                     files[rel.casefold()] = f"{digest(data)}\t{entry.file_size}\t{rel}"
-    for required in ("pokopiaps5builder.exe", "builder/pipeline.py", "python/python.exe", "toolchain/version"):
+    for required in ("pokemonzaps5builder.exe", "builder/pipeline.py", "python/python.exe", "toolchain/version"):
         if required not in files:
             raise ValueError(f"Missing package entry: {required}")
     output.parent.mkdir(parents=True, exist_ok=True)

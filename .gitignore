@@ -16,6 +16,15 @@
 !CMakeLists.txt
 !Makefile
 !/ps5/build/build-native-tool.cmd
+!/ps5/builder/build-nup-extract.cmd
+!/ps5/builder/app/*
+!/ps5/builder/standalone/*
+/ps5/builder/app/obj/
+/ps5/builder/app/bin/
+/ps5/builder/standalone/obj/
+/ps5/builder/standalone/bin/
+!/ps5/builder/*.png
+!/third_party/zstd/LICENSE
 !/ps5/shaders/*.frag
 !/ps5/shaders/*.spv
 !.gitignore

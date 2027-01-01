@@ -137,6 +137,16 @@ MihawkGen is built in. Lossless uses your own copy of [Lossless Scaling](https:/
 
 </details>
 
+## Mods and translations
+
+The port can use mods that replace or add game files, such as text translations. Your own game files aren't changed.
+
+1. Get a mod made for Pokémon Legends: Z-A 2.0.2 and unpack it on a computer.
+2. Copy its folder to the PS5 by FTP, so that the files are in `/data/pokemon-za/mods/<any name>/romfs/`.
+3. Start the game again.
+
+To remove a mod, delete its folder. If two mods have the same file, the one whose folder name comes first is used. Two mods that each bring their own `arc/data.trpfd` have to be merged on a computer first. Mods that change the game's code (`exefs`) don't work.
+
 ## PS5 settings
 
 Hold the **touchpad for about a second** to open **Port settings**. Use **L1 / R1** to switch tabs. A quick tap still goes to the game.
@@ -206,6 +216,17 @@ If you enjoy the port, you can support its development on [Ko-fi](https://ko-fi.
 
 [docs/TELEMETRY.md](docs/TELEMETRY.md) lists everything they hold.
 
+## Build it yourself
+
+You don't need this to play. From version 1.0.4, **PokemonZAPS5Builder** is a Windows program that makes the whole title from your own dump, with the game files already in it.
+
+1. Download `PokemonZAPS5Builder-<version>.exe` from the [latest release](https://github.com/CallMeBrado/PokemonZA-PS5-Recomp/releases/latest) and open it.
+2. Pick your dump: the folder with `updates/393216`, a folder that holds `exefs` and `romfs`, or a `.nup` package.
+3. Pick an output folder on an NTFS drive with about 25 GB free, and what to make: a folder, an `.exfat` or `.ffpkg` image for ShadowMountPlus, or an upload to the PS5 over FTP.
+4. Press **Build**. The first build downloads about 600 MB. You can stop and continue later.
+
+The title has the same ID as the normal download, so the PS5 can have one of them at a time. Your saves and settings stay. For an FTP upload, move the old `PPSA94013` folder out of `/data/homebrew/` first. If your [data folder](#saves-and-backups) is in it, move `za-data` into the new one.
+
 ## For developers
 
 [How the port works](docs/DEVELOPMENT.md) has the technical notes and the release steps, and [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md) the performance measurements.
@@ -219,6 +240,7 @@ If you enjoy the port, you can support its development on [Ko-fi](https://ko-fi.
 | [`horizon/`](horizon/) | The Switch services the game uses, such as saves, controllers, sound and network |
 | [`gfx-bridge/`](gfx-bridge/) | Graphics on the PS5's Vulkan driver, Port settings, the setup page and reports |
 | [`ps5/build/`](ps5/build/) | Scripts that build the title and the releases |
+| [`ps5/builder/`](ps5/builder/) | The Windows builder |
 | [`ps5/game-api/`](ps5/game-api/) | Connects the port to the game's code and checks your game files |
 | [`ps5/title/`](ps5/title/) | The app's profile, icon and art |
 | [`third_party/`](third_party/) | Code from other projects |

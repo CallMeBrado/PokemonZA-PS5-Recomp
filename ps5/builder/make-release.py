@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Assemble the Pokopia PS5 Builder release folder and zip.
+"""Assemble the Pokémon Z-A PS5 Builder release folder and zip.
 
-    python make-release.py --app <PokopiaPS5Builder.exe build folder> --out <dist folder>
+    python make-release.py --app <PokemonZAPS5Builder.exe build folder> --out <dist folder>
                            [--toolchain-zip toolchain-2.zip] [--python-zip python-...-embed-amd64.zip]
 
-Pass the pinned toolchain ZIP. The release workflow recovers it from the standalone builder.
+Pass the pinned toolchain ZIP. 
 Without --python-zip, the script fetches the pinned embedded Python ZIP.
 The result holds no game data: the builder makes everything game-derived on the user's PC.
 
-    PokopiaPS5Builder/
-      PokopiaPS5Builder.exe       the window (.NET Framework 4.8)
-      builder/                    pipeline.py, the exFAT writer, the default icon, shader order
+    PokemonZAPS5Builder/
+      PokemonZAPS5Builder.exe       the window (.NET Framework 4.8)
+      builder/                    pipeline.py, the exFAT writer, the default icon
       source/                     the port's sources the build compiles (source-files.txt)
       toolchain/                  PS5 SDK, RADV, native tooling (make-toolchain-pack.py)
       python/                     Python 3.13 embeddable (PSF license)
@@ -35,41 +35,38 @@ PYTHON = ("https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.
 # by ps5/build/build-native-tool.cmd; toolchain 1 was 1a1357e7...c6447684.
 TOOLCHAIN_SHA256 = "30cdc3daad163674c748ae04ce9b1f088cc8670ee3c489546ac1d4cb65749811"
 
-BUILDER_FILES = ["pipeline.py", "shader_order.txt", "default-icon0.png", "main-port.sites"]
+BUILDER_FILES = ["pipeline.py", "default-icon0.png", "main-port.sites"]
 
-README = """Pokopia PS5 Builder {version}
+README = """Pokémon Z-A PS5 Builder {version}
 
-Builds the PS5 version of Pokopia (PPSA94013) from your own copy of the game.
+Builds the PS5 version of Pokémon Legends: Z-A (PPSA94013) from your own copy of the game.
 
 You need
-  - a dump of Pokopia 2.0.1 (update 655360) made with your own console and keys:
-      <dump>\\base\\exefs and <dump>\\updates\\655360\\exefs (decrypted NSOs) and
-      <dump>\\updates\\655360\\romfs (extracted)
-    the same layout Pokopia PC 0.1.1 uses;
-  - Windows 10 or 11 (x64), about 45 GB free while it builds, an internet connection for the
-    first build (it downloads Pokopia PC 0.1.1's build tools from GitHub, about 170 MB).
-    Put the temporary files on an NTFS drive: translating the shaders writes hundreds of thousands
-    of small files, which an exFAT drive handles many times slower.
+  - a dump of the Nintendo Switch 2 Edition, version 2.0.2 (update 393216), made with your own console and keys:
+      <dump>\\updates\\393216\\exefs (decrypted NSOs) and <dump>\\updates\\393216\\romfs (extracted),
+      or a folder that holds exefs and romfs, or a .nup package;
+  - Windows 10 or 11 (x64), about 25 GB free while it builds, and an internet connection for the first build.
+    It downloads about 600 MB: build tools, and the translated shaders from the port's own release.
 
 Use
-  1. Run PokopiaPS5Builder.exe.
-  2. Pick the dump and a local output folder. The builder uses an extracted Control icon when
-     it finds one in your dump, with a built-in icon as the fallback. Choose an image to override it.
+  1. Run PokemonZAPS5Builder.exe.
+  2. Pick the dump and a local output folder.
   3. Choose the PPSA94013 folder, an exFAT image (.exfat), a UFS2 image (.ffpkg), or FTP upload.
-     For FTP, start the PS5's FTP server and enter its IP address (default port 2121). The title
-     is staged locally, then uploaded to /data/homebrew/PPSA94013 when that folder is free.
-  4. Press Build. The first build takes one to three hours, mostly for shader translation.
-     Stop at any time. Press Build again to continue where it stopped.
+     For FTP, start the PS5's FTP server and enter its IP address (default port 2121). The title is made on the
+     computer first, then uploaded to /data/homebrew/PPSA94013 when that folder is free.
+  4. Press Build. Stop at any time. Press Build again to continue where it stopped.
+
+The title has the same ID as the one from RecompStore, so a PS5 can have one of them at a time. Both use the same saves
+and settings in /data/pokemon-za.
 
 What it does
-  Checks the dump, translates the game code (Pokopia PC's lifter), translates all ~99,000 of the
-  game's shaders to SPIR-V and packs them, compiles and links the PS5 runtime with Zig's clang
-  and the PS5 payload SDK, signs eboot.bin, and adds the game data.
+  Checks the dump, translates the game code, compiles and links the PS5 runtime with Zig's clang and the PS5 payload
+  SDK, signs eboot.bin, and adds the shaders and your game data.
 
 Licences
-  The builder and the port: GPL-3.0-or-later (LICENSE). toolchain\\SOURCES.txt lists the
-  toolchain's sources and licences; python\\LICENSE.txt is Python's. Downloaded at build time:
-  Pokopia PC 0.1.1 (drakolordx7/switch2-recomp, GPL-3.0) and, for .ffpkg, UFS2Tool 4.1
+  The builder and the port: GPL-3.0-or-later (LICENSE). toolchain\\SOURCES.txt lists the toolchain's sources and
+  licences; python\\LICENSE.txt is Python's. nup-extract.exe contains Zstandard (BSD-3-Clause). Downloaded at build
+  time: Pokopia PC 0.1.1 and 0.2.0 (drakolordx7/switch2-recomp, GPL-3.0) and, for .ffpkg, UFS2Tool 4.1
   (SvenGDK/UFS2Tool, BSD-2-Clause).
 """
 
@@ -102,16 +99,17 @@ def main():
         if hashlib.file_digest(stream, "sha256").hexdigest() != TOOLCHAIN_SHA256:
             sys.exit(f"{toolchain_zip} does not match the pinned toolchain SHA-256")
 
-    root = a.out / "PokopiaPS5Builder"
+    root = a.out / "PokemonZAPS5Builder"
     if root.exists():
         shutil.rmtree(root)
     root.mkdir(parents=True)
 
-    for name in ("PokopiaPS5Builder.exe", "PokopiaPS5Builder.exe.config"):
+    for name in ("PokemonZAPS5Builder.exe", "PokemonZAPS5Builder.exe.config", "nup-extract.exe"):
         if (a.app / name).exists():
             shutil.copy2(a.app / name, root / name)
-    if not (root / "PokopiaPS5Builder.exe").exists():
-        sys.exit(f"{a.app} has no PokopiaPS5Builder.exe")
+    for name in ("PokemonZAPS5Builder.exe", "nup-extract.exe"):
+        if not (root / name).exists():
+            sys.exit(f"{a.app} has no {name}")
 
     builder = root / "builder"
     builder.mkdir()
@@ -140,7 +138,7 @@ def main():
         shutil.copy2(license_file, root / "LICENSE.txt")
         shutil.copy2(license_file, source / "LICENSE")
 
-    filename = "PokopiaPS5Builder-payload.zip" if a.launcher_payload else f"PokopiaPS5Builder-{VERSION}.zip"
+    filename = "PokemonZAPS5Builder-payload.zip" if a.launcher_payload else f"PokemonZAPS5Builder-{VERSION}.zip"
     archive = a.out / filename
     if archive.exists():
         archive.unlink()

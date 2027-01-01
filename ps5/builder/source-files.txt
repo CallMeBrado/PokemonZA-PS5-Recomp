@@ -193,6 +193,8 @@ ps5/game-api/game_loader.c
 ps5/game-api/pokopia_game_api.h
 ps5/game.json
 ps5/game_profile.py
+ps5/recomp-games/patch_upstream.py
+ps5/recomp-games/za/config.py
 ps5/relaunch/relaunch_elf.inc
 ps5/shaders/fe57ca4bcb0157a4.spv
 ps5/title/param.json

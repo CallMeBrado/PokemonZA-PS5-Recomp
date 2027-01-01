@@ -21,9 +21,9 @@ if ([string]::Equals($source, $destination, [StringComparison]::OrdinalIgnoreCas
 # Reflection-only loading makes the manifest resources available without running
 # the launcher. Verify the bytes on disk before publishing the sibling file.
 $assembly = [Reflection.Assembly]::ReflectionOnlyLoadFrom($source)
-$resource = $assembly.GetManifestResourceStream('PokopiaPS5Builder.ToolchainZip')
+$resource = $assembly.GetManifestResourceStream('PokemonZAPS5Builder.ToolchainZip')
 if ($null -eq $resource) {
-    throw 'The launcher has no embedded PokopiaPS5Builder.ToolchainZip resource.'
+    throw 'The launcher has no embedded PokemonZAPS5Builder.ToolchainZip resource.'
 }
 $temporary = $null
 try {

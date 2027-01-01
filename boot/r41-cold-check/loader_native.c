@@ -82,6 +82,7 @@
 #include "../../horizon/stpl.h"
 #include "../../gfx-bridge/account.h"
 #include "../../gfx-bridge/fsp.h"
+#include "../../gfx-bridge/romfs.h"
 #include "../../gfx-bridge/live_compute.h"
 #include "../../gfx-bridge/live_texture_upload.h"
 #ifdef POKOPIA_AUDIO_OUT
@@ -5279,6 +5280,9 @@ static NvnFrontReplyKind present_nvn_frame_execute(const uint64_t x[32])
         }
     }
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+        /* The frame is not shown, but the game gets its image back: with all of them held here, its next acquire
+         * fails and it presents an image that does not exist. */
+        release_nvn_image(x[1], index);
         fprintf(probe_log, "Live PS4 VideoOut present failed (%d)\n", result);
 #if defined(__PROSPERO__)
         {
@@ -7378,6 +7382,13 @@ static bool init_fsp(ServiceSession *slot)
     if (pokopia_game_romfs_dir) /* the player's own romfs, next to the shipped module */
         root = pokopia_game_romfs_dir;
 #endif
+#endif
+#ifndef _WIN32
+    static bool mods_added;
+    if (!mods_added) {
+        mods_added = true;
+        hzn_romfs_add_mods("/data/pokemon-za/mods", probe_log);
+    }
 #endif
     hzn_fsp_init(&shared->service.fsp, root, write_guest, clone_fsp, shared);
 #if defined(__PROSPERO__)

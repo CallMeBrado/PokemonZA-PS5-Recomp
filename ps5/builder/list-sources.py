@@ -27,7 +27,7 @@ SCRIPTS = [
     "third_party/mihawkgen/models/network.fgw", "third_party/mihawkgen/LICENSE.md", "third_party/lsfg/LICENSE", "third_party/lsfg/README.md", "ps5/title/splash/splash.qoi",
     "cpu-probe/generate.py", "loader-probe/prepare.py", "sdk-bringup/worker-site.py",
     "sdk-bringup/graphics-sites.py", "gfx-bridge/build-romfs-index.py",
-    "ps5/game.json", "ps5/game_profile.py", "ps5/game-api/game_exports.cpp", "ps5/game-api/pokopia_game_api.h", "ps5/builder/VERSION",
+    "ps5/game.json", "ps5/game_profile.py", "ps5/recomp-games/patch_upstream.py", "ps5/recomp-games/za/config.py", "ps5/game-api/game_exports.cpp", "ps5/game-api/pokopia_game_api.h", "ps5/builder/VERSION",
 ]
 # Made from the dump by the builder: never shipped.
 GENERATED = ("cpu-probe/generated/", "loader-probe/generated/", "gfx-bridge/generated/", "gfx-bridge/sdk-graphics.inc", "gfx-bridge/sdk-worker.inc",

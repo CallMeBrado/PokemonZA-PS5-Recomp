@@ -71,5 +71,14 @@ The RecompStore zip has two halves:
 2. `ps5/build/make-store-game.py` adds the translated game code (`port/za-game.elf`), all 20,444 translated shaders
    and a filled pipeline cache. Its guard refuses the game's executables and assets.
 
-The version is in `ps5/builder/VERSION`, the notes in `docs/releases/`. The Windows builder in `ps5/builder/` is not
-part of the release.
+The version is in `ps5/builder/VERSION`, the notes in `docs/releases/`. The Windows builder is made with:
+
+```
+ps5\builder\build-nup-extract.cmd
+dotnet build ps5/builder/app/PokemonZAPS5Builder.csproj -c Release -o build/app
+copy ps5\builder\out\nup-extract.exe build\app
+python ps5/builder/make-release.py --launcher-payload --app build/app --out dist --toolchain-zip toolchain-2.zip
+dotnet build ps5/builder/standalone/PokemonZAPS5Builder.Standalone.csproj -c Release -o dist/standalone -p:PayloadPath=<full path of dist/PokemonZAPS5Builder-payload.zip> -p:ToolchainPath=<full path of toolchain-2.zip>
+```
+
+It takes the translated shaders and the pipeline cache from the release pinned in `pipeline.py` (`DOWNLOADS["shaders"]`).

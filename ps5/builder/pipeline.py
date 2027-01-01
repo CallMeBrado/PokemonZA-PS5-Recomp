@@ -2,29 +2,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pokemon Legends: Z-A PS5 builder: turns the user's own dump (ps5/game.json) into the PS5 title PPSA94013.
 
-Run by PokopiaPS5Builder.exe with the bundled Python, or by hand:
+Run by PokemonZAPS5Builder.exe with the bundled Python, or by hand:
 
     python -I pipeline.py --dump <dump folder> --out <output folder>
                           [--formats folder,exfat,ffpkg,ftp,store] [--ps5-ip host[:port]] [--icon icon0.png] [--jobs N] [--keep]
 
-The dump folder holds base/ and updates/<update>/ (ps5/game.json): updates/<update>/exefs
-(decrypted NSOs) and updates/<update>/romfs. Nothing of the game ships with the builder; every
-game-derived file is made here, from the dump.
+The dump is a folder with base/ and updates/<update>/ (ps5/game.json), a folder with exefs/ (decrypted NSOs) and
+romfs/, or a .nup package. Nothing of the game ships with the builder; every game-derived file is made here.
 
 Steps (each one is resumable: a step counts once its marker is in <out>/work/done):
-  verify    the ExeFS against Pokopia PC 0.1.1's dump_hashes.json; romfs present
-  tools     Pokopia PC 0.1.1 (zig, lifter, shader translator) and the switch2-recomp 0.2.0 sources,
+  verify    the ExeFS against ps5/game.json; romfs present
+  tools     Pokopia PC 0.1.1 (zig, lifter) and the switch2-recomp 0.2.0 sources,
             downloaded once into the builder's cache and checked against pinned SHA-256s
   source    a private copy of the port's sources, where the generators write
   lift      main (switch2-recomp 0.2.0), sdk (Pokopia PC 0.1.1's lifter + the port's graphics sites)
   generate  rtld and the module images (cpu-probe/generate.py, loader-probe/prepare.py)
-  shaders   extract_corpus -> spirv_harness --batch -> pack-shaders (zlib), every shader of the game
+  shaders   the translated shaders and compiled pipelines of the port's release, downloaded once
   build     winbuild.py: compile, link, sign
   title     <out>/PPSA94013: eboot.bin, sce_sys, sce_module, modules, shaders, romfs
   export    the folder, an exFAT image and/or a UFS2 .ffpkg (both for ShadowMountPlus)
-  store     the game package for RecompStore (<out>/PokopiaGamePackage): the game as a module the
-            store-installed runtime (PPSA94013) loads, with modules, shaders and romfs. The player
-            picks this folder in RecompStore > Pokopia > Your game files.
+  store     the game module by itself (<out>/PokopiaGamePackage), for ps5/build/make-store-game.py
 
 Lines on stdout for the app: @progress <step> <done> <total> <text>  |  @log <text>  |  @error <text>
 |  @done <path>. A file <out>/work/cancel stops the build (exit 2); running it again continues.
@@ -55,24 +52,25 @@ APP = HERE.parent                      # the builder's folder: builder/, source/
 TITLE_ID = "PPSA94013"
 FTP_ROOT = "/data/homebrew"
 FTP_PORT = 2121
-sys.path.insert(0, str(HERE.parent))   # ps5/game_profile.py (source tree), or builder/ beside it (release)
+# ps5/: beside this folder in the source tree, in source/ in a release
+PS5 = HERE.parent if (HERE.parent / "game_profile.py").is_file() else APP / "source/ps5"
+sys.path.insert(0, str(PS5))
 from game_profile import GAME, PROFILE  # noqa: E402
 
 GAME_VERSION = GAME.update
 FORMAT = 1                             # bump when the work layout changes: older work folders start over
 
-# Downloads, pinned. Pokopia PC (drakolordx7/switch2-recomp, GPL-3.0) provides zig, the lifter, the shader
-# translator and its Python; its 0.2.0 sources provide the lifter the port's main/subsdk0 build uses.
+# Downloads, pinned. Pokopia PC (drakolordx7/switch2-recomp, GPL-3.0) provides zig, the lifter
+# and its Python; its 0.2.0 sources provide the lifter the port's main/subsdk0 build uses.
 DOWNLOADS = {
     "recomp": ("https://github.com/drakolordx7/switch2-recomp/releases/download/v0.1.1/PokopiaRecomp-0.1.1-win64.zip",
                "170493047c51608e570dd081b57e4a1b80b665e54a9b6fdaa071df95a4674258", "PokopiaRecomp-0.1.1-win64.zip"),
     "upstream": ("https://github.com/drakolordx7/switch2-recomp/archive/refs/tags/v0.2.0.tar.gz",
                  "396728c6027c09540afaaf95690228d4b0ce19fcafa6e54bfa33487072b21668", "switch2-recomp-0.2.0.tar.gz"),
-    # 227 translated shaders the game builds while it runs (the console dumped them as missing), so the dump scan
-    # cannot find them; the store release's port/shaders pack has them too. Without them a full title draws the
-    # world white with black objects (issue #6).
-    "extra_shaders": ("https://github.com/CallMeBrado/Pokopia-PS5-Recomp/releases/download/extra-shaders-1/extra-shaders-1.zip",
-                      "6a3fcd7836e7782f23e355cdc05c3e22683c8c522d3326169542b79a47f8fba3", "extra-shaders-1.zip"),
+    # The translated shaders and the compiled pipelines come from the port's own release: finding them in a dump takes
+    # a decompressor that cannot be shipped with the builder. Any release's do; a newer one only has more of them.
+    "shaders": ("https://github.com/CallMeBrado/PokemonZA-PS5-Recomp/releases/download/v1.0.3/PPSA94013-1.0.3.zip",
+                "a3f7ed8f374bf117a8ea1ebe56c16a9257be537d70227c05848cf072fc2e9fc0", "PPSA94013-1.0.3.zip"),
     "ufs2tool": ("https://github.com/SvenGDK/UFS2Tool/releases/download/v4.1/win-x64-selfcontained.zip",
                  "e772e1bbef2609c1afb19ae9d5acccc0b62770c88a3494bca525e4116846628b", "UFS2Tool-4.1-win-x64.zip"),
 }
@@ -180,21 +178,6 @@ def sha256(path):
     return h.hexdigest()
 
 
-def filesystem(path):
-    """The file system of the volume holding path ("NTFS", "exFAT", ...), or "" when unknown."""
-    if os.name != "nt":
-        return ""
-    import ctypes
-    root = ctypes.create_unicode_buffer(260)
-    name = ctypes.create_unicode_buffer(64)
-    k32 = ctypes.windll.kernel32
-    if not k32.GetVolumePathNameW(str(path), root, 260):
-        return ""
-    if not k32.GetVolumeInformationW(root, None, 0, None, None, None, name, 64):
-        return ""
-    return name.value
-
-
 def free_gib(path):
     return shutil.disk_usage(path).free / 2**30
 
@@ -256,10 +239,14 @@ class Builder:
         self.dump = Path(a.dump).resolve()
         self.out = Path(a.out).resolve()
         self.work = Path(a.work).resolve() if a.work else self.out / "work"
+        # A .nup file: its exefs\ and romfs\ are extracted into the work folder first (extract_nup)
+        self.nup = self.dump if self.dump.is_file() and self.dump.suffix.lower() == ".nup" else None
+        if self.nup:
+            self.dump = self.work / "nup"
         self.formats = [f for f in a.formats.split(",") if f]
         if not self.formats or set(self.formats) - {"folder", "exfat", "ffpkg", "ftp", "store"}:
             raise Fail("Choose at least one valid export format: folder, exfat, ffpkg, ftp or store.")
-        # store alone needs no full title (no runtime build, no 15 GiB title folder)
+        # store alone needs no full title (no runtime build, no title folder)
         self.full_title = bool(set(self.formats) - {"store"})
         self.ftp_endpoint = ftp_endpoint(a.ps5_ip) if "ftp" in self.formats else None
         self.icon = Path(a.icon).resolve() if a.icon else None
@@ -271,8 +258,8 @@ class Builder:
         self.recomp_dir = Path(a.recomp).resolve() if a.recomp else None
         self.shader_pack = Path(a.shader_pack).resolve() if a.shader_pack else None
         self.no_shaders = a.no_shaders
-        self.exefs = self.dump / "updates" / GAME_VERSION / "exefs"
-        self.romfs = self.dump / "updates" / GAME_VERSION / "romfs"
+        game = self.dump if self.nup or (self.dump / "exefs/main").is_file() else self.dump / "updates" / GAME_VERSION
+        self.exefs, self.romfs = game / "exefs", game / "romfs"
         self.src = self.work / "src"
         self.done_dir = self.work / "done"
         self.runner = None
@@ -291,14 +278,43 @@ class Builder:
         that Python carries (site-packages). The builder's bundled Python only runs this script."""
         return [str(self.recomp / "tools/python/python.exe"), "-I"]
 
+    # --- .nup -------------------------------------------------------------------------------------
+    def extract_nup(self):
+        """The .nup's game exefs and romfs folders into <work>/nup, with nup-extract.exe (zstd-compressed files unpacked).
+        Done again only when the .nup changes."""
+        st = self.nup.stat()
+        source = f"{self.nup}|{st.st_size}|{int(st.st_mtime)}"
+        marker = self.dump / ".from-nup"
+        if marker.is_file() and marker.read_text(encoding="utf-8") == source and (self.exefs / "main").is_file():
+            return
+        tool = next((p for p in (APP / "nup-extract.exe", HERE / "nup-extract.exe", HERE / "out" / "nup-extract.exe")
+                     if p.is_file()), None)
+        if not tool:
+            raise Fail("nup-extract.exe is missing from the builder's folder. Download the builder again, or extract "
+                       "the .nup's exefs and romfs yourself and pick that folder.")
+        if free_gib(self.work) < st.st_size / 2**30 * 1.1 + 25:
+            say("log", f"The .nup is extracted into {self.dump} first: that needs about {st.st_size / 2**30:.0f} GiB "
+                       "more free space on top of the build's 25 GiB.")
+        shutil.rmtree(self.dump, ignore_errors=True)
+        self.dump.mkdir(parents=True, exist_ok=True)
+        say("log", f"Extracting the game files from {self.nup.name}")
+
+        def line(text):
+            parts = text.split(" ", 2)
+            if parts[0] == "file" and len(parts) == 3 and "/" in parts[1]:
+                done, total = parts[1].split("/")
+                progress("verify", int(done) - 1, int(total), f"Extracting the .nup: {parts[2]}")
+
+        self.runner.run([tool, self.nup, self.dump], "Extracting the .nup", on_line=line)
+        marker.write_text(source, encoding="utf-8")
+
     # --- verify -------------------------------------------------------------------------------
     def verify(self):
         if not self.exefs.is_dir():
             raise Fail(f"{self.exefs} was not found. Pick the dump folder that holds base\\ and updates\\{GAME_VERSION}\\ "
                        f"({GAME.title}, update {GAME_VERSION}).")
         if not (self.romfs / GAME.romfs_marker).is_file():
-            raise Fail(f"{self.romfs} has no {GAME.romfs_marker}. Extract the update's romfs (decrypted) into "
-                       f"updates\\{GAME_VERSION}\\romfs.")
+            raise Fail(f"{self.romfs} has no {GAME.romfs_marker}. Extract the update's romfs (decrypted) there.")
         head = (self.exefs / "main").read_bytes()[:0x60] if (self.exefs / "main").is_file() else b""
         if head[:4] != b"NSO0":
             raise Fail("exefs\\main is not a decrypted NSO. Extract the game files with your own keys first.")
@@ -366,8 +382,7 @@ class Builder:
                         z.extract(member, self.cache)
                 (self.recomp / ".complete").write_text("ok\n")
         self.upstream_tar = self.fetch("upstream")
-        for need in ("tools/python/python.exe", "tools/build/zig/zig.exe", "tools/build/recomp/nxrecomp", "tools/spirv_harness/spirv_harness.exe",
-                     "tools/shaders/extract_corpus.py", "tools/build/dump_hashes.json"):
+        for need in ("tools/python/python.exe", "tools/build/zig/zig.exe", "tools/build/recomp/nxrecomp"):
             if not (self.recomp / need).exists():
                 raise Fail(f"{self.recomp / need} is missing; delete {self.recomp} and run again.")
         self.zig = self.recomp / "tools/build/zig/zig.exe"
@@ -451,8 +466,8 @@ class Builder:
         stamp = "ok " + hashlib.sha256(Path(sites).read_bytes()).hexdigest() + "\n" if name == "main" and sites else "ok\n"
         if lifter == "upstream":   # Z-A: the game profile's extra entries translate the module again when they change
             # ... and so do changes to the lifter patch or the game's lifter config
-            extra = b"".join(p.read_bytes() for p in (PROFILE, HERE.parent / "recomp-games/patch_upstream.py",
-                                                        HERE.parent / "recomp-games" / GAME.id / "config.py")
+            extra = b"".join(p.read_bytes() for p in (PROFILE, PS5 / "recomp-games/patch_upstream.py",
+                                                        PS5 / "recomp-games" / GAME.id / "config.py")
                              if p.exists())
             stamp = stamp.rstrip("\n") + " " + hashlib.sha256(extra).hexdigest() + "\n"
         marker = out / ".lifted"
@@ -543,115 +558,33 @@ class Builder:
                     shutil.copy2(self.shader_pack / name, pack / name)
             self.mark("shaders")
             return
-        corpus, spirv, pack = self.work / "corpus", self.work / "spirv", self.work / "shaders"
-        tools = self.recomp / "tools"
-        if not (corpus / ".complete").exists():
-            progress("shaders", 0, 3, "Finding the game's shaders")
-            if corpus.exists():
-                shutil.rmtree(corpus)
-
-            def scan(line):
-                parts = line.split()
-                if len(parts) == 3 and parts[0] == "scan:":
-                    progress("shaders", int(parts[1]), int(parts[2]), f"Finding the game's shaders: {parts[1]} of {parts[2]} files")
-            self.runner.run(self.python() + [tools / "shaders/extract_corpus.py", "--romfs", self.romfs, "--main",
-                                             self.exefs / "main", "--out", corpus, "--jobs", min(self.jobs, 8), "--progress"],
-                            "Finding shaders", env=self.env, on_line=scan)
-            (corpus / ".complete").write_text("ok\n")
-        if not (spirv / ".complete").exists():
-            total = max(1, sum(1 for _ in open(corpus / "unique.tsv", encoding="utf-8")) - 1)
-            seen = [0]
-
-            def translated(line):
-                seen[0] += 1
-                if seen[0] % 50 == 0:
-                    progress("shaders", min(seen[0], total), total, f"Translating shaders: {min(seen[0], total)} of {total}")
-            # As Pokopia PC 0.1.1's launcher runs it (--no-val: no SPIR-V validator pass).
-            self.runner.run([tools / "spirv_harness/spirv_harness.exe", "--batch", corpus, "--out", spirv,
-                             "--jobs", self.jobs, "--no-val"], "Translating shaders", env=self.env, on_line=translated)
-            (spirv / ".complete").write_text("ok\n")
-        progress("shaders", 0, 1, "Packing the shaders")
-        order = HERE / "shader_order.txt"
-        cmd = self.python() + [self.src / "ps5/build/pack-shaders.py", "--spirv", spirv, "--out", pack, "--jobs", self.jobs]
-        if order.exists():
-            cmd += ["--order", order]
-
-        def packed(line):
-            if line.startswith("packed "):
-                done, total = line.split()[1].rstrip(":").split("/")
-                progress("shaders", int(done), int(total), f"Packing shaders: {done} of {total}")
-        self.runner.run(cmd, "Packing shaders", env=self.env, on_line=packed)
-        if not self.keep:
-            shutil.rmtree(spirv, ignore_errors=True)
-            shutil.rmtree(corpus, ignore_errors=True)
+        progress("shaders", 0, 1, "Getting the translated shaders")
+        port = self.port_files()
+        pack = self.work / "shaders"
+        pack.mkdir(parents=True, exist_ok=True)
+        for name in ("shaders.spvpack", "results.tsv"):
+            (pack / name).unlink(missing_ok=True)
+            try:
+                os.link(port / "shaders" / name, pack / name)
+            except OSError:
+                shutil.copy2(port / "shaders" / name, pack / name)
+        progress("shaders", 1, 1, "Shaders ready")
         self.mark("shaders")
 
-    def extra_shaders(self):
-        """Append the shaders of the extra-shaders pack that the game's own pack lacks (entries copied as they are,
-        4-aligned). Its own step, so a build that packed its shaders before this existed gets them on resume."""
-        if self.is_done("extra-shaders-1"):
-            return
-        progress("shaders", 0, 1, "Adding the shaders the game builds while it runs")
-        dest = self.cache / "extra-shaders-1"
-        if not (dest / "shaders/results.tsv").is_file():
+    def port_files(self):
+        """The release's port/ folder (shaders/ and graphics-v1.cache), unpacked once into the cache."""
+        dest = self.cache / ("port-" + DOWNLOADS["shaders"][1][:12])
+        if not (dest / ".complete").exists():
             shutil.rmtree(dest, ignore_errors=True)
-            with zipfile.ZipFile(self.fetch("extra_shaders")) as z:
-                z.extractall(dest)
-        pack = self.work / "shaders"
-
-        def index(path):
-            with open(path, encoding="utf-8") as f:
-                header = f.readline().rstrip("\n").split("\t")
-                return header, [line.rstrip("\n").split("\t") for line in f if line.strip()]
-        header, rows = index(pack / "results.tsv")
-        have = {r[0] for r in rows}
-        x_header, x_rows = index(dest / "shaders/results.tsv")
-        x = {name: i for i, name in enumerate(x_header)}
-        if "spv_zbytes" not in header or "spv_zbytes" not in x:
-            raise Fail("The shader packs are not both compressed; build the shaders again.")
-        for name in ("shaders.spvpack", "results.tsv"):
-            if os.stat(pack / name).st_nlink > 1:   # hard-linked (--shader-pack, a title folder): append to our own copy
-                tmp = pack / (name + ".own")
-                shutil.copy2(pack / name, tmp)
-                os.replace(tmp, pack / name)
-        added = []
-        with open(dest / "shaders/shaders.spvpack", "rb") as source, open(pack / "shaders.spvpack", "ab") as out:
-            offset = out.seek(0, os.SEEK_END)
-            if offset % 4:
-                out.write(b"\0" * (-offset % 4))
-                offset += -offset % 4
-            for row in x_rows:
-                if row[0] in have:
-                    continue
-                stored = int(row[x["spv_zbytes"]])
-                stored += -stored % 4
-                source.seek(int(row[x["spv_offset"]]))
-                blob = source.read(stored)
-                if len(blob) != stored:
-                    raise Fail(f"extra-shaders-1.zip: shader {row[0]} is cut short; delete {dest} and run again.")
-                out.write(blob)
-                fields = {name: row[i] for i, name in enumerate(x_header) if i < len(row)}
-                fields["spv_offset"] = str(offset)
-                added.append("\t".join(fields.get(name, "") for name in header))
-                offset += stored
-        if added:   # the index last: an entry is listed only once its bytes are in the pack
-            with open(pack / "results.tsv", "rb") as f:
-                f.seek(-1, os.SEEK_END)
-                ends_in_newline = f.read(1) == b"\n"
-            with open(pack / "results.tsv", "a", encoding="utf-8", newline="\n") as f:
-                f.write(("" if ends_in_newline else "\n") + "\n".join(added) + "\n")
-        say("log", f"Added {len(added)} shaders the game builds while it runs ({len(x_rows) - len(added)} were found already)")
-        # A title folder from an earlier run holds its own copy of the pack when it could not hard-link it.
-        title_shaders = self.out / TITLE_ID / "shaders"
-        for name in ("shaders.spvpack", "results.tsv") if title_shaders.is_dir() else ():
-            target = title_shaders / name
-            if target.exists() and not os.path.samefile(target, pack / name):
-                target.unlink()
-                try:
-                    os.link(pack / name, target)
-                except OSError:
-                    shutil.copy2(pack / name, target)
-        self.mark("extra-shaders-1")
+            with zipfile.ZipFile(self.fetch("shaders")) as z:
+                for name in ("shaders/shaders.spvpack", "shaders/results.tsv", "graphics-v1.cache"):
+                    self.runner.check()
+                    path = dest / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with z.open(f"{TITLE_ID}/port/{name}") as source, open(path, "wb") as out:
+                        shutil.copyfileobj(source, out, 1 << 20)
+            (dest / ".complete").write_text("ok\n")
+        return dest
 
     # --- build --------------------------------------------------------------------------------
     def build(self):
@@ -659,7 +592,7 @@ class Builder:
             self.winbuild([], "Building eboot.bin", "build")
             self.mark("build")
         if "store" in self.formats and not self.is_done("package"):
-            self.winbuild(["--only", "package"], "Building the RecompStore game package", "store")
+            self.winbuild(["--only", "package"], "Building the game module", "store")
             self.mark("package")
 
     def winbuild(self, extra, what, step):
@@ -714,6 +647,10 @@ class Builder:
                 os.replace(tmp, dest_icon)
             finally:
                 tmp.unlink(missing_ok=True)
+        if not self.no_shaders and not self.shader_pack:
+            (folder / "port").mkdir(exist_ok=True)
+            shutil.copy2(self.port_files() / "graphics-v1.cache", folder / "port/graphics-v1.cache")
+        shutil.copy2(self.src / "ps5/title/splash/splash.qoi", folder / "splash.qoi")
         if self.is_done("title") and (folder / "romfs").is_dir():
             return folder
         shutil.rmtree(folder / "romfs", ignore_errors=True)
@@ -737,7 +674,7 @@ class Builder:
         """<out>/PokopiaGamePackage from winbuild (pokopia-game.json + <package-id>/ with the module, modules
         and shaders), plus the game's romfs. Hard links where the dump is on the same NTFS volume."""
         root = self.out / "PokopiaGamePackage"
-        packages = [p for p in root.glob("*") if (p / "pokopia-game.elf").is_file()] if root.is_dir() else []
+        packages = [p for p in root.glob("*") if (p / "za-game.elf").is_file()] if root.is_dir() else []
         if len(packages) != 1 or not (root / "pokopia-game.json").is_file():
             (self.done_dir / "package").unlink(missing_ok=True)
             raise Fail(f"{root} is incomplete; run the build again.")
@@ -760,8 +697,6 @@ class Builder:
             done += p.stat().st_size
             progress("store", done >> 20, max(total >> 20, 1), f"Adding the game data: {done >> 20} of {total >> 20} MiB")
         self.mark("store")
-        say("log", f"RecompStore game package: {root}. Copy this folder to a USB drive (or the PS5) and pick it in "
-                   "RecompStore > Pokopia > Your game files.")
         return root
 
     def export_exfat(self, folder):
@@ -910,27 +845,26 @@ class Builder:
             with ftp_session(self.ftp_endpoint) as ftp:
                 ftp_destination(ftp)
         stamp_path = self.work / "state.json"
+        if self.nup:
+            self.extract_nup()
+            if stamp_path.exists() and json.loads(stamp_path.read_text(encoding="utf-8")).get("dump") != str(self.nup):
+                (self.done_dir / "verify").unlink(missing_ok=True)  # another .nup: check its files again
         if not self.is_done("verify"):
             self.verify()
             self.mark("verify")
         self.tools()
-        stamp = {"format": FORMAT, "main_build_id": MAIN_BUILD_ID, "dump": str(self.dump)}
+        stamp = {"format": FORMAT, "main_build_id": MAIN_BUILD_ID, "dump": str(self.nup or self.dump)}
         old = json.loads(stamp_path.read_text(encoding="utf-8")) if stamp_path.exists() else None
         if old != stamp:
-            for d in ("src", "lift", "corpus", "spirv", "shaders", "build", "title"):
+            for d in ("src", "lift", "shaders", "build", "title"):
                 shutil.rmtree(self.work / d, ignore_errors=True)
             for marker in list(self.done_dir.glob("*")) if self.done_dir.exists() else []:
                 if marker.name != "verify":
                     marker.unlink()
             stamp_path.write_text(json.dumps(stamp, indent=1), encoding="utf-8")
-        fs = filesystem(self.work)
-        if fs and fs != "NTFS" and not self.is_done("shaders"):
-            say("log", f"The temporary files are on a {fs} drive ({self.work}). Translating the shaders writes hundreds "
-                       "of thousands of small files, which is many times slower there than on NTFS: pick a temporary "
-                       "folder on an NTFS drive if you can.")
-        if free_gib(self.work) < 45 and not self.is_done("shaders"):
-            say("log", f"Only {free_gib(self.work):.0f} GiB free for the temporary files; the build needs about 45 GiB "
-                       "while it runs (the finished title is about 15 GiB).")
+        if free_gib(self.work) < 25 and not self.is_done("build"):
+            say("log", f"Only {free_gib(self.work):.0f} GiB free for the temporary files; the build needs about 25 GiB "
+                       "while it runs (the finished title is about 6.5 GiB).")
         t0 = time.time()
         self.make_source()
         self.lift()
@@ -983,8 +917,7 @@ def wanted_recomp_file(name):
         return True
     if rel.startswith("tools/build/zig/"):
         return rel in ("tools/build/zig/zig.exe", "tools/build/zig/LICENSE") or rel.startswith("tools/build/zig/lib/include/")
-    return rel.startswith(("tools/build/recomp/", "tools/build/dump_hashes.json", "tools/spirv_harness/", "tools/shaders/",
-                           "tools/python/"))
+    return rel.startswith(("tools/build/recomp/", "tools/python/"))
 
 
 def lift_one(recomp, args):
@@ -1002,8 +935,7 @@ def main():
     ap.add_argument("--formats", default="folder")
     ap.add_argument("--ps5-ip", help="PS5 FTP IP address or hostname, optionally with a port (default 2121)")
     ap.add_argument("--icon")
-    ap.add_argument("--work", help="temporary files (default <out>/work), best on an NTFS drive: the shader steps "
-                                   "write hundreds of thousands of small files, which exFAT handles very slowly")
+    ap.add_argument("--work", help="temporary files (default <out>/work), best on an NTFS drive")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--keep", action="store_true", help="keep the intermediate files (lifted code, SPIR-V, objects)")
     ap.add_argument("--cache", help=argparse.SUPPRESS)

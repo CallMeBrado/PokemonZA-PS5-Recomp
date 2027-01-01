@@ -1022,7 +1022,7 @@ static void test_storage_outputs(void)
     assert(draw.extent.width == 480 && draw.extent.height == 270);
 }
 
-/* Objects the game freed or remade between its submit and the worker's turn. */
+/* Objects the game freed or remade between recording a list, submitting it and the worker's turn. */
 static uint64_t live_sync_owner = 2;
 static void *live_sync;
 static unsigned syncs_run;
@@ -1070,7 +1070,7 @@ static void test_lost_objects(void)
     assert(replay);
     replay->config.read_guest = test_read_guest;
     replay->config.sync = count_sync;
-    assert(run_list(replay, 2, &list, NULL) != NVN_FRONT_HANDLED && !syncs_run); /* the submit check still refuses */
+    assert(run_list(replay, 2, &list, NULL) == NVN_FRONT_HANDLED && !syncs_run); /* the submit check lets it through */
     PassState pass = {0};
     assert(run_list(replay, 2, &list, &pass) == NVN_FRONT_HANDLED && syncs_run == 1);
     free(replay);

@@ -6295,10 +6295,11 @@ static void apply_texture_bindings(const PassState *pass, unsigned stage, uint64
     }
 }
 
-/* Says which operation failed at execution and, for clears and fences, whether its object was freed or remade. */
-static void note_lost_operation(NvnReplay *replay, OperationKind kind, NvnFrontReplyKind result, const uint8_t *data)
+/* Says which operation failed, at the submit or at execution, and, for clears and fences, whether its object was freed or remade. */
+static void note_lost_operation(NvnReplay *replay, OperationKind kind, NvnFrontReplyKind result, const uint8_t *data,
+                                bool execute)
 {
-    note_skip("operation failed at execution and was skipped");
+    note_skip(execute ? "operation failed at execution and was skipped" : "operation failed at the submit and is skipped");
     static unsigned logged;
     if (!nvn_replay_error_log || logged >= 32)
         return;
@@ -6327,8 +6328,8 @@ static void note_lost_operation(NvnReplay *replay, OperationKind kind, NvnFrontR
     }
     if ((kind == OP_CLEAR || kind == OP_DEPTH_CLEAR) && nvn_front_get_texture(replay->config.front, address, &texture))
         current = texture.native;
-    fprintf(nvn_replay_error_log, "Replay operation kind=%d failed result=%d object=%#llx recorded=%p now=%p; skipped\n",
-            (int)kind, (int)result, (unsigned long long)address, recorded, current);
+    fprintf(nvn_replay_error_log, "Replay operation kind=%d failed at %s result=%d object=%#llx recorded=%p now=%p; skipped\n",
+            (int)kind, execute ? "execution" : "submit", (int)result, (unsigned long long)address, recorded, current);
     fflush(nvn_replay_error_log);
 }
 
@@ -6434,12 +6435,10 @@ static NvnFrontReplyKind run_list(NvnReplay *replay, uint64_t device, const Reco
         if (counted)
             ++nvn_replay_op_calls[kind][execute];
         if (result != NVN_FRONT_HANDLED) {
-            if (!execute)
-                return result;
-            /* The list passed its check when the game submitted it, but the game can free or remake an object
-             * (seen at scene changes) before the worker gets here. Skip only this operation: stopping would also
-             * drop every later draw and fence of the job. */
-            note_lost_operation(replay, kind, result, data);
+            /* The game can free or remake an object (seen at scene changes) between recording a list and submitting
+             * it, or before the worker gets here. Skip only this operation: refusing the list stops the game, and
+             * stopping here would also drop every later draw and fence of the job. */
+            note_lost_operation(replay, kind, result, data, execute);
         }
         if (execute && replay->config.execute_yield)
             replay->config.execute_yield(replay->config.opaque);
@@ -6499,7 +6498,7 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint64_t que
                 (unsigned long long)begin, (unsigned long long)replay->next_handle, marked);
     const uint64_t submit_start = replay_now_ns();
     NvnFrontReplyKind result = NVN_FRONT_INVALID_GUEST;
-    /* Validate every handle and pool before making any GPU writes. */
+    /* Check every handle and object before making any GPU writes. What is gone is skipped when the lists run. */
     for (uint32_t i = 0; i < count; ++i) {
         const RecordedList *list = command_at(replay, handles, i, device);
         if (!list) {
@@ -6511,8 +6510,15 @@ static NvnFrontReplyKind submit(NvnReplay *replay, uint64_t device, uint64_t que
                 note_skip("submit: command list was evicted from the list cache");
                 continue;
             }
-            result = NVN_FRONT_INVALID_GUEST;
-            goto done;
+            note_skip("submit: not a command list");
+            static unsigned logged;
+            if (nvn_replay_error_log && logged < 16) {
+                ++logged;
+                fprintf(nvn_replay_error_log, "Submit: %u/%u is not a command list: %#llx next=%#llx; skipped\n", i, count,
+                        (unsigned long long)handle, (unsigned long long)replay->next_handle);
+                fflush(nvn_replay_error_log);
+            }
+            continue;
         }
         batch[i] = list;
         ((RecordedList *)list)->last_use = ++replay->use_clock;

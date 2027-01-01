@@ -10,6 +10,7 @@ The project as a whole is licensed under the GNU General Public License, version
 | AMD FidelityFX Super Resolution 1 (`ffx_a.h`, `ffx_fsr1.h`) | `gfx-bridge/shaders/ffx/` | MIT, Copyright (c) 2021 Advanced Micro Devices, Inc. |
 | DejaVu Sans 2.37 glyphs, rasterised into `gfx-bridge/osk_font.h` | `gfx-bridge/osk_font.h` | Bitstream Vera Fonts license; DejaVu changes are public domain (full notice in the header) |
 | Mesa RADV Vulkan driver (PS5 port), linked into the title | built separately (`PS5_Vulkan`) | MIT |
+| Zstandard single-file decompressor, used by the Windows builder's `nup-extract.exe` | `third_party/zstd/` | BSD-3-Clause (`third_party/zstd/LICENSE`) |
 | Opus audio codec | fetched into `upstream/` (not tracked) | BSD-3-Clause |
 | pokopia-native's co-op module (Link Play), as vendored with extensions by Recompia (`Dittobyte/Recompia`) | `third_party/pokopia-coop/` | MIT (`third_party/pokopia-coop/LICENSE`); Recompia's changes GPL-3.0 |
 | Recompia's ldn:u and socket service glue, adapted to C | `horizon/ldn.c`, `horizon/bsd_ssl.c`, `gfx-bridge/linkplay.c` | GPL-3.0 |

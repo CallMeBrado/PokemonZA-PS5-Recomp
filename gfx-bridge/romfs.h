@@ -23,4 +23,8 @@ bool hzn_romfs_read(const char *root, uint64_t offset, void *destination, size_t
 bool hzn_romfs_read_payload(const char *root, uint64_t offset, void *destination, size_t bytes,
                             HznRomfsPayload *first);
 
+/* Lays the files of folder/<mod>/romfs over the game's: the first mod by name wins. Returns how many files come from
+ * mods (-1: failed, the game is as without them). Once, before the game reads its RomFS. */
+int hzn_romfs_add_mods(const char *folder, FILE *log);
+
 #endif
